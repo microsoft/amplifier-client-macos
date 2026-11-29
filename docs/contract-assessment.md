@@ -6,9 +6,9 @@ MR4 now includes the approved optional full download. The draft adds a first-run
 choice, selected-payload validation, Unified setup invocation, certificate
 confirmation and the existing restricted connection flow. Source tests exercise
 selection and result handling. They do not establish native installer acceptance.
-Remaining work includes existing-host upgrade recovery, signed assembly, native
-trust and pairing, install/first chat/update/rollback without PyPI, remote
-certificate onboarding, network transitions and shared ecosystem-map publication.
+Native evidence below records exact candidates separately from these model
+tests. Interactive trust and pairing, nearby-host selection, real network
+transitions and shared ecosystem-map publication remain separate work.
 
 The receiving-device path is implemented in the same draft: both full-app
 first setup and standalone Host Setup offer **Connect to another computer**.
@@ -246,7 +246,28 @@ archive substitution. Existing client-only updates retain their feed and assets.
 The full app rejects an inherited client-only feed before Sparkle starts.
 
 Synthetic release tests cover the selection, bytes, feed identity and publication
-boundary. Native Swift, Developer ID/notarization and real full-package Sparkle
-upgrade evidence remain separate and must be recorded before public availability.
+boundary. [Native checks at `bc11e6a`](https://github.com/microsoft/amplifier-client-macos/actions/runs/46219608895)
+passed, including native Swift and the 29 release-tool tests.
+
+The [ARM64 full composition](https://github.com/microsoft/amplifier-client-macos/actions/runs/46218049920)
+at client source `846b7b133886aca714e8e280983147d941dfb0ea` signed and notarized
+the full app and DMG. Its later qualification-tool compilation failed before an
+update started. The [corrected updater trial](https://github.com/microsoft/amplifier-client-macos/actions/runs/46219612138)
+reused those same signed bytes, verified their original receipt, and passed a
+real Sparkle 2.10.0 installation from an owned signed build-zero fixture to
+0.1.11 build 12 in 199.508 seconds. The full feed and exact host ZIP/manifest
+survived; installed code-signature and Gatekeeper assessments passed. The
+temporary app, updater tool and loopback listener were removed. This tests
+Sparkle's supported external-bundle installer, not menu-click interaction,
+user preferences, live host adoption, OS trust prompts or public availability.
+
+The updated full ZIP is SHA-256
+`8bd6dd0d3043fe66a679e7b69fc9b41b2d4e5770a32aeb403cbc110bf11f8696`;
+its embedded host is 0.134.2, exact Unified source
+`91a5611ccfb5bff65ba6874659fcb848bbdfcffb`, canonical ZIP SHA-256
+`29dbf9e7249c1ef12d5014936e2f38e58ce21be661b8effe9ce6da5dcda217b4`.
+The Intel full package requires its own result; the ARM64 trial does not
+qualify another architecture or newer source.
+
 Reviewed canonical composer: Unified `7dbd153cd5f3c11c48dedd528a76f932139d9ab0`;
 that candidate reference is not a released host selection.

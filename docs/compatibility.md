@@ -10,10 +10,12 @@ host archive and manifest digests are embedded before final signing. The normal
 client build still contains no host payload. Client update authority remains
 Sparkle and host update authority remains Unified.
 
-This is an integration record, not released compatibility: signed full-package
-assembly, native first install/chat/update/rollback and browser trust with PyPI
-blocked remain to be qualified. Remote setup/discovery and network transitions
-are not established by local setup model tests.
+This is an integration record, not released compatibility. Exact candidate
+signed-host and full-app update results are recorded in the
+[assessment](contract-assessment.md#complete-download-update-channel-candidate-2026-11-29),
+separately from source tests. Interactive browser trust, nearby-host selection
+and real network transitions remain unqualified; the candidate results do not
+establish a complete fresh consumer-machine journey.
 
 This is a reviewed-input and qualification record, not a compatibility claim
 about every newer host. [MR6](../contracts/mac-connection-release.v1.md) and

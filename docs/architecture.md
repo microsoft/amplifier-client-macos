@@ -22,9 +22,11 @@ alone never enables Continue. Native certificate confirmation is a separate
 action, followed by the existing restricted browser pairing flow. A client-only
 download has no embedded payload and keeps the existing connection screen.
 
-This adapter is a draft integration. Signed full-package assembly, a repeated
-install after host upgrade, native certificate acceptance, and remote discovery
-are not yet qualified. No full installer release is claimed by source checks.
+This adapter is a draft integration. Exact signed full-package assembly and an
+ARM64 Sparkle update are qualified in the [assessment](contract-assessment.md).
+Native certificate interaction, nearby-host selection and real network
+transitions remain unqualified. No full installer release is claimed by these
+candidate checks.
 
 `HostClient` uses the host's current HTTP API. It attaches a native client,
 follows the advertised bounded sessions/attention/activity collections and polls
