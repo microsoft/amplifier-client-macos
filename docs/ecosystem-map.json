@@ -47,12 +47,6 @@
       "optional": true,
       "relation": "contains",
       "to": "setup"
-    },
-    {
-      "from": "setup",
-      "optional": true,
-      "relation": "uses",
-      "to": "host"
     }
   ],
   "nodes": [
