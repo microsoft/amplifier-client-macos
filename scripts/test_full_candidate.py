@@ -76,7 +76,7 @@ class CandidateTests(unittest.TestCase):
                 release.compose(row, output, self.root, self.root / 'archive' / row['asset_name'])
         args = run.call_args.args
         destination = Path(args[args.index('--output') + 1])
-        self.assertTrue(destination.is_relative_to(real))
+        self.assertTrue(destination.is_relative_to(real.resolve()))
         self.assertNotIn('temp-alias', destination.parts)
 
     def test_full_upgrade_keeps_target_feed_and_original_host_then_requires_actual_replacement(self):

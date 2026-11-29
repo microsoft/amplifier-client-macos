@@ -82,6 +82,21 @@ jobs:
       - name: Remove temporary signing credentials
         if: always()
         run: python3 scripts/ci-signing.py cleanup
+      - name: Collect finite qualification evidence beside the selected package
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, shutil
+          from pathlib import Path
+          temporary = Path(os.environ['RUNNER_TEMP'])
+          output = Path('dist/qualification'); output.mkdir(parents=True, exist_ok=True)
+          source = temporary / 'full-upgrade-qualification'
+          selected = list(source.glob('*.log')) + list(source.glob('*.json')) + list(source.glob('*.zip'))
+          selected += list((source / 'feed').glob('appcast.xml'))
+          selected += list((temporary / 'full-notary-receipts').glob('*.json'))
+          for path in selected:
+              shutil.copyfile(path, output / path.name)
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -92,9 +107,5 @@ jobs:
             dist/BUILD-INFO-full-*.json
             dist/appcast-full-*.xml
             dist/FULL-CANDIDATE.json
-            ${{ runner.temp }}/full-upgrade-qualification/QUALIFICATION.json
-            ${{ runner.temp }}/full-upgrade-qualification/*.log
-            ${{ runner.temp }}/full-upgrade-qualification/Amplifier-full-upgrade-baseline.zip
-            ${{ runner.temp }}/full-upgrade-qualification/feed/appcast.xml
-            ${{ runner.temp }}/full-notary-receipts/*.json
+            dist/qualification
           if-no-files-found: warn
