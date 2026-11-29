@@ -4,6 +4,7 @@ from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from full_update_channels import REPO
@@ -143,6 +144,29 @@ class CandidateTests(unittest.TestCase):
             path.write_text(changed)
             with self.assertRaisesRegex(ValueError, 'build definitions need review'):
                 upgrade.upstream_direct_definitions(path)
+
+    def test_standalone_setup_preserves_both_host_bytes_and_separate_native_identity(self):
+        archive = self.root / 'setup.zip'
+        host = b'original canonical host archive'; manifest = b'original manifest'
+        import hashlib
+        metadata = {'native': {'version': '1.2.3', 'build': '7'}, 'host': {
+            'archive_sha256': hashlib.sha256(host).hexdigest(),
+            'manifest_sha256': hashlib.sha256(manifest).hexdigest()}}
+        def write(identifier='com.microsoft.amplifier.host-setup', payload=host):
+            with zipfile.ZipFile(archive, 'w') as package:
+                prefix = 'Amplifier Host Setup.app/Contents/'
+                package.writestr(prefix + 'Info.plist', plistlib.dumps({
+                    'CFBundleIdentifier': identifier, 'CFBundleExecutable': 'AmplifierHostSetup',
+                    'CFBundleShortVersionString': '1.2.3', 'CFBundleVersion': '7'}))
+                package.writestr(prefix + 'Resources/Host/host.zip', payload)
+                package.writestr(prefix + 'Resources/Host/host.manifest.json', manifest)
+        write(); candidate.validate_setup_archive(archive, metadata)
+        write(identifier='com.microsoft.amplifier.macos')
+        with self.assertRaisesRegex(ValueError, 'identity changed'):
+            candidate.validate_setup_archive(archive, metadata)
+        write(payload=b'different host')
+        with self.assertRaisesRegex(ValueError, 'selected host bytes'):
+            candidate.validate_setup_archive(archive, metadata)
 
 
 if __name__ == '__main__':

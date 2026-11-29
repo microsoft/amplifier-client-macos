@@ -14,12 +14,24 @@ on:
         description: Optional completed full candidate run whose signed composition passed; reuse exact bytes for a corrected fixture
         type: string
         default: ''
+      package_kind:
+        description: Signed native container to produce from the same canonical host
+        type: choice
+        options: [full, host-setup]
+        default: full
 permissions:
   contents: read
   actions: read
 jobs:
+  standalone-host-setup:
+    if: github.event_name == 'workflow_dispatch' && inputs.package_kind == 'host-setup' && inputs.candidate_run == '' && github.repository == 'microsoft/amplifier-client-macos'
+    uses: ./.github/workflows/host-setup-candidate.yml
+    with:
+      host_run: ${{ inputs.host_run }}
+      target: ${{ inputs.target }}
+    secrets: inherit
   full-candidate:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'microsoft/amplifier-client-macos'
+    if: github.event_name == 'workflow_dispatch' && inputs.package_kind != 'host-setup' && github.repository == 'microsoft/amplifier-client-macos'
     runs-on: ${{ inputs.target == 'darwin-x86_64' && 'macos-15-intel' || 'macos-15' }}
     environment: signing
     timeout-minutes: 90

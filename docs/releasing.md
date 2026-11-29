@@ -127,6 +127,23 @@ asset digest. The later fixture receipt stays separate from the original
 package evidence; it does not relabel the earlier failed run or rebuild and
 resubmit unchanged product code.
 
+The same manual entry accepts `package_kind=host-setup`. Its reusable
+`host-setup-candidate.yml` job runs in this repository's signing environment,
+builds the existing standalone setup template, and invokes Unified's exact
+composer with `--kind host-setup`. The existing `sign-app.sh host-setup`,
+`notarize-app.sh` and `package-dmg.sh host-setup` owners sign and notarize the
+container. The original host ZIP is never resealed. Outputs are
+`amplifier-unified-setup-VERSION-TARGET.zip` and `.dmg`, plus a
+`HOST-SETUP-CANDIDATE.json` binding native source, original host run/receipt,
+selected host bytes and final container hashes. Apple submission receipts stay
+separate. No companion or second updater is installed by this container.
+Signing/notarization does not establish interactive installer acceptance.
+
+Unified can download and verify this exact producer artifact for its release
+assembly. Signing credentials remain in the Mac repository's protected
+environment; a cross-repository handoff carries source/receipt-bound artifacts,
+not copied signing secrets. Candidate production does not publish a release.
+
 The same signed workflow accepts `full_host_tag` to add the two complete Mac
 downloads. It selects only existing stable Unified release assets whose exact
 manifest, source tag and checksums agree and whose native runtime already has

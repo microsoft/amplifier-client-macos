@@ -7,8 +7,71 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import plistlib
+import tempfile
+import zipfile
+import sys
 
 from full_update_channels import REPO, host_selection, names, validate_archive
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def validate_setup_archive(archive, metadata):
+    """Check the standalone container still carries the selected original host."""
+    with zipfile.ZipFile(archive) as package:
+        prefix = 'Amplifier Host Setup.app/Contents/'
+        info = plistlib.loads(package.read(prefix + 'Info.plist'))
+        if (info.get('CFBundleIdentifier') != 'com.microsoft.amplifier.host-setup'
+                or info.get('CFBundleExecutable') != 'AmplifierHostSetup'
+                or info.get('CFBundleShortVersionString') != metadata['native']['version']
+                or info.get('CFBundleVersion') != metadata['native']['build']):
+            raise ValueError('Standalone setup identity changed')
+        for name, selected in (('host.zip', 'archive_sha256'), ('host.manifest.json', 'manifest_sha256')):
+            with package.open(prefix + 'Resources/Host/' + name) as source:
+                if hashlib.file_digest(source, 'sha256').hexdigest() != metadata['host'][selected]:
+                    raise ValueError('Standalone setup changed its selected host bytes')
+
+
+def compose_setup(selection, output, checkout, archive):
+    """Use the same sealed host and existing Mac setup/signing owners."""
+    output, checkout, archive = [Path(path).resolve() for path in (output, checkout, archive)]
+    if os.environ.get('AMPLIFIER_REQUIRE_NOTARIZATION') != '1':
+        raise ValueError('Standalone setup requires the normal signed/notarized owner')
+    actual = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+    if actual != selection['source']:
+        raise ValueError('Canonical setup composer source changed')
+    native_manifest = output / 'HostSetup/HOST-SETUP-INFO.json'
+    native = json.loads(native_manifest.read_bytes())
+    source = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+    if native.get('source') != source:
+        raise ValueError('Build the standalone native setup from this exact source')
+    source_app = output / 'HostSetup/Amplifier Host Setup.app'
+    info = plistlib.loads((source_app / 'Contents/Info.plist').read_bytes())
+    metadata = {'schema_version': 1, 'product': 'amplifier-host-installer',
+                'target': selection['target'], 'host': selection,
+                'native': {'repository': REPO, 'source': source, 'version': info['CFBundleShortVersionString'],
+                           'build': info['CFBundleVersion'], 'bundleIdentifier': info['CFBundleIdentifier']}}
+    name = f"amplifier-unified-setup-{selection['version']}-{selection['target']}"
+    def run(*args):
+        subprocess.run([str(arg) for arg in args], cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory(prefix='amplifier-host-setup-compose-') as temporary:
+        composed = Path(temporary).resolve() / 'composed'
+        run(sys.executable, checkout / 'scripts/package_consumer_desktop.py',
+            '--kind', 'host-setup', '--client', source_app, '--client-manifest', native_manifest,
+            '--host-archive', archive, '--output', composed, '--target', selection['target'],
+            '--host-manifest-sha256', selection['manifest_sha256'], '--host-archive-sha256', selection['archive_sha256'])
+        app = composed / 'Amplifier Host Setup.app'
+        (app / 'Contents/Resources/BUILD-INFO.json').write_text(json.dumps(metadata, indent=2) + '\n')
+        run('bash', ROOT / 'sign-app.sh', app, 'host-setup')
+        run('ditto', '-c', '-k', '--keepParent', app, output / (name + '.zip'))
+        run('bash', ROOT / 'notarize-app.sh', app, output / (name + '.zip'))
+        run('bash', ROOT / 'scripts/package-dmg.sh', app, output / (name + '.dmg'), 'host-setup')
+    validate_setup_archive(output / (name + '.zip'), metadata)
+    metadata.update(assets={name + extension: digest(output / (name + extension)) for extension in ('.zip', '.dmg')},
+                    signing={'kind': 'DeveloperID', 'notarized': True, 'diskImageNotarized': True},
+                    qualificationOnly=True, publicRelease=False, nativeInstallerInteractionTested=False)
+    return metadata
 
 
 def digest(path):
@@ -86,7 +149,7 @@ def reuse_candidate(root, output, run, jobs, *, host_run, selection):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('select', 'compose', 'reuse'))
+    parser.add_argument('operation', choices=('select', 'compose', 'reuse', 'host-setup'))
     parser.add_argument('--host-root', type=Path, required=True)
     parser.add_argument('--run', required=True)
     parser.add_argument('--target', required=True)
@@ -108,6 +171,13 @@ def main():
         if jobs['total_count'] != len(jobs['jobs']):
             raise ValueError('Complete original composition evidence is required')
         reuse_candidate(args.candidate_root, args.output, previous, jobs['jobs'], host_run=args.run, selection=row)
+        return
+    if args.operation == 'host-setup':
+        receipt = compose_setup(row, args.output, args.checkout, args.host_root / 'archive' / row['asset_name'])
+        receipt.update(producer={'repository': REPO, 'revision': receipt['native']['source'],
+                                 'run_id': os.environ.get('GITHUB_RUN_ID')},
+                       hostRun=args.run, hostReceiptSha256=digest(args.host_root / 'SIGNED-HOST-INFO.json'))
+        (args.output / 'HOST-SETUP-CANDIDATE.json').write_text(json.dumps(receipt, indent=2) + '\n')
         return
     spec = importlib.util.spec_from_file_location('full_release', Path(__file__).with_name('package-full-release.py'))
     release = importlib.util.module_from_spec(spec); spec.loader.exec_module(release)
