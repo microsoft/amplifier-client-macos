@@ -14,10 +14,6 @@ on:
         type: choice
         options: [darwin-aarch64, darwin-x86_64]
         default: darwin-aarch64
-  # Register this manual candidate owner; the push never receives signing secrets.
-  push:
-    branches: [feat/consumer-host-setup-20261128]
-    paths: [.github/workflows/signed-host-candidate.yml]
 permissions:
   contents: read
   actions: read
