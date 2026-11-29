@@ -1,8 +1,5 @@
 name: Signed full Mac candidate
 on:
-  push:
-    branches: [feat/consumer-host-setup-20261128]
-    paths: [.github/workflows/full-candidate.yml]
   workflow_dispatch:
     inputs:
       host_run:
