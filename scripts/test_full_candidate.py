@@ -1,0 +1,84 @@
+import importlib.util
+import json
+from pathlib import Path
+import plistlib
+import tempfile
+import unittest
+
+from full_update_channels import REPO
+import test_full_updates
+
+
+def module(name, file):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(file))
+    result = importlib.util.module_from_spec(spec); spec.loader.exec_module(result)
+    return result
+
+
+candidate = module('full_candidate', 'package-full-candidate.py')
+upgrade = module('full_upgrade', 'full-upgrade-qualification.py')
+
+
+class CandidateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name); (self.root / 'archive').mkdir()
+        archive = self.root / 'archive/amplifier-unified-1.2.3-darwin-aarch64.zip'; archive.write_bytes(b'unchanged host zip')
+        manifest = archive.with_suffix('.manifest.json'); manifest.write_bytes(b'host manifest')
+        self.info = {'schema_version': 1, 'product': 'amplifier-unified', 'version': '1.2.3',
+                     'source': 'a' * 40, 'target': 'darwin-aarch64',
+                     'producer': {'repository': REPO, 'revision': 'b' * 40, 'run_id': '12'},
+                     'original_inputs': {'source': 'a' * 40},
+                     'archive': {'name': archive.name, 'sha256': candidate.digest(archive)},
+                     'manifest': {'name': manifest.name, 'sha256': candidate.digest(manifest)},
+                     'signing': {'kind': 'DeveloperID', 'nativeSignaturesVerified': True,
+                                 'notarized': True, 'archiveUnchanged': True, 'notary_request_id': 'test'},
+                     'qualification': {'firstChatNetworkBlocked': True, 'publicRelease': False}}
+        (self.root / 'SIGNED-HOST-INFO.json').write_text(json.dumps(self.info))
+        (self.root / 'NOTARY-HOST.json').write_text(json.dumps({'status': 'Accepted', 'archiveUnchanged': True,
+                 'request_id': 'test', 'archive_sha256': candidate.digest(archive)}))
+        self.run = {'id': 12, 'status': 'completed', 'conclusion': 'success', 'head_sha': 'b' * 40,
+                    'repository': {'full_name': REPO}, 'path': '.github/workflows/signed-host-candidate.yml'}
+
+    def test_requires_exact_successful_producer_run_and_target(self):
+        self.assertEqual(candidate.selected_host(self.root, self.run, 'darwin-aarch64')['source'], 'a' * 40)
+        for changes in ({'head_sha': 'c' * 40}, {'conclusion': 'failure'}, {'id': 13},
+                        {'path': '.github/workflows/checks.yml'}, {'repository': {'full_name': 'example/other'}}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                candidate.selected_host(self.root, dict(self.run, **changes), 'darwin-aarch64')
+        with self.assertRaises(ValueError):
+            candidate.selected_host(self.root, self.run, 'darwin-x86_64')
+
+    def test_rejects_replaced_archive_or_unknown_notary_result(self):
+        notary = self.root / 'NOTARY-HOST.json'; value = json.loads(notary.read_bytes())
+        value['status'] = 'In Progress'; notary.write_text(json.dumps(value))
+        with self.assertRaisesRegex(ValueError, 'accepted notary'):
+            candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+        (self.root / 'archive' / self.info['archive']['name']).write_bytes(b'replaced')
+        with self.assertRaisesRegex(ValueError, 'bytes changed'):
+            candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+
+    def test_full_upgrade_keeps_target_feed_and_original_host_then_requires_actual_replacement(self):
+        fixture = test_full_updates.FullUpdateTests('test_composition_keeps_original_host_bytes_and_changes_only_full_copy_feed')
+        fixture.setUp(); self.addCleanup(fixture.doCleanups)
+        from full_update_channels import configure_composed
+        metadata = configure_composed(fixture.app, fixture.base, fixture.selection, fixture.key)
+        original_info = (fixture.app / 'Contents/Info.plist').read_bytes()
+        upgrade.verify_installed(fixture.app, metadata)
+        upgrade.baseline_metadata(fixture.app)
+        info = plistlib.loads((fixture.app / 'Contents/Info.plist').read_bytes())
+        self.assertEqual(info['CFBundleVersion'], '0')
+        self.assertEqual(info['SUFeedURL'], metadata['updateFeed'])
+        self.assertEqual(candidate.digest(fixture.host / 'host.zip'), fixture.selection['archive_sha256'])
+        with self.assertRaisesRegex(ValueError, 'did not install'):
+            upgrade.verify_installed(fixture.app, metadata)
+        (fixture.app / 'Contents/Info.plist').write_bytes(original_info)
+        (fixture.resources / 'BUILD-INFO.json').write_text(json.dumps(metadata))
+        upgrade.verify_installed(fixture.app, metadata)
+        (fixture.host / 'host.zip').write_bytes(b'missing selected runtime')
+        with self.assertRaisesRegex(ValueError, 'lost its exact'):
+            upgrade.verify_installed(fixture.app, metadata)
+
+
+if __name__ == '__main__':
+    unittest.main()

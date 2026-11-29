@@ -2,6 +2,9 @@
 # Isolated initial-release upgrade fixture. Never publish these files as a release.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ "${1:-}" == --full-target ]]; then
+    exec python3 scripts/full-upgrade-qualification.py --target "${2:?Choose a full target}" "${@:3}"
+fi
 : "${AMPLIFIER_SIGNING_IDENTITY:?Developer ID required}"
 : "${AMPLIFIER_SPARKLE_PRIVATE_KEY:?Update signing seed required}"
 [[ "${AMPLIFIER_REQUIRE_NOTARIZATION:-0}" == 1 ]] || { echo 'Notarization is required.' >&2; exit 1; }

@@ -100,6 +100,26 @@ Unconfigured development builds never claim an automatic update channel exists.
 
 ## Complete downloads and update continuity
 
+The manual **Signed full Mac candidate** workflow qualifies the full package
+before public host assets exist. It accepts a successful **Signed standalone
+host candidate** run and rechecks that producer's exact source, archive,
+manifest, accepted notarization request and offline Work evidence. The full
+package calls the same canonical composer and outer signing/notary owners as
+the public release; it never reseals or changes the selected host ZIP.
+
+The existing upgrade-qualification entry point accepts `--full-target` for this
+workflow. It creates a signed/notarized build-zero fixture in an owned runner
+folder, serves a signed feed on an allocated loopback port, and invokes the
+pinned [Sparkle CLI](https://sparkle-project.org/documentation/sparkle-cli/)
+to perform the actual update. It checks the installed client version, full
+channel, host archive/manifest bytes, code signature and Gatekeeper assessment,
+then removes the fixture app and closes the listener. The original full update
+archive is served unchanged. Results and bounded logs are retained even on a
+failure. This proves Sparkle's installer path, not menu-click interaction,
+real-user preferences, host service adoption or public release availability.
+The normal public selector still accepts only already-published stable Unified
+host assets; this candidate path does not bypass that boundary.
+
 The same signed workflow accepts `full_host_tag` to add the two complete Mac
 downloads. It selects only existing stable Unified release assets whose exact
 manifest, source tag and checksums agree and whose native runtime already has
