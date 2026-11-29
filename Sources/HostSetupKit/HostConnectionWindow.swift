@@ -56,7 +56,7 @@ import ClientCore
                     let result = try await Task.detached { try HostSetupRunner.connection(offer, confirmedDigest: digest) }.value
                     guard let self else { return }; self.working(false)
                     self.confirmedOrigin = result.origin
-                    self.detail.stringValue = "The secure connection is ready. Continue to sign in to Amplifier."
+                    self.detail.stringValue = "This Mac now recognizes the secure connection. Continue to open Amplifier and sign in."
                     self.action.title = "Continue"; self.action.keyEquivalent = "\r"
                 } catch { guard let self else { return }; self.working(false); self.detail.stringValue = error.localizedDescription }
             }

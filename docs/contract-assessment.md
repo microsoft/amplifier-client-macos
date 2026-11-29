@@ -10,6 +10,26 @@ Remaining work includes existing-host upgrade recovery, signed assembly, native
 trust and pairing, install/first chat/update/rollback without PyPI, remote
 certificate onboarding, network transitions and shared ecosystem-map publication.
 
+The receiving-device path is implemented in the same draft: both full-app
+first setup and standalone Host Setup offer **Connect to another computer**.
+The full app also offers **Use a connection file** in Connection settings.
+The native file picker previews the canonical helper's comparison code; an
+explicit matching-code action passes the exact preview digest to Unified's
+validator and leaves certificate approval to macOS. Continue opens the browser
+or ordinary companion pairing. This path does not install a local host or ask
+the person to run Terminal. A client-only download does not carry the validator;
+the standalone setup helper supplies that optional receiving-device path.
+Source/native compilation is qualified; actual button/prompt interaction and
+real LAN name resolution remain separate acceptance. Certificate trust alone
+does not establish that the remote host is currently reachable.
+
+The canonical [ARM64 signed host run](https://github.com/microsoft/amplifier-client-macos/actions/runs/46216255234)
+and [Intel signed host run](https://github.com/microsoft/amplifier-client-macos/actions/runs/46217244858)
+passed actual Work first-chat preparation with external networking denied and a
+synthetic inference response. Apple accepted each unchanged canonical host ZIP.
+Those are exact candidate payload results, not public availability, a full-app
+upgrade result or a live-provider claim.
+
 Assessment date: 2026-10-20. This is evidence, not a new promise or a blanket pass.
 Use the [compatibility record](compatibility.md) for source/peer limits and
 [release readiness](release-readiness.md) for the signed candidate record.
