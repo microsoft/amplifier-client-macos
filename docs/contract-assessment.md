@@ -1,5 +1,15 @@
 # Mac contract assessment and work derived from gaps
 
+## Complete-download work (2026-11-28)
+
+MR4 now includes the approved optional full download. The draft adds a first-run
+choice, selected-payload validation, Unified setup invocation, certificate
+confirmation and the existing restricted connection flow. Source tests exercise
+selection and result handling. They do not establish native installer acceptance.
+Remaining work includes existing-host upgrade recovery, signed assembly, native
+trust and pairing, install/first chat/update/rollback without PyPI, remote
+certificate onboarding, network transitions and shared ecosystem-map publication.
+
 Assessment date: 2026-10-20. This is evidence, not a new promise or a blanket pass.
 Use the [compatibility record](compatibility.md) for source/peer limits and
 [release readiness](release-readiness.md) for the signed candidate record.

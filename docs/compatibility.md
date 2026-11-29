@@ -1,5 +1,20 @@
 # Contract and host compatibility record
 
+## Complete-download candidate (2026-11-28)
+
+The local setup adapter targets Unified's structured setup at
+`2fdba567bf48adc8dced8f3c8e22d9342d0a0e0b` (draft Unified #2550), including
+the stable installed launcher and authenticated readiness result. The full
+package uses Unified's desktop composer with `CLIENT-INFO.json`; its original
+host archive and manifest digests are embedded before final signing. The normal
+client build still contains no host payload. Client update authority remains
+Sparkle and host update authority remains Unified.
+
+This is an integration record, not released compatibility: signed full-package
+assembly, native first install/chat/update/rollback and browser trust with PyPI
+blocked remain to be qualified. Remote setup/discovery and network transitions
+are not established by local setup model tests.
+
 This is a reviewed-input and qualification record, not a compatibility claim
 about every newer host. [MR6](../contracts/mac-connection-release.v1.md) and
 Unified CD3/5/6 govern how it changes.

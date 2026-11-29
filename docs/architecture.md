@@ -10,7 +10,21 @@ not a separate authority for attention, permissions or recovery.
 The root Swift package has two targets. `ClientCore` owns endpoint validation,
 restricted device pairing, compact host observation, URL routing and durable
 reply intent. `AmplifierApp` owns AppKit, UserNotifications, Keychain, login
-startup, Sparkle and the Tempo surfaces. The app does not embed an agent runtime.
+startup, Sparkle and the Tempo surfaces. The client process does not embed an
+agent runtime. A full download may carry a sealed standalone Unified host archive
+in its signed resources. The separately installed host owns the agent runtime.
+
+`HostSetupWindow` presents first-run local setup or an existing-host connection.
+`HostSetupRunner` checks the embedded delivery's architecture and exact digests,
+then calls Unified's structured `consumer_setup` entrypoint from its private
+Python. Setup readiness must come from authenticated service health; registration
+alone never enables Continue. Native certificate confirmation is a separate
+action, followed by the existing restricted browser pairing flow. A client-only
+download has no embedded payload and keeps the existing connection screen.
+
+This adapter is a draft integration. Signed full-package assembly, a repeated
+install after host upgrade, native certificate acceptance, and remote discovery
+are not yet qualified. No full installer release is claimed by source checks.
 
 `HostClient` uses the host's current HTTP API. It attaches a native client,
 follows the advertised bounded sessions/attention/activity collections and polls

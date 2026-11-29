@@ -312,6 +312,12 @@ enum ConnectionAction { case pause, resume, forget }
     }
     @objc private func reviewLoginItem() { SMAppService.openSystemSettingsLoginItems() }
     func showConnection() { selectPage(at: 2) }
+    func connectLocalHost(_ origin: String) {
+        guard pairingTask == nil else { return }
+        showConnection(); selectRecord(nil)
+        address.stringValue = origin; serviceName.stringValue = "This Mac"
+        beginPairing()
+    }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         paneNames.map { NSToolbarItem.Identifier($0) }
     }

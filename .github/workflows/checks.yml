@@ -28,6 +28,7 @@ jobs:
             dist/Amplifier-macOS.zip
             dist/SHA256SUMS
             dist/BUILD-INFO.json
+            dist/CLIENT-INFO.json
           if-no-files-found: error
   artifact-transfer:
     needs: build

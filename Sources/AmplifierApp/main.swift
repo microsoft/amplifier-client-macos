@@ -72,6 +72,7 @@ enum Keychain {
     private var surface: TempoSurface!
     private var sprite: SpriteView!
     private var settings: SettingsWindow?
+    private var hostSetup: HostSetupWindow?
     private var composer: TempoComposer?
     private var positioning = false
     private let bubbles = TempoBubbles()
@@ -171,7 +172,17 @@ enum Keychain {
             name: NSWorkspace.didWakeNotification, object: nil)
         updater.start()
         connect()
-        if registry.services.isEmpty { showSettings() }
+        if registry.services.isEmpty {
+            if HostSetupRunner.available {
+                hostSetup = HostSetupWindow { [weak self] address in
+                    guard let self else { return }
+                    self.showSettings()
+                    if let address { self.settings?.connectLocalHost(address) }
+                    else { self.settings?.showConnection() }
+                }
+                hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
+            } else { showSettings() }
+        }
     }
     func applicationWillTerminate(_ notification: Notification) {
         for connection in orderedConnections { connection.stop() }
