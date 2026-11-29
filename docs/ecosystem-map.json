@@ -1,18 +1,18 @@
 {
   "citations": [
     {
-      "git_blob": "eec48e2af315a097a439dc7a32a89216bc9cf444",
+      "git_blob": "d18dea519d103d59ddf712139f45ee9805953838",
       "path": "README.md",
-      "ref": "573436c67cc69d6f9a3279700c75b9cb9bc49d97",
-      "sha256": "bff5d7027df5ed060bb313b812e7e3461da9becef1ea4945e9a8d2810b8297a1",
-      "url": "https://github.com/microsoft/amplifier-client-macos/blob/573436c67cc69d6f9a3279700c75b9cb9bc49d97/README.md"
+      "ref": "0561008ec058a5884bf844f1309524fba75e1424",
+      "sha256": "8b8024d4869f7814f498faa6aecf2723f2b3b0921895cc6ed9e66c9b0655e6f3",
+      "url": "https://github.com/microsoft/amplifier-client-macos/blob/0561008ec058a5884bf844f1309524fba75e1424/README.md"
     },
     {
-      "git_blob": "e0139954adb6085df0f73d6cd4ff82d9c0ac5d43",
+      "git_blob": "9c4e0df077bbd6910826620f1845111012bce617",
       "path": "docs/architecture.md",
-      "ref": "573436c67cc69d6f9a3279700c75b9cb9bc49d97",
-      "sha256": "51a13e7ffc9fdfde023ab7903bcdb47d178d1ad50fc31502d6df75c9aa47032c",
-      "url": "https://github.com/microsoft/amplifier-client-macos/blob/573436c67cc69d6f9a3279700c75b9cb9bc49d97/docs/architecture.md"
+      "ref": "0561008ec058a5884bf844f1309524fba75e1424",
+      "sha256": "7d01d8dbc2fc1dfbbea9f4914a1204f94a31ee7cfbe0cdf614d100b1168adc65",
+      "url": "https://github.com/microsoft/amplifier-client-macos/blob/0561008ec058a5884bf844f1309524fba75e1424/docs/architecture.md"
     }
   ],
   "consumer_cta": {
@@ -39,6 +39,18 @@
     },
     {
       "from": "self",
+      "relation": "uses",
+      "to": "host"
+    },
+    {
+      "from": "self",
+      "optional": true,
+      "relation": "contains",
+      "to": "setup"
+    },
+    {
+      "from": "setup",
+      "optional": true,
       "relation": "uses",
       "to": "host"
     }
@@ -70,15 +82,22 @@
       "kind": "external",
       "label": "Amplifier Unified host",
       "repository": "microsoft/amplifier-unified"
+    },
+    {
+      "id": "setup",
+      "kind": "internal",
+      "label": "Optional shared host setup (draft)"
     }
   ],
   "notes": [
-    "Current early preview does not embed an agent runtime or a full workspace window.",
     "Integrated workspace and device-control capability are future seams, not current map nodes.",
-    "Native client IDs, restricted pairing and private reply journals remain client-owned; canonical attention and work remain host-owned."
+    "Native client IDs, restricted pairing and private reply journals remain client-owned; canonical attention and work remain host-owned.",
+    "The client process does not embed an agent runtime. Client-only downloads connect to an existing host; a full package can carry Unified’s unchanged host archive and invoke its existing installer after an explicit local-setup choice.",
+    "HostSetupKit is shared by the optional full client and a standalone Host Setup template. Unified composes the template into its host-only installer and owns host service, update and rollback; the template itself is not an installer release.",
+    "The reviewed native setup implementation is a draft. Signed full-package publication, OS trust and complete native installation/update acceptance remain separate from compilation or source tests."
   ],
   "purpose": "Keep Amplifier close through menu-bar activity, quick chat, notifications and optional Tempo.",
-  "ref": "573436c67cc69d6f9a3279700c75b9cb9bc49d97",
+  "ref": "0561008ec058a5884bf844f1309524fba75e1424",
   "repository": "microsoft/amplifier-client-macos",
   "roles": [
     "Experience"
@@ -89,7 +108,7 @@
     "label": "Download Amplifier for Mac",
     "url": "https://github.com/microsoft/amplifier-client-macos/releases"
   },
-  "summary": "A native Mac companion experience connected to an existing Amplifier Unified host.",
+  "summary": "A native Mac companion that connects to Unified; optional full packaging reuses the separately owned Unified host installer.",
   "supports_roles": [
     "Conversation"
   ],
