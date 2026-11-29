@@ -27,9 +27,10 @@ The draft now adds a shared saved/nearby picker using the host's existing Bonjou
 publication. Its pure selection and authenticated-probe tests cover malformed
 hints, conflicting advertised origins, duplicate observations, saved pause and
 identity preservation, and changed-host rejection at the original credential
-destination. Native compilation and actual browsing are separate checks. The
-browser is scoped to this window; unknown hosts retain the file/code/OS-trust
-flow. LAN-to-Tailscale alternate-route association remains unimplemented.
+destination. [Native checks at `425130d`](https://github.com/microsoft/amplifier-client-macos/actions/runs/46221342577)
+passed all 65 core tests, the universal app and standalone setup build, plus the
+existing native checks. Actual browsing remains separate acceptance. The browser
+is scoped to this window; unknown hosts retain the file/code/OS-trust flow. LAN-to-Tailscale alternate-route association remains unimplemented.
 
 The canonical [ARM64 signed host run](https://github.com/microsoft/amplifier-client-macos/actions/runs/46216255234)
 and [Intel signed host run](https://github.com/microsoft/amplifier-client-macos/actions/runs/46217244858)
@@ -274,8 +275,31 @@ The updated full ZIP is SHA-256
 its embedded host is 0.134.2, exact Unified source
 `91a5611ccfb5bff65ba6874659fcb848bbdfcffb`, canonical ZIP SHA-256
 `29dbf9e7249c1ef12d5014936e2f38e58ce21be661b8effe9ce6da5dcda217b4`.
-The Intel full package requires its own result; the ARM64 trial does not
-qualify another architecture or newer source.
+The separate [Intel full candidate and updater trial](https://github.com/microsoft/amplifier-client-macos/actions/runs/46220036378)
+at client source `bc11e6a8902c8aaad9eca5385d2dec7053e2633c` also passed:
+Apple accepted the full app and disk image; real Sparkle build 0 to build 12 took
+259.233 seconds, preserving the full channel and host bytes. Code-signature and
+Gatekeeper checks passed, and the temporary app/tool/listener were removed.
+Its full ZIP is SHA-256
+`dbf4263ed90438bbf6a5de936973260ee9dcaa09fd72ee04d7cdff25db6a7405`;
+its original Intel host source is `e1b51de8db6077a251a78c0197d273b6720eeea6`,
+canonical ZIP SHA-256
+`8d5be13192e695dd54e3d729862e207de523d17cc3a08eac4117348c57c6669e`.
+These are separate exact candidates, not a common-source public release or
+qualification of newer picker/source changes. Original signed candidates and
+finite receipts remain available; local copies of the no-longer-needed signed
+build-zero ZIP fixtures were removed after verifying their recorded digests.
 
 Reviewed canonical composer: Unified `7dbd153cd5f3c11c48dedd528a76f932139d9ab0`;
 that candidate reference is not a released host selection.
+
+The [standalone ARM64 Host Setup container](https://github.com/microsoft/amplifier-client-macos/actions/runs/46221291530)
+at native source `e0e733a83a269e66398de358404c115d08a68bfb` also passed
+Developer ID signing, Apple notarization and Gatekeeper checks for the native
+setup app and disk image. It carries the exact ARM64 host ZIP above, unchanged,
+and installs no companion. The final setup ZIP is SHA-256
+`4f0b4b9fad2d0a137398291cbe42c0d6b3279b401cb8ebaaec8bd6ad92191ee2`;
+its DMG is `202ccf603e7e4a73365720def5805683f00370ed410dd2449c700b015508e2cb`.
+`HOST-SETUP-CANDIDATE.json` binds original host and native producer runs, source
+and final asset hashes. This qualifies the distribution container, not button
+interaction, an installed host journey or a new public release.

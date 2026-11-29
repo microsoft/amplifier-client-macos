@@ -23,7 +23,7 @@ action, followed by the existing restricted browser pairing flow. A client-only
 download has no embedded payload and keeps the existing connection screen.
 
 This adapter is a draft integration. Exact signed full-package assembly and an
-ARM64 Sparkle update are qualified in the [assessment](contract-assessment.md).
+ARM64 and Intel Sparkle updates are qualified in the [assessment](contract-assessment.md).
 Native certificate interaction, physical nearby-host selection and real network
 transitions remain unqualified. No full installer release is claimed by these
 candidate checks.
@@ -81,6 +81,38 @@ navigation and capability grants, and reject untrusted frames/content. Define
 web/native version negotiation, sign-in, downloads, file pickers and window reuse
 before qualifying this as a complete client. None of that workspace bridge ships
 in the initial companion-focused preview.
+
+## Alternate origins: proposed next boundary
+
+This is a proposal, not implemented route switching. Unified's authenticated
+native attach response (`client_observations.py`) is the existing owner for a
+versioned connection capability. A candidate capability would bind its durable
+`hostIdentity`, consumer `installationId`, canonical local origin, and currently
+ready Tailscale origin, with a revision and expiry. `consumer_network.py` and
+`consumer_tailscale.py` remain the origin/certificate owners. Bonjour stays an
+untrusted hint. There is no additional enrollment service or peer-grant ledger.
+
+The client would store accepted route metadata on the existing registration,
+separately from its original Keychain credential account and captured pending
+intents. Before sending credentials to an alternate origin, it must prove that
+origin is the same accepted host. A cached name association alone is insufficient
+after a MagicDNS name is reassigned or a route certificate changes. The smallest
+bounded version can pin the authenticated route certificate with a finite
+expiry, then require reconfirmation on change. Seamless rotation while the
+original route is unavailable needs an additional public, nonce-bound identity
+proof using a previously accepted host key; its protocol and key lifecycle must
+be specified and tested before adding automatic switching.
+
+The shared owners are Unified's `contracts/client-state.v1.md`,
+`contracts/device-connections.v1.md` and `docs/clients/native-pairing.md`; Mac
+`ClientCore` would implement the negotiated capability. Windows needs its own
+adapter acceptance. Cases must include spoofed hints, reassigned names, changed
+certificates, expiry/revocation, missing old routes, stale replies and pending
+messages through a route change. Unsupported hosts keep today's exact-origin
+behavior. A PWA remains a separate origin-bound browser installation: an
+authenticated native route association does not move browser cookies, service
+workers or unsent forms between `.local` and `.ts.net`. Prefer a stable trusted
+origin and explicit navigation when a different browser origin is required.
 
 ## Optional device seam
 
