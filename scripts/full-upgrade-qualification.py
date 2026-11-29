@@ -56,6 +56,41 @@ def verify_installed(app, metadata):
         raise ValueError('The installed full app lost its exact canonical host payload')
 
 
+def build_updater_cli(root, run):
+    """The pinned binary release omits the CLI; build its unchanged owner source."""
+    lock = json.loads((ROOT / 'Package.resolved').read_bytes())
+    pin = next(row for row in lock['pins'] if row['identity'] == 'sparkle')
+    sources = [path for path in (ROOT / '.build/checkouts').iterdir() if path.name.lower() == 'sparkle']
+    if len(sources) != 1 or pin['state']['version'] != '2.10.0':
+        raise ValueError('Qualification requires the exact reviewed Sparkle source selection')
+    source = sources[0]
+    revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+    if revision != pin['state']['revision']:
+        raise ValueError('Sparkle CLI source differs from the app dependency lock')
+    subprocess.run(['git', '-C', str(source), 'diff', '--exit-code', 'HEAD', '--', 'sparkle-cli'], check=True,
+                   capture_output=True)
+    original_framework = ROOT / '.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework'
+    app = root / 'tools/sparkle.app'
+    binary = app / 'Contents/MacOS/sparkle'
+    binary.parent.mkdir(parents=True)
+    frameworks = app / 'Contents/Frameworks'; frameworks.mkdir()
+    run(['ditto', original_framework, frameworks / 'Sparkle.framework'], 'sparkle-framework-copy')
+    files = [source / 'sparkle-cli' / name for name in ('main.m', 'SPUCommandLineDriver.m', 'SPUCommandLineUserDriver.m')]
+    run(['xcrun', 'clang', '-fobjc-arc', '-fblocks', '-mmacosx-version-min=13.0', '-F', frameworks,
+         '-framework', 'Sparkle', '-framework', 'Cocoa', '-Wl,-rpath,@executable_path/../Frameworks',
+         *files, '-o', binary], 'sparkle-cli-build')
+    info = plistlib.loads((source / 'sparkle-cli/Info.plist').read_bytes())
+    info.update(CFBundleExecutable='sparkle', CFBundleIdentifier='com.microsoft.amplifier.qualification.sparkle',
+                CFBundleName='Sparkle qualification', CFBundleShortVersionString='2.10.0', CFBundleVersion='1',
+                LSMinimumSystemVersion='13.0', LSUIElement=True)
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+    run(['codesign', '--force', '--sign', '-', app], 'sparkle-cli-sign')
+    return binary, {'source': revision, 'version': pin['state']['version'],
+                    'files': {path.name: digest(path) for path in files},
+                    'frameworkSha256': digest(original_framework / 'Versions/B/Sparkle'),
+                    'executableSha256': digest(binary), 'qualificationOnly': True}
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -73,9 +108,6 @@ def qualify(target, output):
     archive = ROOT / 'dist' / files['archive']
     metadata = json.loads((ROOT / 'dist' / files['metadata']).read_bytes())
     validate_archive(archive, metadata)
-    cli = ROOT / '.build/artifacts/sparkle/Sparkle/bin/sparkle.app/Contents/MacOS/sparkle'
-    if not cli.is_file():
-        raise ValueError('The pinned Sparkle distribution must include its own updater CLI')
     root.mkdir(parents=True)
     baseline, feed = root / 'baseline', root / 'feed'
     baseline.mkdir(); feed.mkdir()
@@ -96,6 +128,8 @@ def qualify(target, output):
             raise ValueError(name + ' failed; inspect the retained bounded fixture log')
         return value
     try:
+        cli, cli_receipt = build_updater_cli(root, run)
+        receipt['updaterTool'] = cli_receipt
         run(['ditto', '-x', '-k', archive, baseline], 'extract')
         baseline_metadata(app)
         run(['bash', 'sign-app.sh', app], 'baseline-sign')
@@ -135,7 +169,10 @@ def qualify(target, output):
         # No shared application, service, keychain or account is owned here.
         if baseline.exists():
             shutil.rmtree(baseline)
-        receipt['cleanup'] = {'baselineRemoved': not baseline.exists(), 'listenerClosed': server is None or server.fileno() == -1}
+        if (root / 'tools').exists():
+            shutil.rmtree(root / 'tools')
+        receipt['cleanup'] = {'baselineRemoved': not baseline.exists(), 'updaterToolRemoved': not (root / 'tools').exists(),
+                              'listenerClosed': server is None or server.fileno() == -1}
         receipt['elapsedSeconds'] = round(time.monotonic() - started, 3)
         (root / 'QUALIFICATION.json').write_text(json.dumps(receipt, indent=2) + '\n')
 
