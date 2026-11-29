@@ -142,3 +142,28 @@ updates and does not require migration from development apps.
 Run `python3 -m unittest discover -s scripts -p 'test_*.py'` for synthetic
 publication checks. They do not prove signing, notarization, installation or
 update acceptance. Real-device evidence must name the tested limitations.
+
+## Canonical standalone host signing candidate
+
+`Signed standalone host candidate` runs in this repository's existing signing
+and notary environment. Select an exact Unified source, completed original
+native build run and target. It requires that run's target, source collection
+and original wheel preparation to have passed, then downloads those exact
+wheel, host-resolution and frozen-source artifacts. The canonical Unified
+builder signs native files before generating its inventory and canonical ZIP.
+It never edits a previously selected sealed ZIP.
+
+The same signed private runtime must pass the maintained Work first-chat fixture
+with external networking denied and synthetic loopback inference. The workflow
+then submits the canonical ZIP to the existing Apple notary owner without
+altering the ZIP. It preserves the notary request/status, verifies unchanged
+archive bytes and produces `SIGNED-HOST-INFO.json`. An uncertain submission is
+retained for inspection; the workflow does not automatically resubmit it.
+
+Artifact `amplifier-unified-signed-host-<target>` contains the canonical archive,
+manifest, checksums, producer/input receipts and bounded qualification evidence.
+Unified's release owner must bind those exact bytes to its standalone release;
+the complete app consumes the identical archive. This candidate workflow never
+publishes. Accepted notarization and offline synthetic inference are recorded
+separately from real Finder/Gatekeeper, certificate confirmation and complete
+Sparkle-update acceptance.
