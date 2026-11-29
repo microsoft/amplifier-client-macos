@@ -19,8 +19,10 @@ import HostSetupKit
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
-let application = NSApplication.shared
-let delegate = SetupApplication()
-application.setActivationPolicy(.regular)
-application.delegate = delegate
-application.run()
+MainActor.assumeIsolated {
+    let application = NSApplication.shared
+    let delegate = SetupApplication()
+    application.setActivationPolicy(.regular)
+    application.delegate = delegate
+    withExtendedLifetime(delegate) { application.run() }
+}
