@@ -107,6 +107,13 @@ manifest, accepted notarization request and offline Work evidence. The full
 package calls the same canonical composer and outer signing/notary owners as
 the public release; it never reseals or changes the selected host ZIP.
 
+`qualify_upgrade` defaults to true. An explicitly selected composition-only
+candidate can disable that check while preparing a fresh review container after
+a native change unrelated to Sparkle. `UPGRADE-CHECK.json` records the choice;
+absence of a successful `QUALIFICATION.json` never becomes update acceptance.
+Earlier source-bound results stay separate, and the public release's existing
+qualification gate is unchanged.
+
 The existing upgrade-qualification entry point accepts `--full-target` for this
 workflow. It creates a signed/notarized build-zero fixture in an owned runner
 folder, serves a signed feed on an allocated loopback port, and invokes the
