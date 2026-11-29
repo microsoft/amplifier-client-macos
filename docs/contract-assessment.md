@@ -303,3 +303,21 @@ its DMG is `202ccf603e7e4a73365720def5805683f00370ed410dd2449c700b015508e2cb`.
 `HOST-SETUP-CANDIDATE.json` binds original host and native producer runs, source
 and final asset hashes. This qualifies the distribution container, not button
 interaction, an installed host journey or a new public release.
+
+The separate [Intel Host Setup container](https://github.com/microsoft/amplifier-client-macos/actions/runs/46221935134)
+at native source `425130d71b55527fc9e0415655691c141790e082` passed the same
+signing/notarization path with its original Intel host. Its ZIP is SHA-256
+`adf5d4930b9b0e534487bc29c978be3ae35c9c35c135b9a34ea5acea86cc0a21`;
+its DMG is `83590f2cb27d16e3fbc9562f5c14acb79a572b478c31869b93b523906e807c33`.
+
+### Transient trust helper containment
+
+Native source `4789dfc2f178bc6e6f1c2fc91445d8047a38aef2` separately fixes
+timeout recovery for temporary certificate helpers. Its [Mac checks](https://github.com/microsoft/amplifier-client-macos/actions/runs/46222725260)
+passed 70 tests and universal/standalone compilation. A real shell child that
+ignored TERM was settled with its process group in 1.491 seconds; the test
+verified that child and group had ended while an independent process remained
+alive. Normal completion, retained unknown state, completed-trust recovery,
+changed offers, concurrent windows and explicit settled retry also passed.
+The 30 release-tool tests passed. No OS certificate prompt was answered in
+these tests, and earlier signed containers do not include this newer fix.
