@@ -215,3 +215,18 @@ service and session, keeps unread separate from the current status, and counts
 the resulting chat bubbles including working chats. Dismissing a bubble records
 the displayed occurrences' exact fingerprints. Earlier v1 hosts retain the
 existing notice-based status until their service is updated.
+
+## Complete-download update-channel candidate (2026-11-29)
+
+MR4's complete-download continuity now uses the existing Sparkle updater with
+separate architecture-specific full feeds. The signed producer reuses Unified's
+canonical composer, exact public host selections and unchanged host archives;
+its publisher rejects lost full channels, host downgrades and client-only
+archive substitution. Existing client-only updates retain their feed and assets.
+The full app rejects an inherited client-only feed before Sparkle starts.
+
+Synthetic release tests cover the selection, bytes, feed identity and publication
+boundary. Native Swift, Developer ID/notarization and real full-package Sparkle
+upgrade evidence remain separate and must be recorded before public availability.
+Reviewed canonical composer: Unified `7dbd153cd5f3c11c48dedd528a76f932139d9ab0`;
+that candidate reference is not a released host selection.

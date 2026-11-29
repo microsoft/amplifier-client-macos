@@ -17,8 +17,11 @@ printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | swift scripts/verify-update-key.s
 # Only the archive belongs in Sparkle's source directory; metadata is not an update.
 tempo_feed_dir=$(mktemp -d)
 trap 'rm -rf "$tempo_feed_dir"' EXIT
-cp dist/Amplifier-macOS.zip "$tempo_feed_dir/"
-cp RELEASE_NOTES.md "$tempo_feed_dir/Amplifier-macOS.md"
+tempo_archive=${1:-dist/Amplifier-macOS.zip}
+tempo_feed=${2:-dist/appcast.xml}
+tempo_archive_name=$(basename "$tempo_archive")
+cp "$tempo_archive" "$tempo_feed_dir/"
+cp RELEASE_NOTES.md "$tempo_feed_dir/${tempo_archive_name%.zip}.md"
 printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/generate_appcast \
   --ed-key-file - --maximum-deltas 0 --embed-release-notes \
   --download-url-prefix "$AMPLIFIER_UPDATE_DOWNLOAD_PREFIX" -o "$tempo_feed_dir/appcast.xml" "$tempo_feed_dir"
@@ -34,4 +37,4 @@ if len(enclosures) != 1 or not enclosures[0].get('{http://www.andymatuschak.org/
 PY
 printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update \
   --verify --ed-key-file - "$tempo_feed_dir/appcast.xml"
-cp "$tempo_feed_dir/appcast.xml" dist/appcast.xml
+cp "$tempo_feed_dir/appcast.xml" "$tempo_feed"

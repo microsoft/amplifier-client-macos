@@ -86,8 +86,8 @@ listener and remove the fixture. Never publish that artifact as an installer.
 The workflow validates the tag/version and that its commit belongs to main,
 then builds that exact revision. The publisher rechecks the public tag against
 build metadata, product/bundle identity, version/build, checksums and appcast.
-It refuses an existing release or a backward build. It uploads the five allowed
-assets to a draft and only then makes the release latest. Never replace assets
+It refuses an existing release or a backward build. It uploads the explicit
+client and selected complete-package asset allowlist to a draft and only then makes the release latest. Never replace assets
 in a published release; make a new version. A failed draft needs deliberate
 inspection/cleanup before retrying publication.
 
@@ -97,6 +97,37 @@ Archive URLs are version-specific under `/releases/download/vX.Y.Z/`.
 Sparkle verifies signed feeds and archives before extraction; users choose when
 to install. The public key is checked against the signing seed before generation.
 Unconfigured development builds never claim an automatic update channel exists.
+
+## Complete downloads and update continuity
+
+The same signed workflow accepts `full_host_tag` to add the two complete Mac
+downloads. It selects only existing stable Unified release assets whose exact
+manifest, source tag and checksums agree and whose native runtime already has
+Developer ID signatures. Development host artifacts cannot be made public by
+signing only the outer app. Until Unified publishes those standalone assets,
+this input fails clearly; it does not turn candidate artifacts into releases.
+
+The builder runs Unified's composer from that exact released source and embeds
+the original host ZIP unchanged. It then uses the existing Mac signing,
+notarization, disk-image and Sparkle signing tools. Each complete download has
+its own architecture-specific ZIP, DMG, metadata and signed feed named
+`appcast-full-darwin-aarch64.xml` or `appcast-full-darwin-x86_64.xml`.
+The ordinary universal client retains `appcast.xml` and its existing filenames.
+All use the same Sparkle owner, bundle identity and increasing client build.
+
+Leaving `full_host_tag` blank preserves and revalidates the previous public
+release's exact host selections automatically. Once a complete channel exists,
+publication refuses to remove it or downgrade its bundled host. The latest
+redirect changes only after all selected feeds and downloads exist. A complete
+app also refuses an accidentally inherited client-only feed. These rules keep
+the next client update from silently removing its first-install experience.
+
+Replacing Amplifier.app does not replace an installed Unified service. That
+service continues to own its data, independent host updates and rollback; the
+bundled payload is an input to explicit setup on a computer needing a host.
+Real signed Sparkle upgrades for both complete channels still require native
+qualification before their first publication. Source tests and a successful
+standalone host update are not that evidence.
 
 ## Evidence and privacy
 

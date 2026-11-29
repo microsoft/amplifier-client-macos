@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import Sparkle
+import ClientCore
 
 /// Sparkle owns verification, staging, installation, rollback and relaunch.
 /// A development build without an update channel does not poll a feed.
@@ -9,6 +10,16 @@ import Sparkle
     private var failure: String?
     func start() {
         guard controller == nil else { return }
+        if let resources = Bundle.main.resourceURL {
+            let host = resources.appendingPathComponent("Host", isDirectory: true)
+            let exists = FileManager.default.fileExists(atPath: host.path)
+            let delivery = try? Data(contentsOf: host.appendingPathComponent("delivery.json"))
+            guard UpdateDistribution.permitsFeed(info: Bundle.main.infoDictionary ?? [:],
+                                                hasHostDirectory: exists, delivery: delivery) else {
+                failure = "This complete download does not have a matching update channel. Download the complete version for your Mac from the official downloads page."
+                return
+            }
+        }
         guard let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
               let url = URLComponents(string: feed), url.scheme == "https", url.host != nil,
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
