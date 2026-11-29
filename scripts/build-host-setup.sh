@@ -14,7 +14,7 @@ python3 - <<'PY'
 import json, plistlib, subprocess
 from pathlib import Path
 base = plistlib.loads(Path('Info.plist').read_bytes())
-info = {key: base[key] for key in ('CFBundleShortVersionString', 'CFBundleVersion', 'LSMinimumSystemVersion', 'NSHighResolutionCapable')}
+info = {key: base[key] for key in ('CFBundleShortVersionString', 'CFBundleVersion', 'LSMinimumSystemVersion', 'NSHighResolutionCapable', 'NSLocalNetworkUsageDescription', 'NSBonjourServices')}
 info.update(CFBundleDisplayName='Amplifier Host Setup', CFBundleName='Amplifier Host Setup',
             CFBundleExecutable='AmplifierHostSetup', CFBundleIdentifier='com.microsoft.amplifier.host-setup',
             CFBundlePackageType='APPL', CFBundleIconFile='Amplifier.icns')

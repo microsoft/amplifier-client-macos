@@ -24,9 +24,21 @@ download has no embedded payload and keeps the existing connection screen.
 
 This adapter is a draft integration. Exact signed full-package assembly and an
 ARM64 Sparkle update are qualified in the [assessment](contract-assessment.md).
-Native certificate interaction, nearby-host selection and real network
+Native certificate interaction, physical nearby-host selection and real network
 transitions remain unqualified. No full installer release is claimed by these
 candidate checks.
+
+`NearbyHostBrowser` observes Unified's existing `_amplifier-web._tcp.local.`
+Bonjour publication only while the connection window is open. `NearbyHosts`
+validates the installation-name/HTTPS contract, coalesces duplicate hints and
+rejects conflicting origins. Saved registrations match only their original
+origin; Bonjour's installation ID is not the companion's authenticated host
+identity. Selecting a saved row performs a fresh authenticated identity check.
+Unknown rows enter the existing connection-file confirmation path. No advertised
+address changes a saved credential, registry entry or captured pending action.
+Local-network denial leaves the saved/file paths available. Tailscale alternate
+origins are not silently substituted; that needs an authenticated association
+contract, independent of local discovery.
 
 `HostClient` uses the host's current HTTP API. It attaches a native client,
 follows the advertised bounded sessions/attention/activity collections and polls

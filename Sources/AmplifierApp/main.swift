@@ -844,7 +844,24 @@ enum Keychain {
                 }, guidedConnection: HostSetupRunner.available ? { [weak self] in
                     guard let self else { return }
                     if self.hostConnection?.window?.isVisible != true {
-                        self.hostConnection = HostConnectionWindow { [weak self] origin in
+                        self.hostConnection = HostConnectionWindow(savedServices: self.registry.services,
+                            verifySaved: { [weak self] saved in
+                                guard let self, self.registry.services.contains(saved), !saved.paused,
+                                      let identity = saved.hostIdentity else {
+                                    throw HostSetupError.incomplete("This saved connection needs attention in Connection settings.")
+                                }
+                                guard let token = try await Task.detached(operation: { try Keychain.read(saved.address) }).value, !token.isEmpty else {
+                                    throw HostSetupError.incomplete("Connect this Mac again in Connection settings.")
+                                }
+                                let client = HostClient(endpoint: saved.endpoint, token: token, clientID: self.journal.clientID)
+                                defer { client.cancelRequests() }
+                                try await client.verifyHostIdentity(identity)
+                                guard self.registry.services.contains(saved), !saved.paused else { throw CompanionError.changedService }
+                            }, openSaved: { saved in
+                                // Opening a verified saved destination does not retarget a
+                                // composer, registration, credential or pending reply.
+                                WebAppOpener.open(saved.endpoint.url, focusExisting: true)
+                            }, manual: { [weak self] in self?.settings?.enterAddress() }) { [weak self] origin in
                             self?.settings?.connectLocalHost(origin)
                         }
                     }

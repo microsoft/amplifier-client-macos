@@ -193,7 +193,7 @@ enum ConnectionAction { case pause, resume, forget }
         pairingButton.bezelStyle = .rounded; pairingButton.target = self; pairingButton.action = #selector(beginPairing)
         connection.addSubview(pairingButton)
         if guidedConnection != nil {
-            let file = NSButton(title: "Use a connection file…", target: self, action: #selector(openConnectionFile))
+            let file = NSButton(title: "Find a computer…", target: self, action: #selector(openConnectionFile))
             file.frame = NSRect(x: 232, y: 244, width: 260, height: 32); file.bezelStyle = .rounded
             connection.addSubview(file)
         }
@@ -286,6 +286,11 @@ enum ConnectionAction { case pause, resume, forget }
         catch { result.textColor = .systemRed; result.stringValue = error.localizedDescription }
     }
     @objc private func addService() {
+        guard pairingTask == nil else { return }
+        if let guidedConnection { guidedConnection(); return }
+        enterAddress()
+    }
+    func enterAddress() {
         guard pairingTask == nil else { return }
         selectRecord(nil); result.stringValue = "Enter the address of another Amplifier service."
         result.textColor = .secondaryLabelColor; window?.makeFirstResponder(address)

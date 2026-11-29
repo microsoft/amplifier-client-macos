@@ -29,5 +29,9 @@
     </dict>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Find nearby Amplifier computers so you can choose one without entering an address.</string>
+    <key>NSBonjourServices</key>
+    <array><string>_amplifier-web._tcp</string></array>
 </dict>
 </plist>

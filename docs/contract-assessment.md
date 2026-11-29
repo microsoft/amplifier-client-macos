@@ -12,7 +12,7 @@ transitions and shared ecosystem-map publication remain separate work.
 
 The receiving-device path is implemented in the same draft: both full-app
 first setup and standalone Host Setup offer **Connect to another computer**.
-The full app also offers **Use a connection file** in Connection settings.
+The full app also offers **Find a computer** in Connection settings.
 The native file picker previews the canonical helper's comparison code; an
 explicit matching-code action passes the exact preview digest to Unified's
 validator and leaves certificate approval to macOS. Continue opens the browser
@@ -22,6 +22,14 @@ the standalone setup helper supplies that optional receiving-device path.
 Source/native compilation is qualified; actual button/prompt interaction and
 real LAN name resolution remain separate acceptance. Certificate trust alone
 does not establish that the remote host is currently reachable.
+
+The draft now adds a shared saved/nearby picker using the host's existing Bonjour
+publication. Its pure selection and authenticated-probe tests cover malformed
+hints, conflicting advertised origins, duplicate observations, saved pause and
+identity preservation, and changed-host rejection at the original credential
+destination. Native compilation and actual browsing are separate checks. The
+browser is scoped to this window; unknown hosts retain the file/code/OS-trust
+flow. LAN-to-Tailscale alternate-route association remains unimplemented.
 
 The canonical [ARM64 signed host run](https://github.com/microsoft/amplifier-client-macos/actions/runs/46216255234)
 and [Intel signed host run](https://github.com/microsoft/amplifier-client-macos/actions/runs/46217244858)

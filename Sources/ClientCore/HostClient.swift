@@ -114,6 +114,13 @@ public final class HostClient {
     public func attach() async throws {
         try await discover(deadline: nil)
     }
+    /// Read-only saved-host selection. The caller supplies the existing origin
+    /// and credential; Bonjour never supplies a replacement destination.
+    public func verifyHostIdentity(_ expected: String) async throws {
+        guard !expected.isEmpty, endpoint.url.scheme == "https" else { throw CompanionError.changedHost }
+        let identity = try await discover(deadline: Date().addingTimeInterval(20), cache: false)
+        guard identity.host == expected else { throw CompanionError.changedHost }
+    }
     @discardableResult
     private func discover(deadline: Date?, cache: Bool = true) async throws -> (host: String, instance: String) {
         let data = try await request(endpoint.route("api", "clients", "attach"),

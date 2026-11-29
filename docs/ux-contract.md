@@ -222,6 +222,16 @@ name. Duplicate custom names include the address. Attention/work totals describe
 currently available services; a partial outage is explicitly labeled unavailable,
 not silently reported as a complete zero. Paused services are labeled disconnected.
 
+The full download's Add flow and standalone setup offer saved and nearby
+computers by name, with a connection file when discovery is unavailable and
+an advanced address entry in the companion. Nearby names are untrusted hints.
+A saved selection checks its original HTTPS origin with its existing credential
+and pinned authenticated host identity before opening it. It does not resume a
+paused connection, change a registration/default, or retarget a pending reply.
+An unknown selection requires a matching connection file, independent code
+comparison, OS certificate confirmation and normal browser sign-in/pairing.
+Seeing a computer nearby never grants trust or proves it is reachable.
+
 The composer offers a new-chat destination and chats for each connected service.
 The chosen destination stays attached to unfinished input even when that service
 goes offline. An unavailable destination keeps the draft editable and sends nothing;
