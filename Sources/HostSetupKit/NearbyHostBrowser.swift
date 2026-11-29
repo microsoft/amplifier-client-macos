@@ -3,7 +3,7 @@ import Foundation
 import ClientCore
 
 /// Window-scoped Bonjour observation; no scans, credentials, or trust changes.
-@MainActor final class NearbyHostBrowser: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+@MainActor final class NearbyHostBrowser: NSObject, @preconcurrency NetServiceBrowserDelegate, @preconcurrency NetServiceDelegate {
     private let browser = NetServiceBrowser()
     private var services: [ObjectIdentifier: NetService] = [:]
     private var hints: [ObjectIdentifier: NearbyHostHint] = [:]
@@ -12,6 +12,7 @@ import ClientCore
     func start() {
         guard !active else { return }; active = true
         browser.delegate = self
+        browser.schedule(in: .main, forMode: .common)
         browser.searchForServices(ofType: "_amplifier-web._tcp.", inDomain: "local.")
     }
     func stop() {
@@ -22,11 +23,15 @@ import ClientCore
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         guard active, services.count < 64 else { return }
         services[ObjectIdentifier(service)] = service; service.delegate = self
+        service.schedule(in: .main, forMode: .common)
         service.resolve(withTimeout: 5)
     }
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
         let key = ObjectIdentifier(service)
-        services.removeValue(forKey: key)?.stopMonitoring(); hints.removeValue(forKey: key)
+        if let removed = services.removeValue(forKey: key) {
+            removed.stopMonitoring(); removed.stop(); removed.delegate = nil
+        }
+        hints.removeValue(forKey: key)
         changed?(Array(hints.values), nil)
     }
     func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
