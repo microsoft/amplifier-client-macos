@@ -315,7 +315,8 @@ enum ConnectionAction { case pause, resume, forget }
     func connectLocalHost(_ origin: String) {
         guard pairingTask == nil else { return }
         showConnection(); selectRecord(nil)
-        address.stringValue = origin; serviceName.stringValue = "This Mac"
+        address.stringValue = origin
+        serviceName.stringValue = URLComponents(string: origin)?.host == "localhost" ? "This Mac" : "Amplifier"
         beginPairing()
     }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {

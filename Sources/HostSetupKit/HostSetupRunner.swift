@@ -7,6 +7,14 @@ import ClientCore
 /// decisions. This adapter never resolves packages or replaces an active host.
 public enum HostSetupRunner {
     public struct Outcome { public let result: HostSetupResult; public let browserTrusted: Bool }
+    public struct Connection: Decodable {
+        public let ok: Bool
+        public let origin: String?
+        public let digest: String?
+        public let comparisonCode: String?
+        public let trust: String?
+        public let message: String?
+    }
     static var target: String {
         #if arch(arm64)
         return "darwin-aarch64"
@@ -143,6 +151,37 @@ public enum HostSetupRunner {
         process.arguments = ["open"]
         process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         try process.run() // Existing owner-browser entry owns the sign-in handoff.
+    }
+    /// Inspect or confirm a public connection file with the included host's
+    /// canonical validator. No host is installed or started by this helper.
+    public static func connection(_ data: Data, confirmedDigest: String? = nil) throws -> Connection {
+        guard data.count <= 32_768, let support else { throw HostSetupError.invalidPackage }
+        let selection = try HostPayload(data: read(support.appendingPathComponent("delivery.json"), limit: 16_384), target: target)
+        let archive = support.appendingPathComponent("host.zip")
+        guard try hash(archive) == selection.archiveSHA256 else { throw HostSetupError.invalidPackage }
+        let files = FileManager.default
+        let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Connect-" + UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { if !files.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) { try? files.removeItem(at: stage) } }
+        let extracted = stage.appendingPathComponent("payload", isDirectory: true)
+        guard try run(URL(fileURLWithPath: "/usr/bin/ditto"), ["-x", "-k", archive.path, extracted.path], directory: stage).0 == 0,
+              try hash(extracted.appendingPathComponent("bundle.json")) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
+        let offer = stage.appendingPathComponent("connection.json")
+        try privateWrite(data, to: offer)
+        var arguments = ["-B", "-I", "-m", "amplifier_web.consumer_connection", "--offer-file", offer.path]
+        if let confirmedDigest { arguments += ["--confirmed-digest", confirmedDigest] }
+        let output = try run(extracted.appendingPathComponent("python/bin/python3.13"), arguments, directory: stage)
+        guard let last = String(data: output.1, encoding: .utf8)?.split(separator: "\n").last,
+              let result = try? JSONDecoder().decode(Connection.self, from: Data(last.utf8)) else { throw HostSetupError.invalidPackage }
+        guard output.0 == 0, result.ok else { throw HostSetupError.incomplete(result.message ?? "The secure connection was not confirmed. You can try again when you are ready.") }
+        guard let origin = result.origin, let url = URLComponents(string: origin), url.scheme == "https",
+              url.host?.range(of: #"^amplifier-[a-f0-9]{32}\.local$"#, options: .regularExpression) != nil,
+              let port = url.port, (1...65535).contains(port), url.user == nil, url.password == nil,
+              url.path.isEmpty, url.query == nil, url.fragment == nil,
+              result.digest?.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+              result.comparisonCode?.range(of: #"^(?:[A-Z2-7]{4}-){5}[A-Z2-7]{4}$"#, options: .regularExpression) != nil,
+              confirmedDigest == nil || (result.digest == confirmedDigest && ["added", "present"].contains(result.trust ?? "")) else { throw HostSetupError.invalidPackage }
+        return result
     }
 }
 #endif

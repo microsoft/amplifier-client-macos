@@ -15,6 +15,7 @@ import ClientCore
     private var result: HostSetupResult?
     private var busy = false
     private var trusted = false
+    private var remoteConnection: HostConnectionWindow?
 
     public init(browserOnly: Bool = false, connect: @escaping (String?) -> Void) {
         self.connect = connect
@@ -32,7 +33,6 @@ import ClientCore
         if browserOnly {
             heading.stringValue = "Set up Amplifier on this Mac"
             detail.stringValue = "Everything you need is included. Amplifier runs in the background, including after you sign in. You use it in your browser; the companion app is optional."
-            other.title = "Close"
         }
         primary.bezelStyle = .rounded; primary.target = self; primary.action = #selector(continueSetup)
         primary.keyEquivalent = "\r"
@@ -51,14 +51,24 @@ import ClientCore
     public required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     private func working(_ text: String) {
         busy = true; primary.isEnabled = false; other.isEnabled = false
+        window?.standardWindowButton(.closeButton)?.isEnabled = false
         detail.stringValue = text; progress.isHidden = false; progress.startAnimation(nil)
     }
     private func settled() {
         busy = false; primary.isEnabled = true; other.isEnabled = true
+        window?.standardWindowButton(.closeButton)?.isEnabled = true
         progress.stopAnimation(nil); progress.isHidden = true
     }
     @objc private func connectElsewhere() {
-        guard !busy else { return }; close(); connect(nil)
+        guard !busy else { return }
+        remoteConnection = HostConnectionWindow { [weak self] origin in
+            guard let self else { return }
+            if self.browserOnly {
+                guard let url = URL(string: origin), NSWorkspace.shared.open(url) else { return }
+            }
+            self.close(); self.connect(origin)
+        }
+        remoteConnection?.showWindow(nil)
     }
     @objc private func continueSetup() {
         guard !busy else { return }
@@ -104,7 +114,7 @@ import ClientCore
                 // The installed owner observes/reuses completed setup; an
                 // interrupted first setup resumes only its identical payload.
                 self.primary.title = "Check setup again"
-                self.other.title = self.browserOnly ? "Close" : "Open connection settings…"
+                self.other.title = "Connect to another computer…"
             }
         }
     }
