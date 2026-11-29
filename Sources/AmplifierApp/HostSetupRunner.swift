@@ -66,7 +66,7 @@ enum HostSetupRunner {
         let selection = try HostPayload(data: read(support.appendingPathComponent("delivery.json"), limit: 16_384), target: target)
         let archive = support.appendingPathComponent("host.zip")
         let manifest = support.appendingPathComponent("host.manifest.json")
-        guard try hash(archive) == selection.archiveSHA256, hash(manifest) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
+        guard try hash(archive) == selection.archiveSHA256, try hash(manifest) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
         let files = FileManager.default
         let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Setup-" + UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -110,7 +110,7 @@ enum HostSetupRunner {
         if try run(security, verification, directory: stage, timeout: 20).0 == 0 { return }
         let keychain = files.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
         guard try run(security, ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-s", "localhost", "-k", keychain.path, publicRoot.path], directory: stage).0 == 0,
-              run(security, verification, directory: stage, timeout: 20).0 == 0 else {
+              try run(security, verification, directory: stage, timeout: 20).0 == 0 else {
             throw HostSetupError.incomplete("Browser access was not enabled. You can try again when you are ready to allow the connection.")
         }
     }
