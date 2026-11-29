@@ -2,13 +2,22 @@
 # Package a stapled app for Finder installation; Sparkle continues to use the ZIP.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+tempo_app=${1:-"$PWD/dist/Amplifier.app"}
+tempo_dmg=${2:-"$PWD/dist/Amplifier-macOS.dmg"}
+tempo_kind=${3:-desktop}
+[[ "$tempo_kind" == desktop || "$tempo_kind" == host-setup ]] || { echo 'Choose desktop or host-setup.' >&2; exit 1; }
 tempo_stage=$(mktemp -d)
 trap 'rm -rf "$tempo_stage"' EXIT
-ditto 'dist/Amplifier.app' "$tempo_stage/Amplifier.app"
+ditto "$tempo_app" "$tempo_stage/$(basename "$tempo_app")"
 ln -s /Applications "$tempo_stage/Applications"
-cp Install.txt "$tempo_stage/Install.txt"
-tempo_dmg="$PWD/dist/Amplifier-macOS.dmg"
-hdiutil create -volname 'Amplifier for Mac' -srcfolder "$tempo_stage" -format UDZO -ov "$tempo_dmg"
+tempo_volume='Amplifier for Mac'
+if [[ "$tempo_kind" == host-setup ]]; then
+  cp Install-Host-Setup.txt "$tempo_stage/Install.txt"
+  tempo_volume='Amplifier Host Setup'
+else
+  cp Install.txt "$tempo_stage/Install.txt"
+fi
+hdiutil create -volname "$tempo_volume" -srcfolder "$tempo_stage" -format UDZO -ov "$tempo_dmg"
 if [[ "${AMPLIFIER_REQUIRE_NOTARIZATION:-0}" == 1 ]]; then
     [[ -n "${AMPLIFIER_SIGNING_IDENTITY:-}" && "$AMPLIFIER_SIGNING_IDENTITY" != '-' ]] || { echo 'Developer ID is required for a release disk image.' >&2; exit 1; }
     tempo_sign_options=(--sign "$AMPLIFIER_SIGNING_IDENTITY" --timestamp)
