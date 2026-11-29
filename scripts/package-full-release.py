@@ -34,7 +34,9 @@ def compose(row, output, checkout, archive):
         raise ValueError('Canonical composer source changed')
     files = names(row['target'])
     with tempfile.TemporaryDirectory(prefix='amplifier-full-compose-') as temporary:
-        composed = Path(temporary) / 'composed'
+        # macOS spells its default temporary directory through /var -> /private/var.
+        # The canonical installer intentionally rejects aliased staging parents.
+        composed = Path(temporary).resolve() / 'composed'
         run(sys.executable, checkout / 'scripts/package_consumer_desktop.py',
             '--client', output / 'Amplifier.app', '--client-manifest', output / 'CLIENT-INFO.json',
             '--host-archive', archive, '--output', composed,

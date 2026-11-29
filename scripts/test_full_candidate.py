@@ -4,6 +4,7 @@ from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from full_update_channels import REPO
 import test_full_updates
@@ -17,6 +18,7 @@ def module(name, file):
 
 candidate = module('full_candidate', 'package-full-candidate.py')
 upgrade = module('full_upgrade', 'full-upgrade-qualification.py')
+release = module('full_release_test', 'package-full-release.py')
 
 
 class CandidateTests(unittest.TestCase):
@@ -57,6 +59,25 @@ class CandidateTests(unittest.TestCase):
         (self.root / 'archive' / self.info['archive']['name']).write_bytes(b'replaced')
         with self.assertRaisesRegex(ValueError, 'bytes changed'):
             candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+
+    def test_composer_passes_a_canonical_parent_when_native_temp_is_an_alias(self):
+        real = self.root / 'actual-temp'; real.mkdir()
+        alias = self.root / 'temp-alias'; alias.symlink_to(real, target_is_directory=True)
+        output = self.root / 'client'; output.mkdir()
+        (output / 'BUILD-INFO.json').write_text(json.dumps({'notarizationRequired': True, 'diskImageNotarizationRequired': True}))
+        row = candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+        class BeforeSigning(Exception):
+            pass
+        with patch.dict('os.environ', AMPLIFIER_REQUIRE_NOTARIZATION='1'), \
+             patch.object(release.subprocess, 'check_output', return_value=row['source'] + '\n'), \
+             patch.object(tempfile, 'tempdir', str(alias)), \
+             patch.object(release, 'run', side_effect=BeforeSigning) as run:
+            with self.assertRaises(BeforeSigning):
+                release.compose(row, output, self.root, self.root / 'archive' / row['asset_name'])
+        args = run.call_args.args
+        destination = Path(args[args.index('--output') + 1])
+        self.assertTrue(destination.is_relative_to(real))
+        self.assertNotIn('temp-alias', destination.parts)
 
     def test_full_upgrade_keeps_target_feed_and_original_host_then_requires_actual_replacement(self):
         fixture = test_full_updates.FullUpdateTests('test_composition_keeps_original_host_bytes_and_changes_only_full_copy_feed')
