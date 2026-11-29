@@ -2,12 +2,14 @@ import Foundation
 
 public enum HostSetupError: LocalizedError {
     case unavailable, invalidPackage, wrongComputer, incomplete(String), existingInstallation
+    case trustCheckRequired(String), trustRetryAvailable(String)
     public var errorDescription: String? {
         switch self {
         case .unavailable: return "This download does not include setup for this Mac."
         case .invalidPackage: return "This setup download could not be verified. Download Amplifier again."
         case .wrongComputer: return "This download is for a different kind of Mac."
         case .incomplete(let message): return message
+        case .trustCheckRequired(let message), .trustRetryAvailable(let message): return message
         case .existingInstallation: return "Amplifier is already installed here. Use its own update controls; your existing work is kept."
         }
     }

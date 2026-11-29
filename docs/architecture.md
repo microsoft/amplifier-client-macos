@@ -22,6 +22,17 @@ alone never enables Continue. Native certificate confirmation is a separate
 action, followed by the existing restricted browser pairing flow. A client-only
 download has no embedded payload and keeps the existing connection screen.
 
+Transient certificate helpers use a dedicated POSIX process group. The native
+runner retains its direct child until all group signals finish, preventing PID
+reuse from redirecting cleanup. Host installation/service supervision stays on
+its separate lifecycle path. A timed-out trust request keeps its public material
+and an owner-only operation record keyed by host identity, not the current leaf
+certificate or offer digest. Reopening either native app checks that operation
+before starting another. Check again uses read-only OS trust verification;
+completed trust can continue, and a known-settled unverified request offers an
+explicit retry. An unknown process/effect remains unresolved. No timeout implies
+rollback, and recovery never signals a process ID read from disk.
+
 This adapter is a draft integration. Exact signed full-package assembly and an
 ARM64 and Intel Sparkle updates are qualified in the [assessment](contract-assessment.md).
 Native certificate interaction, physical nearby-host selection and real network

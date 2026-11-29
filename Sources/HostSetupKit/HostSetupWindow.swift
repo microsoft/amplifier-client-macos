@@ -15,6 +15,7 @@ import ClientCore
     private var result: HostSetupResult?
     private var busy = false
     private var trusted = false
+    private var retryTrust = false
     private var remoteConnection: HostConnectionWindow?
 
     public init(browserOnly: Bool = false, connect: @escaping (String?) -> Void) {
@@ -80,10 +81,11 @@ import ClientCore
             return
         }
         if let result {
+            let retry = retryTrust; retryTrust = false
             working("Enabling this Mac’s secure connection. macOS may ask you to confirm with your password.")
             Task { [weak self] in
                 do {
-                    try await Task.detached { try HostSetupRunner.allowLocalBrowser(result) }.value
+                    try await Task.detached { try HostSetupRunner.allowLocalBrowser(result, retrySettled: retry) }.value
                     guard let self else { return }
                     self.settled(); self.trusted = true
                     self.heading.stringValue = "Amplifier is ready"
@@ -94,7 +96,9 @@ import ClientCore
                 } catch {
                     guard let self else { return }; self.settled()
                     self.detail.stringValue = error.localizedDescription
-                    self.primary.title = "Enable secure connection"
+                    if case HostSetupError.trustRetryAvailable = error {
+                        self.retryTrust = true; self.primary.title = "Try connection again"
+                    } else { self.primary.title = "Check connection again" }
                 }
             }
             return

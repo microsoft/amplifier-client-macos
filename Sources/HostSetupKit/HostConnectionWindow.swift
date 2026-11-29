@@ -23,6 +23,7 @@ import ClientCore
     private var preview: HostSetupRunner.Connection?
     private var busy = false
     private var confirmedOrigin: String?
+    private var retryTrust = false
 
     public init(savedServices: [RegisteredService] = [],
                 verifySaved: ((RegisteredService) async throws -> Void)? = nil,
@@ -92,7 +93,7 @@ import ClientCore
                 catch { guard let self else { return }; self.working(false); self.detail.stringValue = error.localizedDescription }
             }
         } else if let hint = choice.hint {
-            selectedHint = hint; offer = nil; preview = nil; confirmedOrigin = nil; code.stringValue = ""
+            selectedHint = hint; offer = nil; preview = nil; confirmedOrigin = nil; retryTrust = false; code.stringValue = ""
             detail.stringValue = "Choose the connection file from " + hint.name + ", then compare its code on both computers."
             action.title = "Choose connection file…"; action.keyEquivalent = ""
             proceed()
@@ -110,15 +111,22 @@ import ClientCore
         guard !busy else { return }
         if let confirmedOrigin { close(); connect(confirmedOrigin); return }
         if let offer, let digest = preview?.digest {
+            let retry = retryTrust; retryTrust = false
             working(true); detail.stringValue = "Allow this secure connection when macOS asks."
             Task { [weak self] in
                 do {
-                    let result = try await Task.detached { try HostSetupRunner.connection(offer, confirmedDigest: digest) }.value
+                    let result = try await Task.detached { try HostSetupRunner.connection(offer, confirmedDigest: digest, retrySettled: retry) }.value
                     guard let self else { return }; self.working(false)
                     self.confirmedOrigin = result.origin
                     self.detail.stringValue = "This Mac now recognizes the secure connection. Continue to open Amplifier and sign in."
                     self.action.title = "Continue"; self.action.keyEquivalent = "\r"
-                } catch { guard let self else { return }; self.working(false); self.detail.stringValue = error.localizedDescription }
+                } catch {
+                    guard let self else { return }; self.working(false); self.detail.stringValue = error.localizedDescription
+                    if case HostSetupError.trustRetryAvailable = error {
+                        self.retryTrust = true; self.action.title = "Try connection again"
+                    } else { self.action.title = "Check connection again" }
+                    self.action.keyEquivalent = ""
+                }
             }
             return
         }
@@ -137,7 +145,7 @@ import ClientCore
                     guard self.selectedHint == nil || self.selectedHint!.matchesConnection(origin: result.origin ?? "") else {
                         throw HostSetupError.incomplete("This file belongs to a different computer. Select that computer or choose the matching connection file.")
                     }
-                    self.offer = data; self.preview = result; self.code.stringValue = result.comparisonCode ?? ""
+                    self.offer = data; self.preview = result; self.retryTrust = false; self.code.stringValue = result.comparisonCode ?? ""
                     self.detail.stringValue = "Compare this code with secure setup on the original computer. Continue only when every group matches."
                     self.action.title = "The codes match — connect"
                     // Comparison is deliberate; Return must not accept it by accident.

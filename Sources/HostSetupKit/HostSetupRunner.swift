@@ -44,6 +44,29 @@ public enum HostSetupRunner {
     private static func privateWrite(_ data: Data, to url: URL) throws {
         guard FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw HostSetupError.invalidPackage }
     }
+    /// Transient trust/verification helpers have their own contained process
+    /// group. Host installation and service supervision never use this path.
+    private static func runTransient(_ executable: URL, _ arguments: [String], directory: URL,
+                                     pidFile: URL? = nil, timeout: Double = 240) throws -> (Int32, Data) {
+        let log = directory.appendingPathComponent(UUID().uuidString + ".log")
+        try privateWrite(Data(), to: log)
+        do {
+            let status = try TransientHelper.run(executable, arguments, directory: directory, log: log, pidFile: pidFile, timeout: timeout)
+            return (status, try read(log, limit: 1_048_576))
+        } catch {
+            try privateWrite(Data(), to: directory.appendingPathComponent("keep-for-recovery"))
+            throw error
+        }
+    }
+    private static func verifyBrowserCertificate(_ certificate: URL, hostname: String) throws -> Bool {
+        do {
+            return try runTransient(URL(fileURLWithPath: "/usr/bin/security"),
+                ["verify-cert", "-c", certificate.path, "-p", "ssl", "-s", hostname],
+                directory: certificate.deletingLastPathComponent(), timeout: 20).0 == 0
+        } catch {
+            throw HostSetupError.trustCheckRequired("macOS has not finished checking this connection. Check again to see its result.")
+        }
+    }
     /// Runs off the main actor, without shell expansion or inherited Python settings.
     private static func run(_ executable: URL, _ arguments: [String], directory: URL, timeout: Double = 240) throws -> (Int32, Data) {
         let log = directory.appendingPathComponent(UUID().uuidString + ".log")
@@ -119,7 +142,7 @@ public enum HostSetupRunner {
         // never changes the Keychain or opens an untrusted browser page.
         return Outcome(result: result, browserTrusted: false)
     }
-    public static func allowLocalBrowser(_ result: HostSetupResult) throws {
+    public static func allowLocalBrowser(_ result: HostSetupResult, retrySettled: Bool = false) throws {
         guard result.ready, let savedRoot = result.root, let network = result.network,
               savedRoot == destination.resolvingSymlinksInPath().path else { throw HostSetupError.invalidPackage }
         let root = URL(fileURLWithPath: savedRoot).appendingPathComponent("app/config/tls", isDirectory: true)
@@ -130,18 +153,17 @@ public enum HostSetupRunner {
               SHA256.hash(data: der).map({ String(format: "%02X", $0) }).joined(separator: ":") == network.caFingerprint
         else { throw HostSetupError.invalidPackage }
         let files = FileManager.default
-        let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Connection-" + UUID().uuidString, isDirectory: true)
-        try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { if !files.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) { try? files.removeItem(at: stage) } }
-        let publicRoot = stage.appendingPathComponent("root.pem"), publicLeaf = stage.appendingPathComponent("server.pem")
-        try privateWrite(ca, to: publicRoot); try privateWrite(leaf, to: publicLeaf)
-        let security = URL(fileURLWithPath: "/usr/bin/security")
-        let verification = ["verify-cert", "-c", publicLeaf.path, "-p", "ssl", "-s", "localhost"]
-        if try run(security, verification, directory: stage, timeout: 20).0 == 0 { return }
-        let keychain = files.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
-        guard try run(security, ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-s", "localhost", "-k", keychain.path, publicRoot.path], directory: stage).0 == 0,
-              try run(security, verification, directory: stage, timeout: 20).0 == 0 else {
-            throw HostSetupError.incomplete("Browser access was not enabled. You can try again when you are ready to allow the connection.")
+        let operation = try TrustOperation(key: "local:" + savedRoot, hostname: "localhost", certificate: leaf)
+        try operation.perform(retrySettled: retrySettled, verify: verifyBrowserCertificate) { stage in
+            let publicRoot = stage.appendingPathComponent("root.pem")
+            try privateWrite(ca, to: publicRoot)
+            let keychain = files.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
+            guard try runTransient(URL(fileURLWithPath: "/usr/bin/security"),
+                ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-s", "localhost", "-k", keychain.path, publicRoot.path],
+                directory: stage, pidFile: stage.appendingPathComponent("active.pid")).0 == 0,
+                  try verifyBrowserCertificate(stage.appendingPathComponent("server.pem"), hostname: "localhost") else {
+                throw HostSetupError.incomplete("Browser access was not confirmed.")
+            }
         }
     }
     public static func open(_ result: HostSetupResult) throws {
@@ -154,7 +176,7 @@ public enum HostSetupRunner {
     }
     /// Inspect or confirm a public connection file with the included host's
     /// canonical validator. No host is installed or started by this helper.
-    public static func connection(_ data: Data, confirmedDigest: String? = nil) throws -> Connection {
+    public static func connection(_ data: Data, confirmedDigest: String? = nil, retrySettled: Bool = false) throws -> Connection {
         guard data.count <= 32_768, let support else { throw HostSetupError.invalidPackage }
         let selection = try HostPayload(data: read(support.appendingPathComponent("delivery.json"), limit: 16_384), target: target)
         let archive = support.appendingPathComponent("host.zip")
@@ -168,9 +190,8 @@ public enum HostSetupRunner {
               try hash(extracted.appendingPathComponent("bundle.json")) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
         let offer = stage.appendingPathComponent("connection.json")
         try privateWrite(data, to: offer)
-        var arguments = ["-B", "-I", "-m", "amplifier_web.consumer_connection", "--offer-file", offer.path]
-        if let confirmedDigest { arguments += ["--confirmed-digest", confirmedDigest] }
-        let output = try run(extracted.appendingPathComponent("python/bin/python3.13"), arguments, directory: stage)
+        let arguments = ["-B", "-I", "-m", "amplifier_web.consumer_connection", "--offer-file", offer.path]
+        let output = try runTransient(extracted.appendingPathComponent("python/bin/python3.13"), arguments, directory: stage)
         guard let last = String(data: output.1, encoding: .utf8)?.split(separator: "\n").last,
               let result = try? JSONDecoder().decode(Connection.self, from: Data(last.utf8)) else { throw HostSetupError.invalidPackage }
         guard output.0 == 0, result.ok else { throw HostSetupError.incomplete(result.message ?? "The secure connection was not confirmed. You can try again when you are ready.") }
@@ -180,8 +201,31 @@ public enum HostSetupRunner {
               url.path.isEmpty, url.query == nil, url.fragment == nil,
               result.digest?.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
               result.comparisonCode?.range(of: #"^(?:[A-Z2-7]{4}-){5}[A-Z2-7]{4}$"#, options: .regularExpression) != nil,
-              confirmedDigest == nil || (result.digest == confirmedDigest && ["added", "present"].contains(result.trust ?? "")) else { throw HostSetupError.invalidPackage }
-        return result
+              confirmedDigest == nil || result.digest == confirmedDigest else { throw HostSetupError.invalidPackage }
+        guard let confirmedDigest else { return result }
+        // Only the canonical validator's successful preview permits these
+        // fields to enter the persistent operation/recovery owner.
+        guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let leaf = parsed["serverCertificate"] as? String, let certificate = leaf.data(using: .ascii),
+              let hostname = url.host else { throw HostSetupError.invalidPackage }
+        let operation = try TrustOperation(key: "remote:" + hostname, hostname: hostname, certificate: certificate)
+        var confirmed: Connection?
+        try operation.perform(retrySettled: retrySettled, verify: verifyBrowserCertificate) { retained in
+            let payload = retained.appendingPathComponent("payload", isDirectory: true)
+            try files.moveItem(at: extracted, to: payload)
+            let selectedOffer = retained.appendingPathComponent("connection.json")
+            try privateWrite(data, to: selectedOffer)
+            let answer = try runTransient(payload.appendingPathComponent("python/bin/python3.13"),
+                ["-B", "-I", "-m", "amplifier_web.consumer_connection", "--offer-file", selectedOffer.path,
+                 "--confirmed-digest", confirmedDigest], directory: retained, pidFile: retained.appendingPathComponent("active.pid"))
+            guard answer.0 == 0, let last = String(data: answer.1, encoding: .utf8)?.split(separator: "\n").last,
+                  let value = try? JSONDecoder().decode(Connection.self, from: Data(last.utf8)), value.ok,
+                  value.origin == origin, value.digest == confirmedDigest, value.comparisonCode == result.comparisonCode,
+                  ["added", "present"].contains(value.trust ?? "") else { throw HostSetupError.incomplete("The connection was not confirmed.") }
+            confirmed = value
+        }
+        return confirmed ?? Connection(ok: true, origin: origin, digest: result.digest,
+                                      comparisonCode: result.comparisonCode, trust: "present", message: nil)
     }
 }
 #endif

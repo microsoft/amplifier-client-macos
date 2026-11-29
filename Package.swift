@@ -13,10 +13,12 @@ let package = Package(
     ],
     targets: [
         .target(name: "ClientCore"),
-        .target(name: "HostSetupKit", dependencies: ["ClientCore"]),
+        .target(name: "HostProcess"),
+        .target(name: "HostSetupKit", dependencies: ["ClientCore", "HostProcess"]),
         .executableTarget(name: "HostSetupApp", dependencies: ["HostSetupKit", "ClientCore"]),
         .executableTarget(name: "AmplifierApp", dependencies: ["ClientCore", "HostSetupKit", .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS]))],
                           resources: [.copy("Resources")],
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"], .when(platforms: [.macOS]))]),
-        .testTarget(name: "ClientCoreTests", dependencies: ["ClientCore"])
+        .testTarget(name: "ClientCoreTests", dependencies: ["ClientCore"]),
+        .testTarget(name: "HostSetupKitTests", dependencies: ["HostSetupKit", "ClientCore"])
     ])
