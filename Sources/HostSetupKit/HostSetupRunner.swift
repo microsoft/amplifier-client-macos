@@ -5,8 +5,8 @@ import ClientCore
 
 /// Native first-run adapter. Unified's installed setup owns all host lifecycle
 /// decisions. This adapter never resolves packages or replaces an active host.
-enum HostSetupRunner {
-    struct Outcome { let result: HostSetupResult; let browserTrusted: Bool }
+public enum HostSetupRunner {
+    public struct Outcome { public let result: HostSetupResult; public let browserTrusted: Bool }
     static var target: String {
         #if arch(arm64)
         return "darwin-aarch64"
@@ -15,7 +15,7 @@ enum HostSetupRunner {
         #endif
     }
     static var support: URL? { Bundle.main.resourceURL?.appendingPathComponent("Host", isDirectory: true) }
-    static var available: Bool {
+    public static var available: Bool {
         guard let support else { return false }
         return FileManager.default.fileExists(atPath: support.appendingPathComponent("delivery.json").path)
     }
@@ -61,7 +61,7 @@ enum HostSetupRunner {
         try output.synchronize()
         return (process.terminationStatus, try read(log, limit: 1_048_576))
     }
-    static func install() throws -> Outcome {
+    public static func install() throws -> Outcome {
         guard let support else { throw HostSetupError.unavailable }
         let selection = try HostPayload(data: read(support.appendingPathComponent("delivery.json"), limit: 16_384), target: target)
         let archive = support.appendingPathComponent("host.zip")
@@ -71,11 +71,33 @@ enum HostSetupRunner {
         let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Setup-" + UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { if !files.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) { try? files.removeItem(at: stage) } }
+        let root = destination.resolvingSymlinksInPath()
+        let launcher = root.appendingPathComponent("bin/amplifier-unified")
+        if files.fileExists(atPath: launcher.path) {
+            // An existing host keeps its own version, data and updater. Read
+            // authenticated readiness through that host's verified launcher.
+            func observe() throws -> HostSetupResult {
+                let output = try run(launcher, ["--consumer-setup-observe"], directory: stage)
+                guard output.0 == 0, let last = String(data: output.1, encoding: .utf8)?.split(separator: "\n").last else {
+                    throw HostSetupError.incomplete("The existing Amplifier installation could not be checked. Your files and settings are kept.")
+                }
+                return try HostSetupResult(data: Data(last.utf8), destination: root)
+            }
+            var result = try observe()
+            if !result.ready {
+                // Same registration starts a stopped service; its owner
+                // refuses a different definition and leaves a live host alone.
+                let started = try run(launcher, ["--consumer-setup-service"], directory: stage)
+                guard started.0 == 0 else { throw HostSetupError.incomplete("Amplifier could not start. Its existing installation is kept.") }
+                result = try observe()
+            }
+            guard result.ready else { throw HostSetupError.incomplete(result.service?.message ?? "Amplifier has not finished starting. You can check setup again.") }
+            return Outcome(result: result, browserTrusted: false)
+        }
         let extracted = stage.appendingPathComponent("payload", isDirectory: true)
         let unpack = try run(URL(fileURLWithPath: "/usr/bin/ditto"), ["-x", "-k", archive.path, extracted.path], directory: stage)
         guard unpack.0 == 0, try hash(extracted.appendingPathComponent("bundle.json")) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
         let request = stage.appendingPathComponent("request.json")
-        let root = destination.resolvingSymlinksInPath()
         try files.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
         try privateWrite(selection.request(archive: archive, destination: root, startup: true), to: request)
         let output = try run(extracted.appendingPathComponent("python/bin/python3.13"),
@@ -89,7 +111,7 @@ enum HostSetupRunner {
         // never changes the Keychain or opens an untrusted browser page.
         return Outcome(result: result, browserTrusted: false)
     }
-    static func allowLocalBrowser(_ result: HostSetupResult) throws {
+    public static func allowLocalBrowser(_ result: HostSetupResult) throws {
         guard result.ready, let savedRoot = result.root, let network = result.network,
               savedRoot == destination.resolvingSymlinksInPath().path else { throw HostSetupError.invalidPackage }
         let root = URL(fileURLWithPath: savedRoot).appendingPathComponent("app/config/tls", isDirectory: true)
@@ -114,7 +136,7 @@ enum HostSetupRunner {
             throw HostSetupError.incomplete("Browser access was not enabled. You can try again when you are ready to allow the connection.")
         }
     }
-    static func open(_ result: HostSetupResult) throws {
+    public static func open(_ result: HostSetupResult) throws {
         guard result.ready, let launcher = result.launcher,
               launcher == destination.resolvingSymlinksInPath().appendingPathComponent("bin/amplifier-unified").path else { throw HostSetupError.invalidPackage }
         let process = Process(); process.executableURL = URL(fileURLWithPath: launcher)

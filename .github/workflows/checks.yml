@@ -20,6 +20,8 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode_26.3.app
       - name: Test and build universal development app
         run: bash build-app.sh
+      - name: Build the reusable standalone host setup
+        run: bash scripts/build-host-setup.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Amplifier-macOS-development
@@ -29,6 +31,7 @@ jobs:
             dist/SHA256SUMS
             dist/BUILD-INFO.json
             dist/CLIENT-INFO.json
+            dist/Amplifier-Host-Setup-template.zip
           if-no-files-found: error
   artifact-transfer:
     needs: build

@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import ClientCore
+import HostSetupKit
 import CryptoKit
 import Darwin
 import Security

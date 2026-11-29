@@ -4,20 +4,22 @@ import ClientCore
 
 /// First-run choice in the full download. Client-only downloads keep their
 /// existing connection screen. Host setup runs independently of this window.
-@MainActor final class HostSetupWindow: NSWindowController {
+@MainActor public final class HostSetupWindow: NSWindowController {
     private let heading = NSTextField(labelWithString: "Welcome to Amplifier")
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let primary = NSButton(title: "Set up on this Mac", target: nil, action: nil)
     private let other = NSButton(title: "Connect to another computer…", target: nil, action: nil)
     private let progress = NSProgressIndicator()
     private let connect: (String?) -> Void
+    private let browserOnly: Bool
     private var result: HostSetupResult?
     private var busy = false
     private var trusted = false
 
-    init(connect: @escaping (String?) -> Void) {
+    public init(browserOnly: Bool = false, connect: @escaping (String?) -> Void) {
         self.connect = connect
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300),
+        self.browserOnly = browserOnly
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 360),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Set up Amplifier"; window.isReleasedWhenClosed = false
         super.init(window: window)
@@ -27,6 +29,11 @@ import ClientCore
         heading.font = .systemFont(ofSize: 24, weight: .semibold)
         detail.font = .systemFont(ofSize: 13); detail.maximumNumberOfLines = 0
         detail.stringValue = "Everything you need is included. Setup adds Amplifier to this Mac and keeps your chats available in the background, including after you sign in. You can also connect to a computer that already runs Amplifier."
+        if browserOnly {
+            heading.stringValue = "Set up Amplifier on this Mac"
+            detail.stringValue = "Everything you need is included. Amplifier runs in the background, including after you sign in. You use it in your browser; the companion app is optional."
+            other.title = "Close"
+        }
         primary.bezelStyle = .rounded; primary.target = self; primary.action = #selector(continueSetup)
         primary.keyEquivalent = "\r"
         other.bezelStyle = .rounded; other.target = self; other.action = #selector(connectElsewhere)
@@ -41,7 +48,7 @@ import ClientCore
         ])
         window.center()
     }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    public required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     private func working(_ text: String) {
         busy = true; primary.isEnabled = false; other.isEnabled = false
         detail.stringValue = text; progress.isHidden = false; progress.startAnimation(nil)
@@ -56,7 +63,11 @@ import ClientCore
     @objc private func continueSetup() {
         guard !busy else { return }
         if let result, trusted {
-            close(); connect(result.network?.origin); return
+            if browserOnly {
+                do { try HostSetupRunner.open(result); close(); connect(result.network?.origin) }
+                catch { detail.stringValue = error.localizedDescription }
+            } else { close(); connect(result.network?.origin) }
+            return
         }
         if let result {
             working("Enabling this Mac’s secure connection. macOS may ask you to confirm with your password.")
@@ -66,8 +77,10 @@ import ClientCore
                     guard let self else { return }
                     self.settled(); self.trusted = true
                     self.heading.stringValue = "Amplifier is ready"
-                    self.detail.stringValue = "Continue to connect this app. Your browser will ask you to approve the connection, then you can add your AI connection and start a chat."
-                    self.primary.title = "Continue"
+                    self.detail.stringValue = self.browserOnly
+                        ? "Open Amplifier in your browser, add your AI connection and start a chat. You can install the browser app for easy access."
+                        : "Continue to connect this app. Your browser will ask you to approve the connection, then you can add your AI connection and start a chat."
+                    self.primary.title = self.browserOnly ? "Open Amplifier" : "Continue"
                 } catch {
                     guard let self else { return }; self.settled()
                     self.detail.stringValue = error.localizedDescription
@@ -88,10 +101,10 @@ import ClientCore
                 guard let self else { return }; self.settled()
                 self.heading.stringValue = "Setup needs attention"
                 self.detail.stringValue = error.localizedDescription
-                // An uncertain setup result may include an active service. Do
-                // not present another install as the automatic next step.
-                self.primary.isEnabled = false
-                self.other.title = "Open connection settings…"
+                // The installed owner observes/reuses completed setup; an
+                // interrupted first setup resumes only its identical payload.
+                self.primary.title = "Check setup again"
+                self.other.title = self.browserOnly ? "Close" : "Open connection settings…"
             }
         }
     }

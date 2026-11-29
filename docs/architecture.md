@@ -7,7 +7,7 @@ not a separate authority for attention, permissions or recovery.
 
 ## Current client
 
-The root Swift package has two targets. `ClientCore` owns endpoint validation,
+The Swift package separates the shared client, native app and setup presentation. `ClientCore` owns endpoint validation,
 restricted device pairing, compact host observation, URL routing and durable
 reply intent. `AmplifierApp` owns AppKit, UserNotifications, Keychain, login
 startup, Sparkle and the Tempo surfaces. The client process does not embed an
@@ -127,3 +127,12 @@ or replay a chat command. Corrupt storage is preserved for recovery.
 
 Avatar/placement/visibility/sound/grouping remain local. Existing followed-chat
 exceptions remain local; host pins are the shared opt-in for agent-created chats.
+## Shared host setup presentation
+
+`HostSetupKit` supplies the same native setup flow to the optional full client
+and the standalone `AmplifierHostSetup` application. The standalone application
+opens the host's existing owner-browser entry; it installs no companion or
+client updater. Unified composes this template with its exact sealed host
+payload and owns final signing, installation, updates, rollback and publication.
+The template alone is not an installer download. An existing completed host is
+observed through its verified launcher and keeps its version and data.
