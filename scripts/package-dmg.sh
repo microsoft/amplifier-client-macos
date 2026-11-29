@@ -15,7 +15,11 @@ if [[ "$tempo_kind" == host-setup ]]; then
   cp Install-Host-Setup.txt "$tempo_stage/Install.txt"
   tempo_volume='Amplifier Host Setup'
 else
-  cp Install.txt "$tempo_stage/Install.txt"
+  if [[ -f "$tempo_app/Contents/Resources/Host/delivery.json" ]]; then
+    cp Install-Complete.txt "$tempo_stage/Install.txt"
+  else
+    cp Install.txt "$tempo_stage/Install.txt"
+  fi
 fi
 hdiutil create -volname "$tempo_volume" -srcfolder "$tempo_stage" -format UDZO -ov "$tempo_dmg"
 if [[ "${AMPLIFIER_REQUIRE_NOTARIZATION:-0}" == 1 ]]; then
