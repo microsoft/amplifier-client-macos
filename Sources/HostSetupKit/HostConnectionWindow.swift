@@ -2,7 +2,7 @@
 import AppKit
 import ClientCore
 
-@MainActor final class HostConnectionWindow: NSWindowController {
+@MainActor public final class HostConnectionWindow: NSWindowController {
     private let detail = NSTextField(wrappingLabelWithString: "On the computer running Amplifier, open secure setup, download its connection file and send it to this Mac. No second host is needed.")
     private let code = NSTextField(wrappingLabelWithString: "")
     private let action = NSButton(title: "Choose connection file…", target: nil, action: nil)
@@ -14,7 +14,7 @@ import ClientCore
     private var busy = false
     private var confirmedOrigin: String?
 
-    init(connect: @escaping (String) -> Void) {
+    public init(connect: @escaping (String) -> Void) {
         self.connect = connect
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 530, height: 350), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Connect to another computer"; window.isReleasedWhenClosed = false

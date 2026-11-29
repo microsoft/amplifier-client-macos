@@ -74,6 +74,7 @@ enum Keychain {
     private var sprite: SpriteView!
     private var settings: SettingsWindow?
     private var hostSetup: HostSetupWindow?
+    private var hostConnection: HostConnectionWindow?
     private var composer: TempoComposer?
     private var positioning = false
     private let bubbles = TempoBubbles()
@@ -840,7 +841,16 @@ enum Keychain {
                 manageDevices: { address in
                     let endpoint = try Endpoint(address)
                     NSWorkspace.shared.open(endpoint.route("devices"))
-                }, pair: { address, showCode in
+                }, guidedConnection: HostSetupRunner.available ? { [weak self] in
+                    guard let self else { return }
+                    if self.hostConnection?.window?.isVisible != true {
+                        self.hostConnection = HostConnectionWindow { [weak self] origin in
+                            self?.settings?.connectLocalHost(origin)
+                        }
+                    }
+                    self.hostConnection?.showWindow(nil)
+                    self.hostConnection?.window?.makeKeyAndOrderFront(nil)
+                } : nil, pair: { address, showCode in
                     let endpoint = try Endpoint(address)
                     var random = [UInt8](repeating: 0, count: 32)
                     guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw PairingError.unavailable }
