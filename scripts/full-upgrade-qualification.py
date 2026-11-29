@@ -56,6 +56,19 @@ def verify_installed(app, metadata):
         raise ValueError('The installed full app lost its exact canonical host payload')
 
 
+def upstream_direct_definitions(configuration):
+    """Use the pinned owner's Objective-C ABI definitions, not empty stubs."""
+    lines = configuration.read_text().splitlines()
+    selected = [line.split('=', 1)[1].split() for line in lines
+                if line.startswith('GCC_PREPROCESSOR_DEFINITIONS_COMMON =')]
+    expected = {'SPU_OBJC_DIRECT=__attribute__((objc_direct))',
+                'SPU_OBJC_DIRECT_MEMBERS=__attribute__((objc_direct_members))'}
+    values = [value for row in selected for value in row if value.startswith('SPU_OBJC_DIRECT')]
+    if len(selected) != 1 or len(values) != 2 or set(values) != expected:
+        raise ValueError('The pinned Sparkle Objective-C build definitions need review')
+    return ['-D' + value for value in values]
+
+
 def build_updater_cli(root, run):
     """The pinned binary release omits the CLI; build its unchanged owner source."""
     lock = json.loads((ROOT / 'Package.resolved').read_bytes())
@@ -67,8 +80,11 @@ def build_updater_cli(root, run):
     revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != pin['state']['revision']:
         raise ValueError('Sparkle CLI source differs from the app dependency lock')
-    subprocess.run(['git', '-C', str(source), 'diff', '--exit-code', 'HEAD', '--', 'sparkle-cli'], check=True,
+    subprocess.run(['git', '-C', str(source), 'diff', '--exit-code', 'HEAD', '--', 'sparkle-cli',
+                    'Configurations/ConfigCommon.xcconfig'], check=True,
                    capture_output=True)
+    configuration = source / 'Configurations/ConfigCommon.xcconfig'
+    definitions = upstream_direct_definitions(configuration)
     original_framework = ROOT / '.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework'
     app = root / 'tools/sparkle.app'
     binary = app / 'Contents/MacOS/sparkle'
@@ -76,7 +92,7 @@ def build_updater_cli(root, run):
     frameworks = app / 'Contents/Frameworks'; frameworks.mkdir()
     run(['ditto', original_framework, frameworks / 'Sparkle.framework'], 'sparkle-framework-copy')
     files = [source / 'sparkle-cli' / name for name in ('main.m', 'SPUCommandLineDriver.m', 'SPUCommandLineUserDriver.m')]
-    run(['xcrun', 'clang', '-fobjc-arc', '-fblocks', '-mmacosx-version-min=13.0', '-F', frameworks,
+    run(['xcrun', 'clang', '-fobjc-arc', '-fblocks', '-mmacosx-version-min=13.0', *definitions, '-F', frameworks,
          '-framework', 'Sparkle', '-framework', 'Cocoa', '-Wl,-rpath,@executable_path/../Frameworks',
          *files, '-o', binary], 'sparkle-cli-build')
     info = plistlib.loads((source / 'sparkle-cli/Info.plist').read_bytes())
@@ -87,6 +103,7 @@ def build_updater_cli(root, run):
     run(['codesign', '--force', '--sign', '-', app], 'sparkle-cli-sign')
     return binary, {'source': revision, 'version': pin['state']['version'],
                     'files': {path.name: digest(path) for path in files},
+                    'configurationSha256': digest(configuration), 'compileDefinitions': definitions,
                     'frameworkSha256': digest(original_framework / 'Versions/B/Sparkle'),
                     'executableSha256': digest(binary), 'qualificationOnly': True}
 

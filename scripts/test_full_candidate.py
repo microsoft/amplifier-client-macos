@@ -100,6 +100,50 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lost its exact'):
             upgrade.verify_installed(fixture.app, metadata)
 
+    def test_fixture_retry_reuses_exact_signed_candidate_after_later_failure(self):
+        from full_update_channels import configure_composed, names
+        fixture = test_full_updates.FullUpdateTests('test_composition_keeps_original_host_bytes_and_changes_only_full_copy_feed')
+        fixture.setUp(); self.addCleanup(fixture.doCleanups)
+        metadata = configure_composed(fixture.app, fixture.base, fixture.selection, fixture.key)
+        prior = self.root / 'prior'; prior.mkdir()
+        files = names(fixture.selection['target'])
+        fixture.archive(prior / files['archive'])
+        (prior / files['metadata']).write_text(json.dumps(metadata))
+        (prior / files['diskImage']).write_bytes(b'selected disk image')
+        (prior / files['feed']).write_bytes(b'selected signed feed')
+        receipt = {'qualificationOnly': True, 'publicRelease': False, 'client': metadata,
+                   'hostRun': '12', 'assets': {name: candidate.digest(prior / name) for name in files.values()}}
+        (prior / 'FULL-CANDIDATE.json').write_text(json.dumps(receipt))
+        run = {'id': 18, 'status': 'completed', 'conclusion': 'failure', 'repository': {'full_name': REPO},
+               'path': '.github/workflows/full-candidate.yml', 'head_sha': metadata['sourceRevision']}
+        step = {'name': 'Compose and sign the complete candidate using the original host ZIP', 'conclusion': 'success'}
+        output = self.root / 'reused'
+        candidate.reuse_candidate(prior, output, run, [{'steps': [step]}], host_run='12', selection=fixture.selection)
+        self.assertEqual(candidate.digest(output / files['archive']), receipt['assets'][files['archive']])
+        self.assertEqual(json.loads((output / 'REUSE-INFO.json').read_bytes())['originalCandidateRun'], 18)
+        with self.assertRaisesRegex(ValueError, 'completed exact signed composition'):
+            candidate.reuse_candidate(prior, self.root / 'refused', run,
+                [{'steps': [dict(step, conclusion='failure')]}], host_run='12', selection=fixture.selection)
+        (prior / files['archive']).write_bytes(b'replaced candidate')
+        with self.assertRaisesRegex(ValueError, 'bytes changed'):
+            candidate.reuse_candidate(prior, self.root / 'refused', run,
+                [{'steps': [step]}], host_run='12', selection=fixture.selection)
+
+    def test_upstream_cli_keeps_the_owners_direct_method_abi(self):
+        path = self.root / 'ConfigCommon.xcconfig'
+        original = ('GCC_PREPROCESSOR_DEFINITIONS_COMMON = '
+                    'SPU_OBJC_DIRECT=__attribute__((objc_direct)) '
+                    'SPU_OBJC_DIRECT_MEMBERS=__attribute__((objc_direct_members)) OTHER=1\n')
+        path.write_text(original)
+        self.assertEqual(upgrade.upstream_direct_definitions(path), [
+            '-DSPU_OBJC_DIRECT=__attribute__((objc_direct))',
+            '-DSPU_OBJC_DIRECT_MEMBERS=__attribute__((objc_direct_members))'])
+        for changed in ('', original + original,
+                        original.replace('SPU_OBJC_DIRECT=__attribute__((objc_direct))', 'SPU_OBJC_DIRECT=')):
+            path.write_text(changed)
+            with self.assertRaisesRegex(ValueError, 'build definitions need review'):
+                upgrade.upstream_direct_definitions(path)
+
 
 if __name__ == '__main__':
     unittest.main()

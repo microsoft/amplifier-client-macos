@@ -10,6 +10,10 @@ on:
         type: choice
         options: [darwin-aarch64, darwin-x86_64]
         default: darwin-aarch64
+      candidate_run:
+        description: Optional completed full candidate run whose signed composition passed; reuse exact bytes for a corrected fixture
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -23,6 +27,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TARGET: ${{ inputs.target }}
       HOST_RUN: ${{ inputs.host_run }}
+      CANDIDATE_RUN: ${{ inputs.candidate_run }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,6 +42,16 @@ jobs:
       - name: Verify the exact completed signed host and unchanged notarized archive
         id: host
         run: python3 scripts/package-full-candidate.py select --host-root signed-host --run "$HOST_RUN" --target "$TARGET"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.candidate_run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run }}
+          name: Amplifier-full-candidate-${{ inputs.target }}
+          path: prior-full
+      - name: Verify and reuse the exact signed composition
+        if: inputs.candidate_run != ''
+        run: python3 scripts/package-full-candidate.py reuse --host-root signed-host --run "$HOST_RUN" --target "$TARGET" --candidate-root prior-full --candidate-run "$CANDIDATE_RUN"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/amplifier-unified
@@ -62,18 +77,23 @@ jobs:
           AMPLIFIER_NOTARY_ISSUER_ID: ${{ secrets.AMPLIFIER_NOTARY_ISSUER_ID }}
         run: python3 scripts/ci-signing.py
       - name: Build the same native client with its normal signed update configuration
+        if: inputs.candidate_run == ''
         env:
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
           AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
           AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
         run: bash build-app.sh
       - name: Compose and sign the complete candidate using the original host ZIP
+        if: inputs.candidate_run == ''
         env:
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
           AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
           AMPLIFIER_UPDATE_DOWNLOAD_PREFIX: https://example.invalid/qualification/
           AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
         run: python3 scripts/package-full-candidate.py compose --host-root signed-host --run "$HOST_RUN" --target "$TARGET" --checkout canonical-unified
+      - name: Prepare only the pinned updater dependency for a reused composition
+        if: inputs.candidate_run != ''
+        run: swift package resolve
       - name: Install the signed full update with the real Sparkle owner
         env:
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
@@ -98,7 +118,7 @@ jobs:
               shutil.copyfile(path, output / path.name)
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && inputs.candidate_run == ''
         with:
           name: Amplifier-full-candidate-${{ inputs.target }}
           path: |
@@ -107,5 +127,13 @@ jobs:
             dist/BUILD-INFO-full-*.json
             dist/appcast-full-*.xml
             dist/FULL-CANDIDATE.json
+            dist/qualification
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && inputs.candidate_run != ''
+        with:
+          name: Amplifier-full-qualification-${{ inputs.target }}
+          path: |
+            dist/REUSE-INFO.json
             dist/qualification
           if-no-files-found: warn

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 
 from full_update_channels import REPO, host_selection, names, validate_archive
 
@@ -52,14 +53,47 @@ def selected_host(root, run, target):
     return selection
 
 
+def reuse_candidate(root, output, run, jobs, *, host_run, selection):
+    """Reuse the exact signed composition after a later fixture-only failure."""
+    root, output = Path(root), Path(output)
+    receipt = json.loads((root / 'FULL-CANDIDATE.json').read_bytes())
+    metadata = receipt.get('client', {})
+    completed = [step for job in jobs for step in job.get('steps', [])
+                 if step.get('name') == 'Compose and sign the complete candidate using the original host ZIP']
+    if (run.get('status') != 'completed' or run.get('repository', {}).get('full_name') != REPO
+            or run.get('path') != '.github/workflows/full-candidate.yml'
+            or metadata.get('sourceRevision') != run.get('head_sha')
+            or metadata.get('bundledHost') != selection
+            or str(receipt.get('hostRun')) != str(host_run)
+            or receipt.get('qualificationOnly') is not True or receipt.get('publicRelease') is not False
+            or len(completed) != 1 or completed[0].get('conclusion') != 'success'):
+        raise ValueError('Reuse requires the completed exact signed composition, independently of its later fixture')
+    files = names(selection['target'])
+    for name in files.values():
+        if digest(root / name) != receipt.get('assets', {}).get(name):
+            raise ValueError('The previously signed full candidate bytes changed')
+    validate_archive(root / files['archive'], metadata)
+    output.mkdir(parents=True, exist_ok=True)
+    for name in (*files.values(), 'FULL-CANDIDATE.json'):
+        if (output / name).exists():
+            raise ValueError('Reuse output would replace an existing candidate')
+        shutil.copyfile(root / name, output / name)
+    (output / 'REUSE-INFO.json').write_text(json.dumps({'schema_version': 1,
+        'originalCandidateRun': run['id'], 'originalClientSource': run['head_sha'],
+        'originalReceiptSha256': digest(root / 'FULL-CANDIDATE.json'),
+        'publicRelease': False, 'assets': receipt['assets']}, indent=2) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('select', 'compose'))
+    parser.add_argument('operation', choices=('select', 'compose', 'reuse'))
     parser.add_argument('--host-root', type=Path, required=True)
     parser.add_argument('--run', required=True)
     parser.add_argument('--target', required=True)
     parser.add_argument('--checkout', type=Path)
     parser.add_argument('--output', type=Path, default=Path('dist'))
+    parser.add_argument('--candidate-root', type=Path)
+    parser.add_argument('--candidate-run')
     args = parser.parse_args()
     run = json.loads(subprocess.check_output(['gh', 'api', f'repos/{REPO}/actions/runs/{args.run}'], text=True))
     row = selected_host(args.host_root, run, args.target)
@@ -67,6 +101,13 @@ def main():
         if os.environ.get('GITHUB_OUTPUT'):
             with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
                 stream.write('source=' + row['source'] + '\n')
+        return
+    if args.operation == 'reuse':
+        previous = json.loads(subprocess.check_output(['gh', 'api', f'repos/{REPO}/actions/runs/{args.candidate_run}'], text=True))
+        jobs = json.loads(subprocess.check_output(['gh', 'api', f'repos/{REPO}/actions/runs/{args.candidate_run}/jobs?per_page=100'], text=True))
+        if jobs['total_count'] != len(jobs['jobs']):
+            raise ValueError('Complete original composition evidence is required')
+        reuse_candidate(args.candidate_root, args.output, previous, jobs['jobs'], host_run=args.run, selection=row)
         return
     spec = importlib.util.spec_from_file_location('full_release', Path(__file__).with_name('package-full-release.py'))
     release = importlib.util.module_from_spec(spec); spec.loader.exec_module(release)

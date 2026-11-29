@@ -120,6 +120,13 @@ real-user preferences, host service adoption or public release availability.
 The normal public selector still accepts only already-published stable Unified
 host assets; this candidate path does not bypass that boundary.
 
+After a fixture-only failure, `candidate_run` reuses the already-signed full
+package from its original completed run. It requires that run's composition
+step to have passed and verifies its source, selected host and every retained
+asset digest. The later fixture receipt stays separate from the original
+package evidence; it does not relabel the earlier failed run or rebuild and
+resubmit unchanged product code.
+
 The same signed workflow accepts `full_host_tag` to add the two complete Mac
 downloads. It selects only existing stable Unified release assets whose exact
 manifest, source tag and checksums agree and whose native runtime already has
