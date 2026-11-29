@@ -29,7 +29,10 @@ if [[ "${AMPLIFIER_REQUIRE_NOTARIZATION:-0}" == 1 ]]; then
     codesign "${tempo_sign_options[@]}" "$tempo_dmg"
     tempo_notary_options=(--keychain-profile "${AMPLIFIER_NOTARY_PROFILE:?Notary profile required}")
     if [[ -n "${AMPLIFIER_SIGNING_KEYCHAIN:-}" ]]; then tempo_notary_options+=(--keychain "$AMPLIFIER_SIGNING_KEYCHAIN"); fi
-    xcrun notarytool submit "$tempo_dmg" "${tempo_notary_options[@]}" --wait --timeout 20m --output-format json > "$tempo_stage/notary.json"
+    tempo_notary_status=0
+    xcrun notarytool submit "$tempo_dmg" "${tempo_notary_options[@]}" --wait --timeout 20m --output-format json > "$tempo_stage/notary.json" || tempo_notary_status=$?
+    python3 scripts/notary-receipt.py "$tempo_dmg" "$tempo_stage/notary.json" "$tempo_notary_status"
+    [[ "$tempo_notary_status" == 0 ]] || exit "$tempo_notary_status"
     python3 - "$tempo_stage/notary.json" <<'PY'
 import json, sys
 result = json.load(open(sys.argv[1]))

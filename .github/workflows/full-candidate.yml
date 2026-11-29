@@ -46,6 +46,11 @@ jobs:
       - name: Check release tooling and select the normal macOS SDK
         run: |
           python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 - <<'PY'
+          import os
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AMPLIFIER_NOTARY_RECEIPTS_DIR=' + os.environ['RUNNER_TEMP'] + '/full-notary-receipts\n')
+          PY
           sudo xcode-select -s /Applications/Xcode_26.3.app
       - name: Prepare existing Developer ID and notary owner
         env:
@@ -91,4 +96,5 @@ jobs:
             ${{ runner.temp }}/full-upgrade-qualification/*.log
             ${{ runner.temp }}/full-upgrade-qualification/Amplifier-full-upgrade-baseline.zip
             ${{ runner.temp }}/full-upgrade-qualification/feed/appcast.xml
+            ${{ runner.temp }}/full-notary-receipts/*.json
           if-no-files-found: warn
