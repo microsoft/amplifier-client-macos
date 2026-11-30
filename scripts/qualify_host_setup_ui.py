@@ -32,9 +32,44 @@ CONTINUITY = ('dataIdentity', 'tlsFingerprint', 'tlsFiles', 'serverSettingsSha25
               'modelSelections', 'stopStates', 'historyDigest')
 
 
+class QualificationFailure(ValueError):
+    """A fixture-authored validation reason, never a helper/provider error."""
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise QualificationFailure(message)
+
+
+def public_diagnostic(text, *, secrets=(), private=None):
+    """Bounded diagnostics from the public installer or our own JXA only."""
+    if isinstance(text, bytes):
+        text = text.decode('utf-8', errors='replace')
+    text = text if isinstance(text, str) else ''
+    for value in secrets:
+        if value:
+            text = text.replace(value, '[redacted]')
+    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
+    text = re.sub(r'\b(?:sk|ghp|gho|github_pat)[-_][A-Za-z0-9_-]+', '[redacted]', text)
+    # A URL's path/query/userinfo can carry credentials; retain only its host.
+    def origin(match):
+        try:
+            url = urlsplit(match[0])
+            return url.scheme + '://' + (url.hostname or '[redacted]')
+        except ValueError:
+            return '[redacted URL]'
+    text = re.sub(r'https?://[^\s<>"\']+', origin, text)
+    for value in (str(private) if private else '', str(Path.home())):
+        if value:
+            text = text.replace(value, '<private>' if private and value == str(private) else '<home>')
+    lines = []
+    for line in text.splitlines()[-12:]:
+        if re.search(r'authorization|token|secret|password|cookie|credential|'
+                     r'(?:^|[^a-z])key(?:$|[^a-z])|(?:access|pairing|device|login|sign.in)[ -]?code|'
+                     r'-----BEGIN', line, re.I):
+            line = '[redacted sensitive diagnostic line]'
+        lines.append(line[:240])
+    return '\n'.join(lines)
 
 
 def sha(path):
@@ -285,6 +320,7 @@ class Journey:
                                   'PyPI hostname blocking, not general network isolation.']}
         self.sequence = 0
         self.phase = 'admission'
+        self.redactions = []
         self.app = None
         self.setup_started = False
         self.created_installation = False
@@ -292,16 +328,42 @@ class Journey:
 
     def run(self, args, *, input=None, timeout=120, check=True):
         self.sequence += 1
-        result = subprocess.run([str(v) for v in args], input=input, text=True,
-                                capture_output=True, timeout=timeout)
+        command = [str(v) for v in args]
+        try:
+            result = subprocess.run(command, input=input, text=True,
+                                    capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            self.failed_operation(command, input, None, error.stderr, stdout=error.stdout, timed_out=True)
+            raise
         # Never send helper output to Actions logs; it may contain credentials.
         for suffix, value in [('stdout', result.stdout), ('stderr', result.stderr)]:
             path = self.private / f'{self.sequence:03}.{suffix}'
             with open(path, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
                 stream.write(value)
+        if check and result.returncode:
+            self.failed_operation(command, input, result.returncode, result.stderr, stdout=result.stdout)
         require(not check or result.returncode == 0,
                 f'Operation {self.sequence} did not complete (exit {result.returncode}); inspect private evidence')
         return result
+
+    def failed_operation(self, command, input, exit_code, stderr, *, stdout=None, timed_out=False):
+        role = 'private-operation'
+        if (self.phase == 'legacy-script-install' and input is None
+                and command == ['/bin/bash', str(self.private / 'install.sh'), '--version',
+                                self.args.legacy_version, '--no-open', '--anonymous', '--verbose']):
+            role = 'public-script-installer'
+        elif (len(command) == 8 and command[:5] == ['/usr/bin/osascript', '-l', 'JavaScript', '-', BUNDLE]
+              and command[5] in {'inspect', 'activate', 'click'} and input == JXA):
+            role = 'setup-accessibility'
+        value = {'phase': self.phase, 'operation': self.sequence, 'role': role,
+                 'exitCode': exit_code, 'timedOut': timed_out}
+        if role != 'private-operation':
+            value['stderr'] = public_diagnostic(stderr, secrets=self.redactions, private=self.private)
+        if role == 'public-script-installer':
+            # install.sh --verbose sends its merged command diagnostics here.
+            value['stdout'] = public_diagnostic(stdout, secrets=self.redactions, private=self.private)
+        # Cleanup/snapshot failures must never replace the original failure.
+        self.report.setdefault('failedOperation', value)
 
     def state(self, operation, **extra):
         runtime = installed_runtime(Path.home())
@@ -347,7 +409,33 @@ class Journey:
             executable = self.run(['/bin/ps', '-p', str(value['pid']), '-o', 'comm=']).stdout.strip()
             require(Path(executable).resolve() == (self.app / 'Contents/MacOS/AmplifierHostSetup').resolve(),
                     'The visible Setup window belongs to a different executable')
+        if value.get('present'):
+            clean = lambda text: public_diagnostic(text, secrets=self.redactions, private=self.private)
+            self.report['lastObservedWindow'] = {
+                'title': clean(value.get('title', '')),
+                'frontmost': value.get('frontmost'),
+                'buttons': [{'name': clean(b.get('name') or ''), 'enabled': b.get('enabled')}
+                            for b in value.get('buttons', [])[:32]],
+                'texts': [clean(text) for text in value.get('texts', [])[:16]]}
         return value
+
+    def failure_snapshot(self):
+        if not self.setup_started:
+            return
+        try:
+            value = self.window()
+            if value.get('present'):
+                self.capture('failure-setup', value)
+            self.report['failureSnapshot'] = {'available': bool(value.get('present'))}
+        except Exception as error:
+            self.report['failureSnapshot'] = {'available': False, 'errorType': type(error).__name__}
+
+    def record_error(self, error):
+        self.report['error'] = {'type': type(error).__name__, 'operation': self.sequence,
+            'phase': self.phase,
+            'message': (public_diagnostic(str(error), secrets=self.redactions, private=self.private)
+                        if isinstance(error, QualificationFailure) else
+                        'Qualification did not finish; inspect private operation evidence')}
 
     def wait_button(self, names, seconds=600):
         deadline = time.monotonic() + seconds
@@ -356,7 +444,7 @@ class Journey:
             if value.get('present'):
                 if any(text in {'Setup needs attention', 'Recovery needs attention'} for text in value['texts']):
                     self.capture('setup-error', value)
-                    raise ValueError('The actual Setup window reported an error')
+                    raise QualificationFailure('The actual Setup window reported an error')
                 available = {b['name'] for b in value['buttons'] if b['enabled']}
                 for name in names:
                     if name in available:
@@ -387,6 +475,7 @@ class Journey:
                 and re.fullmatch('[0-9a-f]{40}', a.legacy_source)
                 and re.fullmatch(r'\d+\.\d+\.\d+', a.legacy_version), 'Select immutable sources and a stable baseline')
         key = os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', '')
+        self.redactions.append(key)
         preflight_state_owner(a.state_owner, a.qualification_source, self.run)
         secret = connection_input(key,
                                   os.environ.get('QUALIFICATION_MODEL', ''),
@@ -431,7 +520,8 @@ class Journey:
             legacy = self.private / 'install.sh'; legacy.write_text(script)
             self.report['baseline'] = {'source': a.legacy_source, 'version': a.legacy_version, 'scriptSha256': sha(legacy)}
             self.created_installation = True
-            self.run(['/bin/bash', legacy, '--version', a.legacy_version, '--no-open', '--anonymous'], timeout=900)
+            self.run(['/bin/bash', legacy, '--version', a.legacy_version,
+                      '--no-open', '--anonymous', '--verbose'], timeout=900)
             self.phase = 'legacy-http-observation'
             self.report['baselineObservation'] = self.observe_legacy_baseline()
             self.phase = 'legacy-state-seed'
@@ -596,10 +686,9 @@ def main():
         journey.execute()
     except Exception as error:
         # Neither raw helper errors nor provider settings belong in artifacts.
-        journey.report['error'] = {'type': type(error).__name__, 'operation': journey.sequence,
-                                   'phase': journey.phase,
-                                   'message': 'Qualification did not finish; inspect private operation evidence'}
+        journey.record_error(error)
         (journey.private / 'failure.txt').write_text(traceback.format_exc())
+        journey.failure_snapshot()
     finally:
         journey.finish()
     print(json.dumps({'ok': journey.report['ok'], 'result': str(journey.evidence / 'result.json')}))

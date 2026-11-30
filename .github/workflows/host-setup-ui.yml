@@ -16,6 +16,11 @@ on:
         type: choice
         options: [darwin-aarch64, darwin-x86_64]
         default: darwin-aarch64
+      case:
+        description: Reuse passing cases; select only the journey that still needs qualification
+        type: choice
+        options: [all, fresh, legacy]
+        default: all
       qualification_source:
         description: Exact Unified commit owning the installation-state fixture
         required: true
@@ -51,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        journey: [fresh, legacy]
+        journey: ${{ fromJSON(inputs.case == 'fresh' && '["fresh"]' || inputs.case == 'legacy' && '["legacy"]' || '["fresh","legacy"]') }}
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       AMPLIFIER_HOST_SETUP_UI: '1'

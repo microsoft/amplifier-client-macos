@@ -110,6 +110,10 @@ class PrivateOutputTests(unittest.TestCase):
         self.journey = fixture.Journey.__new__(fixture.Journey)
         self.journey.private = self.root
         self.journey.sequence = 0
+        self.journey.phase = 'admission'
+        self.journey.report = {}
+        self.journey.redactions = ['private-test-key']
+        self.journey.setup_started = False
         self.journey.connection = self.root / 'connection.json'
         self.journey.args = SimpleNamespace(qualification_source='a' * 40, legacy_source='b' * 40,
                                            legacy_version='1.2.3', state_owner=self.root, run=42)
@@ -150,6 +154,83 @@ class PrivateOutputTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.execute_until_connection()
         self.assertEqual(self.journey.connection.read_text(), 'keep original')
+
+    def test_failed_public_installer_retains_exit_and_redacts_private_stderr(self):
+        script = self.root / 'install.sh'
+        script.write_text('echo "uv failed while preparing runtime"\necho "private-test-key"\n'
+                          'echo "Session token: session-opaque"\necho "Install failed: private-test-key" >&2\n'
+                          'echo "https://user:password@example.test/private?token=secret" >&2\nexit 7\n')
+        self.journey.phase = 'legacy-script-install'
+        with self.assertRaises(ValueError):
+            self.journey.run(['/bin/bash', script, '--version', '1.2.3', '--no-open', '--anonymous', '--verbose'])
+        failure = self.journey.report['failedOperation']
+        self.assertEqual((failure['role'], failure['exitCode'], failure['operation']),
+                         ('public-script-installer', 7, 1))
+        self.assertIn('Install failed: [redacted]', failure['stderr'])
+        self.assertIn('https://example.test', failure['stderr'])
+        self.assertNotIn('private-test-key', json.dumps(failure))
+        self.assertNotIn('password', json.dumps(failure))
+        self.assertNotIn('session-opaque', json.dumps(failure))
+        self.assertIn('uv failed while preparing runtime', failure['stdout'])
+
+    def test_only_exact_jxa_or_public_installer_can_export_diagnostics(self):
+        command = ['/usr/bin/osascript', '-l', 'JavaScript', '-', fixture.BUNDLE, 'inspect', '', '']
+        for args, source, role in [
+            (command, fixture.JXA, 'setup-accessibility'),
+            (command, 'different script', 'private-operation'),
+            ([sys.executable, 'consumer_macos_ui_state.py'], '{"apiKey":"private-test-key"}', 'private-operation'),
+            (['/bin/bash', str(self.root / 'install.sh'), '--version', '1.2.3'], None, 'private-operation'),
+        ]:
+            self.journey.report = {}
+            result = subprocess.CompletedProcess(args, 1, 'private provider stdout',
+                'System Events got an error: Cannot get window (-1728). private-test-key')
+            with self.subTest(role=role, source=source == fixture.JXA), \
+                 patch.object(fixture.subprocess, 'run', return_value=result), self.assertRaises(ValueError):
+                self.journey.run(args, input=source)
+            failure = self.journey.report['failedOperation']
+            self.assertEqual(failure['role'], role)
+            self.assertNotIn('private-test-key', json.dumps(failure))
+            self.assertNotIn('private provider stdout', json.dumps(failure))
+            self.assertNotIn('stdout', failure)
+            if role == 'private-operation':
+                self.assertNotIn('stderr', failure)
+            else:
+                self.assertIn('(-1728)', failure['stderr'])
+
+    def test_timeout_and_later_snapshot_failure_preserve_the_original_operation(self):
+        command = ['/usr/bin/osascript', '-l', 'JavaScript', '-', fixture.BUNDLE, 'inspect', '', '']
+        with patch.object(fixture.subprocess, 'run', side_effect=subprocess.TimeoutExpired(command, 20)), \
+             self.assertRaises(subprocess.TimeoutExpired):
+            self.journey.run(command, input=fixture.JXA)
+        original = copy.deepcopy(self.journey.report['failedOperation'])
+        self.journey.setup_started = True
+        with patch.object(self.journey, 'window', side_effect=ValueError('private diagnostic')):
+            self.journey.failure_snapshot()
+        self.assertEqual(self.journey.report['failedOperation'], original)
+        self.assertTrue(original['timedOut'])
+        self.assertIsNone(original['exitCode'])
+        self.assertFalse(self.journey.report['failureSnapshot']['available'])
+        self.assertNotIn('private diagnostic', json.dumps(self.journey.report))
+
+    def test_public_diagnostic_is_bounded_and_drops_sensitive_lines_and_paths(self):
+        text = '\n'.join(['old line'] * 20 + ['x' * 500, 'Authorization: bearer-private',
+            'cookie=secret', 'API_KEY=unknown', 'Server key: opaque-control', 'Secret: opaque-value',
+            'Pairing code: opaque-code', 'Token: opaque-token', str(self.root / 'private-file'),
+            'https://[malformed', 'https://name:secret@example.test/token-path?q=key'])
+        value = fixture.public_diagnostic(text, private=self.root)
+        self.assertLessEqual(len(value.splitlines()), 12)
+        self.assertLessEqual(max(map(len, value.splitlines())), 240)
+        for sensitive in ('bearer-private', 'cookie=secret', 'unknown', str(self.root), 'token-path', 'q=key',
+                          'opaque-control', 'opaque-value', 'opaque-code', 'opaque-token'):
+            self.assertNotIn(sensitive, value)
+        self.assertIn('[redacted URL]', value)
+
+    def test_fixture_validation_reason_is_visible_but_arbitrary_errors_are_private(self):
+        self.journey.record_error(fixture.QualificationFailure('The visible Setup window belongs to a different executable'))
+        self.assertIn('different executable', self.journey.report['error']['message'])
+        self.journey.record_error(ValueError('provider response with private-test-key'))
+        self.assertNotIn('provider response', json.dumps(self.journey.report))
+        self.assertNotIn('private-test-key', json.dumps(self.journey.report))
 
 
 class EvidenceTests(unittest.TestCase):
