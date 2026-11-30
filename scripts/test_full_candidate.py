@@ -188,8 +188,8 @@ class CandidateTests(unittest.TestCase):
                 candidate.compose_setup(row, output, self.root, archive,
                                         producer_source='c' * 40, recovery_only=True)
         args = run.call_args.args[0]
-        self.assertEqual(args[1], str(self.root / 'scripts/package_consumer_desktop.py'))
-        self.assertEqual(args[args.index('--host-archive') + 1], str(archive))
+        self.assertEqual(args[1], str(self.root.resolve() / 'scripts/package_consumer_desktop.py'))
+        self.assertEqual(args[args.index('--host-archive') + 1], str(archive.resolve()))
         self.assertEqual(row['source'], 'a' * 40)
         with patch.dict('os.environ', AMPLIFIER_REQUIRE_NOTARIZATION='1'), \
              patch.object(candidate.subprocess, 'check_output', return_value='d' * 40 + '\n'), \
