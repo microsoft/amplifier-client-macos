@@ -103,7 +103,7 @@ Sparkle is a separately licensed dependency; its license ships in its framework.
 <!-- ecosystem-map:start -->
 ## Where this fits
 
-A native Mac companion experience connected to an existing Amplifier Unified host.
+A native Mac companion that connects to Unified; optional full packaging reuses the separately owned Unified host installer.
 
 Roles: Experience. Supports: Conversation.
 

@@ -9,6 +9,8 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
+from full_update_channels import feed_url, names, preserve_channels, selections, validate_archive
+
 REPO = 'microsoft/amplifier-client-macos'
 ROOT = 'https://github.com/' + REPO + '/releases'
 FEED = ROOT + '/latest/download/appcast.xml'
@@ -29,10 +31,14 @@ def validate(directory, tag, revision):
     if build < 1:
         raise ValueError('Build number must be positive')
     archive = directory / ARCHIVE
-    expected = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
-                for name in (ARCHIVE, DISK_IMAGE)}
+    full = selections(info.get('fullPackages', []))
+    artifacts = [ARCHIVE, DISK_IMAGE] + [names(row['target'])[key] for row in full for key in ('archive', 'diskImage')]
+    expected = {}
+    for name in artifacts:
+        with (directory / name).open('rb') as stream:
+            expected[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
     rows = [line.split() for line in (directory / 'SHA256SUMS').read_text().splitlines()]
-    if (len(rows) != 2 or any(len(row) != 2 for row in rows)
+    if (len(rows) != len(expected) or any(len(row) != 2 for row in rows)
             or {row[1]: row[0] for row in rows} != expected):
         raise ValueError('Release checksum mismatch')
     feed = ET.fromstring((directory / 'appcast.xml').read_bytes())
@@ -45,6 +51,26 @@ def validate(directory, tag, revision):
             or int(feed.findtext('./channel/item/' + SPARKLE + 'version', '0')) != build
             or len(base64.b64decode(enclosure.get(SPARKLE + 'edSignature', ''), validate=True)) != 64):
         raise ValueError('Appcast does not describe this signed archive')
+    for selection in full:
+        target = selection['target']
+        files = names(target)
+        metadata = json.loads((directory / files['metadata']).read_bytes())
+        if (metadata.get('distribution') != 'full' or metadata.get('target') != target
+                or metadata.get('bundledHost') != selection or metadata.get('updateFeed') != feed_url(target)
+                or any(metadata.get(key) != info[key] for key in ('product', 'bundleIdentifier', 'version', 'build',
+                        'sourceRevision', 'notarizationRequired', 'diskImageNotarizationRequired'))):
+            raise ValueError('Full update metadata does not describe this release and host selection')
+        validate_archive(directory / files['archive'], metadata)
+        full_feed = ET.fromstring((directory / files['feed']).read_bytes())
+        enclosures = full_feed.findall('./channel/item/enclosure')
+        if len(enclosures) != 1:
+            raise ValueError('Expected exactly one full-package update')
+        item = enclosures[0]
+        if (item.get('url') != ROOT + '/download/' + tag + '/' + files['archive']
+                or int(item.get('length', '0')) != (directory / files['archive']).stat().st_size
+                or int(full_feed.findtext('./channel/item/' + SPARKLE + 'version', '0')) != build
+                or len(base64.b64decode(item.get(SPARKLE + 'edSignature', ''), validate=True)) != 64):
+            raise ValueError('Full appcast does not describe this signed full archive')
     # Cryptographic feed/archive verification happened in the macOS build job;
     # this publisher accepts only that run's artifact, never external input.
     return build
@@ -76,8 +102,13 @@ def main():
         previous = json.loads(gh('api', asset['url'], '-H', 'Accept: application/octet-stream'))
         if int(previous['build']) >= build:
             raise ValueError('Refusing to move the public update channel backward')
+        current = json.loads((directory / 'BUILD-INFO.json').read_bytes())
+        preserve_channels(previous.get('fullPackages', []), current.get('fullPackages', []))
     # Publish an explicit artifact allowlist; never signing logs or credentials.
     assets = [str(directory / name) for name in (ARCHIVE, DISK_IMAGE, 'SHA256SUMS', 'BUILD-INFO.json', 'appcast.xml')]
+    info = json.loads((directory / 'BUILD-INFO.json').read_bytes())
+    assets += [str(directory / name) for row in selections(info.get('fullPackages', []))
+               for name in names(row['target']).values()]
     gh('release', 'create', tag, *assets, '--repo', REPO, '--verify-tag',
        '--draft', '--title', 'Amplifier for Mac ' + tag[1:], '--notes-file', str(notes))
     # The latest-feed redirect switches only after all assets exist in the draft.

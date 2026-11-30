@@ -1,0 +1,164 @@
+name: Signed full Mac candidate
+on:
+  workflow_dispatch:
+    inputs:
+      host_run:
+        description: Completed signed standalone host candidate run in this repository
+        type: string
+        required: true
+      target:
+        type: choice
+        options: [darwin-aarch64, darwin-x86_64]
+        default: darwin-aarch64
+      candidate_run:
+        description: Optional completed full candidate run whose signed composition passed; reuse exact bytes for a corrected fixture
+        type: string
+        default: ''
+      package_kind:
+        description: Signed native container to produce from the same canonical host
+        type: choice
+        options: [full, host-setup]
+        default: full
+      qualify_upgrade:
+        description: Run the real Sparkle update check (disable only for a review-only composition)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  standalone-host-setup:
+    if: github.event_name == 'workflow_dispatch' && inputs.package_kind == 'host-setup' && inputs.candidate_run == '' && github.repository == 'microsoft/amplifier-client-macos'
+    uses: ./.github/workflows/host-setup-candidate.yml
+    with:
+      host_run: ${{ inputs.host_run }}
+      target: ${{ inputs.target }}
+    secrets: inherit
+  full-candidate:
+    if: github.event_name == 'workflow_dispatch' && inputs.package_kind != 'host-setup' && github.repository == 'microsoft/amplifier-client-macos'
+    runs-on: ${{ inputs.target == 'darwin-x86_64' && 'macos-15-intel' || 'macos-15' }}
+    environment: signing
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ inputs.target }}
+      HOST_RUN: ${{ inputs.host_run }}
+      CANDIDATE_RUN: ${{ inputs.candidate_run }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.host_run }}
+          name: amplifier-unified-signed-host-${{ inputs.target }}
+          path: signed-host
+      - name: Verify the exact completed signed host and unchanged notarized archive
+        id: host
+        run: python3 scripts/package-full-candidate.py select --host-root signed-host --run "$HOST_RUN" --target "$TARGET"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.candidate_run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run }}
+          name: Amplifier-full-candidate-${{ inputs.target }}
+          path: prior-full
+      - name: Verify and reuse the exact signed composition
+        if: inputs.candidate_run != ''
+        run: python3 scripts/package-full-candidate.py reuse --host-root signed-host --run "$HOST_RUN" --target "$TARGET" --candidate-root prior-full --candidate-run "$CANDIDATE_RUN"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/amplifier-unified
+          ref: ${{ steps.host.outputs.source }}
+          path: canonical-unified
+          persist-credentials: false
+      - name: Check release tooling and select the normal macOS SDK
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 - <<'PY'
+          import os
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AMPLIFIER_NOTARY_RECEIPTS_DIR=' + os.environ['RUNNER_TEMP'] + '/full-notary-receipts\n')
+          PY
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+      - name: Prepare existing Developer ID and notary owner
+        env:
+          AMPLIFIER_CERTIFICATE_P12: ${{ secrets.AMPLIFIER_CERTIFICATE_P12 }}
+          AMPLIFIER_CERTIFICATE_PASSWORD: ${{ secrets.AMPLIFIER_CERTIFICATE_PASSWORD }}
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_NOTARY_KEY_P8: ${{ secrets.AMPLIFIER_NOTARY_KEY_P8 }}
+          AMPLIFIER_NOTARY_KEY_ID: ${{ secrets.AMPLIFIER_NOTARY_KEY_ID }}
+          AMPLIFIER_NOTARY_ISSUER_ID: ${{ secrets.AMPLIFIER_NOTARY_ISSUER_ID }}
+        run: python3 scripts/ci-signing.py
+      - name: Build the same native client with its normal signed update configuration
+        if: inputs.candidate_run == ''
+        env:
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
+          AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
+        run: bash build-app.sh
+      - name: Compose and sign the complete candidate using the original host ZIP
+        if: inputs.candidate_run == ''
+        env:
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
+          AMPLIFIER_UPDATE_DOWNLOAD_PREFIX: https://example.invalid/qualification/
+          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
+        run: python3 scripts/package-full-candidate.py compose --host-root signed-host --run "$HOST_RUN" --target "$TARGET" --checkout canonical-unified
+      - name: Prepare only the pinned updater dependency for a reused composition
+        if: inputs.candidate_run != '' && inputs.qualify_upgrade
+        run: swift package resolve
+      - name: Install the signed full update with the real Sparkle owner
+        if: inputs.qualify_upgrade
+        env:
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
+        run: bash scripts/prepare-upgrade-qualification.sh --full-target "$TARGET" --output "$RUNNER_TEMP/full-upgrade-qualification"
+      - name: Remove temporary signing credentials
+        if: always()
+        run: python3 scripts/ci-signing.py cleanup
+      - name: Collect finite qualification evidence beside the selected package
+        if: always()
+        env:
+          UPGRADE_CHECK_REQUESTED: ${{ inputs.qualify_upgrade }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          temporary = Path(os.environ['RUNNER_TEMP'])
+          output = Path('dist/qualification'); output.mkdir(parents=True, exist_ok=True)
+          source = temporary / 'full-upgrade-qualification'
+          selected = list(source.glob('*.log')) + list(source.glob('*.json')) + list(source.glob('*.zip'))
+          selected += list((source / 'feed').glob('appcast.xml'))
+          selected += list((temporary / 'full-notary-receipts').glob('*.json'))
+          for path in selected:
+              shutil.copyfile(path, output / path.name)
+          (output / 'UPGRADE-CHECK.json').write_text(json.dumps({
+              'requested': os.environ['UPGRADE_CHECK_REQUESTED'] == 'true',
+              'producerSource': os.environ['GITHUB_SHA'],
+              'resultFile': 'QUALIFICATION.json' if (output / 'QUALIFICATION.json').is_file() else None,
+              'note': 'Composition-only candidates do not relabel earlier source-bound updater evidence.'
+          }, indent=2) + '\n')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && inputs.candidate_run == ''
+        with:
+          name: Amplifier-full-candidate-${{ inputs.target }}
+          path: |
+            dist/Amplifier-macOS-full-*.zip
+            dist/Amplifier-macOS-full-*.dmg
+            dist/BUILD-INFO-full-*.json
+            dist/appcast-full-*.xml
+            dist/FULL-CANDIDATE.json
+            dist/qualification
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && inputs.candidate_run != ''
+        with:
+          name: Amplifier-full-qualification-${{ inputs.target }}
+          path: |
+            dist/REUSE-INFO.json
+            dist/qualification
+          if-no-files-found: warn

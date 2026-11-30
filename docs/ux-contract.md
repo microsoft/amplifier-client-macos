@@ -222,6 +222,30 @@ name. Duplicate custom names include the address. Attention/work totals describe
 currently available services; a partial outage is explicitly labeled unavailable,
 not silently reported as a complete zero. Paused services are labeled disconnected.
 
+The full download's Add flow and standalone setup offer saved and nearby
+computers by name, with a connection file when discovery is unavailable and
+an advanced address entry in the companion. Nearby names are untrusted hints.
+A saved selection checks its original HTTPS origin with its existing credential
+and pinned authenticated host identity before opening it. It does not resume a
+paused connection, change a registration/default, or retarget a pending reply.
+An unknown selection requires a matching connection file, independent code
+comparison, OS certificate confirmation and normal browser sign-in/pairing.
+Seeing a computer nearby never grants trust or proves it is reachable.
+
+Show computer selection before the file chooser. Hide the empty selector when
+no usable saved or nearby computers are available. Selecting an unknown nearby
+computer explains how to obtain its connection file; it must not immediately
+open an unexplained file dialog. The fallback names the host’s **Connect another
+computer** page and **Download the connection file** action, explains transfer
+to this Mac and code comparison, and accepts `.amplifier-connection` files plus
+older `.connection.json` files. File names are a chooser aid, never trust evidence;
+the canonical validator and deliberate comparison still own admission.
+
+If local setup finds a different existing Amplifier installation, preserve it
+and explain how to continue with the existing app or another computer. Do not
+offer an unchanged setup retry or claim the existing service is running merely
+because its registration exists.
+
 The composer offers a new-chat destination and chats for each connected service.
 The chosen destination stays attached to unfinished input even when that service
 goes offline. An unavailable destination keeps the draft editable and sends nothing;

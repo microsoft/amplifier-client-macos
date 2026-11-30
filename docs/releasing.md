@@ -86,8 +86,8 @@ listener and remove the fixture. Never publish that artifact as an installer.
 The workflow validates the tag/version and that its commit belongs to main,
 then builds that exact revision. The publisher rechecks the public tag against
 build metadata, product/bundle identity, version/build, checksums and appcast.
-It refuses an existing release or a backward build. It uploads the five allowed
-assets to a draft and only then makes the release latest. Never replace assets
+It refuses an existing release or a backward build. It uploads the explicit
+client and selected complete-package asset allowlist to a draft and only then makes the release latest. Never replace assets
 in a published release; make a new version. A failed draft needs deliberate
 inspection/cleanup before retrying publication.
 
@@ -97,6 +97,88 @@ Archive URLs are version-specific under `/releases/download/vX.Y.Z/`.
 Sparkle verifies signed feeds and archives before extraction; users choose when
 to install. The public key is checked against the signing seed before generation.
 Unconfigured development builds never claim an automatic update channel exists.
+
+## Complete downloads and update continuity
+
+The manual **Signed full Mac candidate** workflow qualifies the full package
+before public host assets exist. It accepts a successful **Signed standalone
+host candidate** run and rechecks that producer's exact source, archive,
+manifest, accepted notarization request and offline Work evidence. The full
+package calls the same canonical composer and outer signing/notary owners as
+the public release; it never reseals or changes the selected host ZIP.
+
+`qualify_upgrade` defaults to true. An explicitly selected composition-only
+candidate can disable that check while preparing a fresh review container after
+a native change unrelated to Sparkle. `UPGRADE-CHECK.json` records the choice;
+absence of a successful `QUALIFICATION.json` never becomes update acceptance.
+Earlier source-bound results stay separate, and the public release's existing
+qualification gate is unchanged.
+
+The existing upgrade-qualification entry point accepts `--full-target` for this
+workflow. It creates a signed/notarized build-zero fixture in an owned runner
+folder, serves a signed feed on an allocated loopback port, and invokes the
+pinned [Sparkle CLI](https://sparkle-project.org/documentation/sparkle-cli/)
+to perform the actual update. It checks the installed client version, full
+channel, host archive/manifest bytes, code signature and Gatekeeper assessment,
+then removes the fixture app and closes the listener. The original full update
+archive is served unchanged. Results and bounded logs are retained even on a
+failure. This proves Sparkle's installer path, not menu-click interaction,
+real-user preferences, host service adoption or public release availability.
+The normal public selector still accepts only already-published stable Unified
+host assets; this candidate path does not bypass that boundary.
+
+After a fixture-only failure, `candidate_run` reuses the already-signed full
+package from its original completed run. It requires that run's composition
+step to have passed and verifies its source, selected host and every retained
+asset digest. The later fixture receipt stays separate from the original
+package evidence; it does not relabel the earlier failed run or rebuild and
+resubmit unchanged product code.
+
+The same manual entry accepts `package_kind=host-setup`. Its reusable
+`host-setup-candidate.yml` job runs in this repository's signing environment,
+builds the existing standalone setup template, and invokes Unified's exact
+composer with `--kind host-setup`. The existing `sign-app.sh host-setup`,
+`notarize-app.sh` and `package-dmg.sh host-setup` owners sign and notarize the
+container. The original host ZIP is never resealed. Outputs are
+`amplifier-unified-setup-VERSION-TARGET.zip` and `.dmg`, plus a
+`HOST-SETUP-CANDIDATE.json` binding native source, original host run/receipt,
+selected host bytes and final container hashes. Apple submission receipts stay
+separate. No companion or second updater is installed by this container.
+Signing/notarization does not establish interactive installer acceptance.
+
+Unified can download and verify this exact producer artifact for its release
+assembly. Signing credentials remain in the Mac repository's protected
+environment; a cross-repository handoff carries source/receipt-bound artifacts,
+not copied signing secrets. Candidate production does not publish a release.
+
+The same signed workflow accepts `full_host_tag` to add the two complete Mac
+downloads. It selects only existing stable Unified release assets whose exact
+manifest, source tag and checksums agree and whose native runtime already has
+Developer ID signatures. Development host artifacts cannot be made public by
+signing only the outer app. Until Unified publishes those standalone assets,
+this input fails clearly; it does not turn candidate artifacts into releases.
+
+The builder runs Unified's composer from that exact released source and embeds
+the original host ZIP unchanged. It then uses the existing Mac signing,
+notarization, disk-image and Sparkle signing tools. Each complete download has
+its own architecture-specific ZIP, DMG, metadata and signed feed named
+`appcast-full-darwin-aarch64.xml` or `appcast-full-darwin-x86_64.xml`.
+The ordinary universal client retains `appcast.xml` and its existing filenames.
+All use the same Sparkle owner, bundle identity and increasing client build.
+
+Leaving `full_host_tag` blank preserves and revalidates the previous public
+release's exact host selections automatically. Once a complete channel exists,
+publication refuses to remove it or downgrade its bundled host. The latest
+redirect changes only after all selected feeds and downloads exist. A complete
+app also refuses an accidentally inherited client-only feed. These rules keep
+the next client update from silently removing its first-install experience.
+
+Replacing Amplifier.app does not replace an installed Unified service. That
+service continues to own its data, independent host updates and rollback; the
+bundled payload is an input to explicit setup on a computer needing a host.
+Real signed Sparkle upgrades for both complete channels still require native
+qualification before their first publication. Source tests and a successful
+standalone host update are not that evidence.
 
 ## Evidence and privacy
 
@@ -111,3 +193,28 @@ updates and does not require migration from development apps.
 Run `python3 -m unittest discover -s scripts -p 'test_*.py'` for synthetic
 publication checks. They do not prove signing, notarization, installation or
 update acceptance. Real-device evidence must name the tested limitations.
+
+## Canonical standalone host signing candidate
+
+`Signed standalone host candidate` runs in this repository's existing signing
+and notary environment. Select an exact Unified source, completed original
+native build run and target. It requires that run's target, source collection
+and original wheel preparation to have passed, then downloads those exact
+wheel, host-resolution and frozen-source artifacts. The canonical Unified
+builder signs native files before generating its inventory and canonical ZIP.
+It never edits a previously selected sealed ZIP.
+
+The same signed private runtime must pass the maintained Work first-chat fixture
+with external networking denied and synthetic loopback inference. The workflow
+then submits the canonical ZIP to the existing Apple notary owner without
+altering the ZIP. It preserves the notary request/status, verifies unchanged
+archive bytes and produces `SIGNED-HOST-INFO.json`. An uncertain submission is
+retained for inspection; the workflow does not automatically resubmit it.
+
+Artifact `amplifier-unified-signed-host-<target>` contains the canonical archive,
+manifest, checksums, producer/input receipts and bounded qualification evidence.
+Unified's release owner must bind those exact bytes to its standalone release;
+the complete app consumes the identical archive. This candidate workflow never
+publishes. Accepted notarization and offline synthetic inference are recorded
+separately from real Finder/Gatekeeper, certificate confirmation and complete
+Sparkle-update acceptance.

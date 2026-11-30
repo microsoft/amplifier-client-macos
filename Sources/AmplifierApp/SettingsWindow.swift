@@ -44,6 +44,7 @@ enum ConnectionAction { case pause, resume, forget }
     private let manualButton = NSButton(title: "Use an access token…", target: nil, action: nil)
     private var manualControls: [NSView] = []
     private let manageDevices: ((String) throws -> Void)?
+    private let guidedConnection: (() -> Void)?
     private let pair: ((String, @escaping (String) -> Void) async throws -> String)?
     private let connect: (String, String, String) throws -> Void
     private let connectionAction: ((ConnectionAction, String) throws -> Void)?
@@ -51,9 +52,10 @@ enum ConnectionAction { case pause, resume, forget }
     private let forgetButton = NSButton(title: "Forget…", target: nil, action: nil)
 
     init(defaults: UserDefaults, recoveryPath: String?, artwork: @escaping (String, String, String) -> NSImage?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
         self.defaults = defaults; self.artwork = artwork
         self.selectService = selectService; self.renameService = renameService
+        self.guidedConnection = guidedConnection
         self.preferenceChanged = preferenceChanged; self.connect = connect; self.connectionAction = connectionAction; self.pair = pair; self.manageDevices = manageDevices
         let window = EditingWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 508),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -190,6 +192,11 @@ enum ConnectionAction { case pause, resume, forget }
         pairingButton.frame = NSRect(x: 0, y: 244, width: 210, height: 32)
         pairingButton.bezelStyle = .rounded; pairingButton.target = self; pairingButton.action = #selector(beginPairing)
         connection.addSubview(pairingButton)
+        if guidedConnection != nil {
+            let file = NSButton(title: "Find a computer…", target: self, action: #selector(openConnectionFile))
+            file.frame = NSRect(x: 232, y: 244, width: 260, height: 32); file.bezelStyle = .rounded
+            connection.addSubview(file)
+        }
         connection.addSubview(label("Approve this Mac in that service’s browser. Other connections stay active.", y: 202, secondary: true))
         manualButton.frame = NSRect(x: 16, y: 174, width: 210, height: 28)
         manualButton.isBordered = false; manualButton.alignment = .left; manualButton.contentTintColor = .linkColor
@@ -280,6 +287,11 @@ enum ConnectionAction { case pause, resume, forget }
     }
     @objc private func addService() {
         guard pairingTask == nil else { return }
+        if let guidedConnection { guidedConnection(); return }
+        enterAddress()
+    }
+    func enterAddress() {
+        guard pairingTask == nil else { return }
         selectRecord(nil); result.stringValue = "Enter the address of another Amplifier service."
         result.textColor = .secondaryLabelColor; window?.makeFirstResponder(address)
     }
@@ -312,6 +324,17 @@ enum ConnectionAction { case pause, resume, forget }
     }
     @objc private func reviewLoginItem() { SMAppService.openSystemSettingsLoginItems() }
     func showConnection() { selectPage(at: 2) }
+    @objc private func openConnectionFile() {
+        guard pairingTask == nil else { return }
+        guidedConnection?()
+    }
+    func connectLocalHost(_ origin: String) {
+        guard pairingTask == nil else { return }
+        showConnection(); selectRecord(nil)
+        address.stringValue = origin
+        serviceName.stringValue = URLComponents(string: origin)?.host == "localhost" ? "This Mac" : "Amplifier"
+        beginPairing()
+    }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         paneNames.map { NSToolbarItem.Identifier($0) }
     }

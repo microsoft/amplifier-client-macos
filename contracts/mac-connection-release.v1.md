@@ -49,7 +49,15 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
 4. **MR4 — Updates are verifiable and local.** Use signed Sparkle archives and
    HTTPS feeds, notarized app distribution and standard installation UI. Preserve
    app identity, credentials, preferences and saved intent across qualified upgrades.
-   Broken: an unverified update installs or client installation changes the host.
+   The full download may install its included standalone Unified host after the
+   person chooses setup on this Mac. Reuse Unified's verified installation,
+   service and update owners; an existing host is never replaced as a side effect
+   of a client update. Ordinary host installation and updates use complete
+   payloads without PyPI access. A client-only download still installs no host.
+   A complete download stays complete across client updates; the independently
+   installed host retains its own update authority.
+   Broken: an unverified update installs, a client update replaces an existing
+   host, or a full download requires a package-manager command for first chat.
    Affected: recipients and host operators.
 
 5. **MR5 — Lifecycle stays user controlled.** Login startup is opt-in through
@@ -66,7 +74,7 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
 
 ## Not in v1
 
-Host upgrades, automatic device execution grants, cross-host credentials,
+Client-owned host upgrades, automatic device execution grants, cross-host credentials,
 Windows credential/update mechanisms, or comprehensive platform acceptance.
 An unknown recovery outcome is not permission to replay work.
 
@@ -91,3 +99,8 @@ What additional recovery cases must be demonstrated before expanding preview cla
 2026-11-10: MR1/MR3 extended for user-requested simultaneous registrations,
 per-service controls and safe migration of the existing credential account.
 This is client-owned behavior using unchanged shared CS1/4/5 and DC6 semantics.
+
+2026-11-28: MR4 permits the requested full package using the same standalone
+Unified host installer. The native app owns setup presentation; Unified retains
+lifecycle and update authority. Native distribution, certificate and offline
+first-chat qualification remain required before release claims.

@@ -46,6 +46,23 @@ Choosing a default service never changes the destination of an existing reply or
 draft. One unavailable service must not block observation or sending on another.
 Existing single-service installations retain their connection during migration.
 
+## Complete download (RATIFIED 2026-11-28)
+
+Offer a complete Mac download alongside the independently usable client. A person
+can set up Amplifier on this Mac or connect to an existing computer. The complete
+download contains the exact standalone Unified host payload, including Python,
+its built-in runtime and the web client. First installation and ordinary host
+updates do not fetch Python packages from PyPI. Optional extensions keep their
+separate setup requirements.
+
+Native first-run setup explains background startup and guides the person through
+the necessary macOS certificate confirmation and restricted client connection.
+It asks for no Terminal command or local network address. Unified owns host
+installation, updates, rollback, data and service supervision. Installing a new
+client does not silently replace an existing host. Remote connections must retain
+installation identity across address changes and offer accessible certificate
+setup. Implementation and native acceptance remain separate from this direction.
+
 ## Evolution
 
 Begin the full workspace with a native shell around the shared web client,

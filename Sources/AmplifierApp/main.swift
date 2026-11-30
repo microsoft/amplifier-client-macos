@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import ClientCore
+import HostSetupKit
 import CryptoKit
 import Darwin
 import Security
@@ -72,6 +73,8 @@ enum Keychain {
     private var surface: TempoSurface!
     private var sprite: SpriteView!
     private var settings: SettingsWindow?
+    private var hostSetup: HostSetupWindow?
+    private var hostConnection: HostConnectionWindow?
     private var composer: TempoComposer?
     private var positioning = false
     private let bubbles = TempoBubbles()
@@ -171,7 +174,17 @@ enum Keychain {
             name: NSWorkspace.didWakeNotification, object: nil)
         updater.start()
         connect()
-        if registry.services.isEmpty { showSettings() }
+        if registry.services.isEmpty {
+            if HostSetupRunner.available {
+                hostSetup = HostSetupWindow { [weak self] address in
+                    guard let self else { return }
+                    self.showSettings()
+                    if let address { self.settings?.connectLocalHost(address) }
+                    else { self.settings?.showConnection() }
+                }
+                hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
+            } else { showSettings() }
+        }
     }
     func applicationWillTerminate(_ notification: Notification) {
         for connection in orderedConnections { connection.stop() }
@@ -828,7 +841,33 @@ enum Keychain {
                 manageDevices: { address in
                     let endpoint = try Endpoint(address)
                     NSWorkspace.shared.open(endpoint.route("devices"))
-                }, pair: { address, showCode in
+                }, guidedConnection: HostSetupRunner.available ? { [weak self] in
+                    guard let self else { return }
+                    if self.hostConnection?.window?.isVisible != true {
+                        self.hostConnection = HostConnectionWindow(savedServices: self.registry.services,
+                            verifySaved: { [weak self] saved in
+                                guard let self, self.registry.services.contains(saved), !saved.paused,
+                                      let identity = saved.hostIdentity else {
+                                    throw HostSetupError.incomplete("This saved connection needs attention in Connection settings.")
+                                }
+                                guard let token = try await Task.detached(operation: { try Keychain.read(saved.address) }).value, !token.isEmpty else {
+                                    throw HostSetupError.incomplete("Connect this Mac again in Connection settings.")
+                                }
+                                let client = HostClient(endpoint: saved.endpoint, token: token, clientID: self.journal.clientID)
+                                defer { client.cancelRequests() }
+                                try await client.verifyHostIdentity(identity)
+                                guard self.registry.services.contains(saved), !saved.paused else { throw CompanionError.changedService }
+                            }, openSaved: { saved in
+                                // Opening a verified saved destination does not retarget a
+                                // composer, registration, credential or pending reply.
+                                WebAppOpener.open(saved.endpoint.url, focusExisting: true)
+                            }, manual: { [weak self] in self?.settings?.enterAddress() }) { [weak self] origin in
+                            self?.settings?.connectLocalHost(origin)
+                        }
+                    }
+                    self.hostConnection?.showWindow(nil)
+                    self.hostConnection?.window?.makeKeyAndOrderFront(nil)
+                } : nil, pair: { address, showCode in
                     let endpoint = try Endpoint(address)
                     var random = [UInt8](repeating: 0, count: 32)
                     guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw PairingError.unavailable }
