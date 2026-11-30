@@ -314,6 +314,31 @@ final class HostSetupAdmissionTests: XCTestCase {
         button.performClick(nil); await Task.yield()
         XCTAssertEqual(probe.count("trust"), 1)
     }
+    @MainActor func testRetainedLoopbackHTTPReadyWindowSkipsTrustWithoutClaimingTLS() async throws {
+        _ = NSApplication.shared
+        for browserOnly in [false, true] {
+            let fixture = try fixture(), probe = SetupProbe()
+            var reply = try XCTUnwrap(JSONSerialization.jsonObject(with:
+                fixture.discovery(kind: "consumer", status: "ready")) as? [String: Any])
+            reply["network"] = ["mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941"]
+            let data = try JSONSerialization.data(withJSONObject: reply)
+            let controller = HostSetupWindow(browserOnly: browserOnly,
+                discoverer: { try HostSetupDiscovery(data: data, destination: fixture.root) },
+                preparer: { _ in XCTFail("Completed adoption keeps its updater"); throw HostSetupError.invalidPackage },
+                browserTrust: { _, _ in probe.record("trust"); XCTFail("HTTP must not import or verify a CA") },
+                connect: { origin in XCTAssertEqual(origin, "http://127.0.0.1:8941"); probe.record("connect") })
+            let (window, button, _, stack) = try controls(controller)
+            try await wait { button.title == (browserOnly ? "Open Amplifier" : "Continue") && button.isEnabled }
+            let text = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
+            XCTAssertTrue(text.contains("Amplifier is ready")); XCTAssertFalse(text.lowercased().contains("secure"))
+            XCTAssertEqual(probe.count("trust"), 0)
+            if !browserOnly {
+                button.performClick(nil)
+                XCTAssertEqual(probe.count("connect"), 1)
+            }
+            window.close()
+        }
+    }
 }
 
 private final class SetupProbe: @unchecked Sendable {

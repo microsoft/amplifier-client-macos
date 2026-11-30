@@ -198,4 +198,56 @@ final class HostSetupTests: XCTestCase {
         }
     }
 
+    func testExplicitRetainedLoopbackHTTPKeepsTheExactConnectionWithoutCertificates() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
+        for origin in ["http://127.0.0.1:8941", "http://127.2.3.4:9443", "http://[::1]:8941"] {
+            for nullCertificates in [false, true] {
+                var network: [String: Any] = ["mode": "retained-loopback-http", "origin": origin]
+                if nullCertificates { network["caFingerprint"] = NSNull(); network["caCertificate"] = NSNull() }
+                value["network"] = network
+                let result = try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination)
+                XCTAssertTrue(result.ready); XCTAssertEqual(result.network?.origin, origin)
+                XCTAssertEqual(result.network?.retainsLoopbackHTTP, true)
+                XCTAssertNil(result.network?.caFingerprint); XCTAssertNil(result.network?.caCertificate)
+                value["kind"] = "consumer"; value["status"] = "ready"
+                let found = try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: destination)
+                XCTAssertEqual(found.installed?.network?.retainsLoopbackHTTP, true)
+                value["kind"] = "script"; value["operation"] = operation()
+                XCTAssertTrue(try XCTUnwrap(HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value),
+                                                             destination: destination).installed).ready)
+                value.removeValue(forKey: "operation")
+            }
+        }
+    }
+
+    func testRetainedHTTPNeverAcceptsImplicitModeRemoteHostOrCertificateDowngrade() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
+        let valid: [String: Any] = ["mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941"]
+        let origins = ["http://localhost:8941", "http://host.example:8941", "http://192.168.1.2:8941",
+                       "http://0.0.0.0:8941", "http://[::]:8941", "http://[::ffff:127.0.0.1]:8941",
+                       "http://127.1:8941", "http://127.000.0.1:8941", "http://2130706433:8941",
+                       "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:65536",
+                       "http://user@127.0.0.1:8941", "http://127.0.0.1:8941/", "http://127.0.0.1:8941?x=1",
+                       "http://127.0.0.1:8941#x", "http://127%2e0.0.1:8941", "https://127.0.0.1:8941"]
+        var cases = origins.map { ["origin": $0] as [String: Any] }
+        cases += [["mode": NSNull()], ["mode": "http"], ["mode": "https"],
+                  ["caFingerprint": ""], ["caFingerprint": Array(repeating: "DD", count: 32).joined(separator: ":")],
+                  ["caCertificate": ""], ["caCertificate": "/private/old-ca.crt"]]
+        for changes in cases {
+            value["network"] = valid.merging(changes) { _, new in new }
+            XCTAssertThrowsError(try HostSetupResult(data: JSONSerialization.data(withJSONObject: value),
+                                                    destination: destination), String(describing: changes))
+        }
+        value["network"] = ["origin": "http://127.0.0.1:8941"]
+        XCTAssertThrowsError(try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination))
+        let invalidTLS: [[String: Any]] = [["origin": "https://localhost:8941"],
+            ["origin": "https://localhost:8941", "caFingerprint": "invalid"],
+            ["mode": "unknown", "origin": "https://localhost:8941",
+             "caFingerprint": Array(repeating: "DD", count: 32).joined(separator: ":")]]
+        for network in invalidTLS {
+            value["network"] = network
+            XCTAssertThrowsError(try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination))
+        }
+    }
+
 }

@@ -310,46 +310,26 @@ class Journey:
                 'Canonical installation-state fixture did not confirm ' + operation)
         return value
 
-    def prepare_legacy_baseline(self):
-        """Configure the owned script install before creating its saved chat."""
+    def observe_legacy_baseline(self):
+        """Observe the normal script install without changing its connection."""
         home = Path.home()
         runtime = installed_runtime(home)
         require(runtime['kind'] == 'script', 'The baseline is not the owned script installation')
         registration = owned_file(home / REGISTRATION)
         require(hashlib.sha256(registration).hexdigest() == runtime['registrationSha256'],
-                'The baseline service changed before preparation')
-        environment = plistlib.loads(registration).get('EnvironmentVariables', {})
-        location = environment.get('AMPLIFIER_SESSION_STATE_HOME') if isinstance(environment, dict) else None
-        require(isinstance(location, str) and location, 'The service has no recorded session folder')
-        ownership = Path(location)
-        require(ownership.is_absolute() and ownership.resolve() == ownership
-                and ownership.is_relative_to(home) and ownership != home,
-                'The session folder is outside the disposable account or aliased')
+                'The baseline service changed before observation')
         cli = [runtime['python'], '-B', '-I', '-m', 'amplifier_web', '--data-dir', runtime['home']]
-        # Stop confirms by exit status, without JSON. Observe its result before
-        # changing TLS; no retry of an uncertain stop or start is performed.
-        self.run([*cli, 'service', 'stop'])
-        stopped = self.run([*cli, 'service', 'status', '--json'], check=False)
-        status = json.loads(stopped.stdout)
-        require(stopped.returncode == 1 and status.get('ok') is False
-                and status.get('service') == 'stopped' and status.get('responding') is not True,
-                'The ordinary script service did not confirm it stopped')
-        # An unused script installation may not have created ownership storage.
-        # Use only the exact generated service binding, never a guessed root.
-        created = not ownership.exists()
-        ownership.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = ownership.stat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022,
-                'The session folder is not owned by this disposable account')
-        self.run([*cli, 'setup-tls', 'default'])
-        started = json.loads(self.run([*cli, 'service', 'start', '--json'], timeout=90).stdout)
-        require(started.get('ok') is True and started.get('service') == 'running'
-                and urlsplit(started.get('url', '')).scheme == 'https',
-                'The ordinary script service did not confirm HTTPS readiness')
-        require(installed_runtime(home) == runtime, 'The baseline service binding changed during preparation')
-        return {'ordinaryStopConfirmed': True, 'localTLSConfigured': True,
-                'ordinaryHTTPSStartConfirmed': True, 'ownershipDirectoryCreated': created,
-                'nativeTrustImported': False, 'migrationStartsWithRunningHost': True}
+        observed = self.run([*cli, 'service', 'status', '--json'], check=False)
+        status = json.loads(observed.stdout)
+        origin = urlsplit(status.get('url', ''))
+        require(observed.returncode == 0 and status.get('ok') is True
+                and status.get('service') == 'running' and origin.scheme == 'http'
+                and origin.hostname in {'localhost', '127.0.0.1', '::1'},
+                'The untouched script service did not confirm local HTTP readiness')
+        require(installed_runtime(home) == runtime, 'The baseline service binding changed during observation')
+        return {'ordinaryHTTPRunningConfirmed': True, 'origin': status['url'],
+                'configurationChanged': False, 'nativeTrustImported': False,
+                'migrationStartsWithRunningHost': True}
 
     def window(self, operation='inspect', button='', expected_pid=None):
         value = json.loads(self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
@@ -443,8 +423,8 @@ class Journey:
             self.report['baseline'] = {'source': a.legacy_source, 'version': a.legacy_version, 'scriptSha256': sha(legacy)}
             self.created_installation = True
             self.run(['/bin/bash', legacy, '--version', a.legacy_version, '--no-open', '--anonymous'], timeout=900)
-            self.phase = 'legacy-https-preparation'
-            self.report['baselinePreparation'] = self.prepare_legacy_baseline()
+            self.phase = 'legacy-http-observation'
+            self.report['baselineObservation'] = self.observe_legacy_baseline()
             self.phase = 'legacy-state-seed'
             seeded = self.state('seed', nonce='AMPLIFIER-SEED-' + uuid.uuid4().hex.upper())
             before = seeded['continuity']
@@ -461,6 +441,10 @@ class Journey:
             self.click(name)
             self.phase = 'native-installation'
             name, installed = self.wait_button(['Enable secure connection', 'Open Amplifier'])
+            require(name == ('Open Amplifier' if a.case == 'legacy' else 'Enable secure connection'),
+                    'Setup did not preserve the selected installation connection mode')
+            self.report['connection'] = {'mode': 'retained-loopback-http' if a.case == 'legacy' else 'https',
+                                         'certificateApprovalRequested': a.case == 'fresh'}
             self.capture('03-installed', self.window('activate'))
             # This performs the native trust action, not an injected trust file.
             # A system confirmation which cannot complete remains a failed UI

@@ -303,7 +303,7 @@ public enum HostSetupRunner {
     }
     static func localBrowserMaterial(_ result: HostSetupResult, expectedDestination: URL? = nil) throws -> LocalBrowserMaterial {
         guard result.ready, let savedRoot = result.root, let network = result.network,
-              let hostname = network.hostname,
+              !network.retainsLoopbackHTTP, let hostname = network.hostname, let fingerprint = network.caFingerprint,
               expectedDestination == nil || savedRoot == expectedDestination!.resolvingSymlinksInPath().path,
               let home = result.homeDirectory else { throw HostSetupError.invalidPackage }
         _ = try launcherForOpen(result)
@@ -312,7 +312,7 @@ public enum HostSetupRunner {
         let leaf = try read(root.appendingPathComponent("leaf.crt"), limit: 32_768)
         guard let pem = String(data: ca, encoding: .ascii),
               let der = Data(base64Encoded: pem.split(separator: "\n").filter { !$0.hasPrefix("-----") }.joined()),
-              SHA256.hash(data: der).map({ String(format: "%02X", $0) }).joined(separator: ":") == network.caFingerprint
+              SHA256.hash(data: der).map({ String(format: "%02X", $0) }).joined(separator: ":") == fingerprint
         else { throw HostSetupError.invalidPackage }
         return LocalBrowserMaterial(installationRoot: savedRoot, home: home, ca: ca, leaf: leaf,
                                     origin: network.origin, hostname: hostname)
