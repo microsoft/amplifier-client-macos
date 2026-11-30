@@ -241,3 +241,9 @@ existing app or the remote connection choice; its presence is not permission
 to execute, migrate or replace it. Only the installed owner's observation can
 identify its own registration for reuse. Unified retains the final service
 ownership check if registration changes during setup.
+
+An explicitly selected [recovery download](host-recovery.md) reuses this window
+and signing pipeline. Its new bundled command repairs only the recognized cache
+additions before the old launcher observes the installation. It has no fresh
+setup, service-start or certificate action, and leaves updates to the existing
+host. Composer and application revisions remain separately recorded.

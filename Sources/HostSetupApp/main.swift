@@ -12,7 +12,8 @@ import HostSetupKit
             alert.informativeText = "Download the complete Amplifier Host installer for this Mac."
             alert.runModal(); NSApp.terminate(nil); return
         }
-        setup = HostSetupWindow(browserOnly: true) { _ in NSApp.terminate(nil) }
+        let recovery = Bundle.main.object(forInfoDictionaryKey: "AmplifierRecoveryOnly") as? Bool == true
+        setup = HostSetupWindow(browserOnly: true, recoveryOnly: recovery) { _ in NSApp.terminate(nil) }
         setup?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

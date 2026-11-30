@@ -7,6 +7,11 @@ import ClientCore
 /// decisions. This adapter never resolves packages or replaces an active host.
 public enum HostSetupRunner {
     public struct Outcome { public let result: HostSetupResult; public let browserTrusted: Bool }
+    public struct RecoveryOutcome {
+        public let result: HostRecoveryResult
+        public let observed: Bool
+        public let ready: Bool
+    }
     public struct Connection: Decodable {
         public let ok: Bool
         public let origin: String?
@@ -111,6 +116,54 @@ public enum HostSetupRunner {
     }
     public static func install() throws -> Outcome {
         try install(destination: destination, serviceRegistration: serviceRegistration, support: support)
+    }
+    public static func recover() throws -> RecoveryOutcome {
+        try recover(destination: destination, support: support)
+    }
+    /// Recovery runs from the new signed download, before asking the old
+    /// launcher to validate its payload. It never starts or replaces a service.
+    static func recover(destination: URL, support: URL?,
+                        execute customExecute: ((URL, [String], URL) throws -> (Int32, Data))? = nil) throws -> RecoveryOutcome {
+        let execute = customExecute ?? { try run($0, $1, directory: $2) }
+        let files = FileManager.default
+        let root = destination.standardizedFileURL
+        let launcher = root.appendingPathComponent("bin/amplifier-unified")
+        guard files.fileExists(atPath: launcher.path) else {
+            throw HostSetupError.incomplete("No existing Amplifier installation was found. This download repairs an existing installation; it does not install Amplifier.")
+        }
+        guard let support else { throw HostSetupError.unavailable }
+        let selection = try HostPayload(data: read(support.appendingPathComponent("delivery.json"), limit: 16_384), target: target)
+        let archive = support.appendingPathComponent("host.zip")
+        let manifest = support.appendingPathComponent("host.manifest.json")
+        guard try hash(archive) == selection.archiveSHA256,
+              try hash(manifest) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
+        let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Recovery-" + UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { if !files.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) { try? files.removeItem(at: stage) } }
+        let extracted = stage.appendingPathComponent("payload", isDirectory: true)
+        let unpack = try execute(URL(fileURLWithPath: "/usr/bin/ditto"), ["-x", "-k", archive.path, extracted.path], stage)
+        guard unpack.0 == 0, try hash(extracted.appendingPathComponent("bundle.json")) == selection.manifestSHA256 else {
+            throw HostSetupError.invalidPackage
+        }
+        let output = try execute(extracted.appendingPathComponent("python/bin/python3.13"),
+            ["-B", "-I", "-m", "amplifier_web.consumer_recovery", "--installation", root.path], stage)
+        let result = try HostRecoveryResult(data: output.1, destination: root)
+        guard output.0 == 0, result.ok else {
+            throw HostSetupError.incomplete(result.message ?? "Recovery could not confirm its result. Your existing installation is kept.")
+        }
+        // A successful repair and the old launcher's readiness are different
+        // outcomes. Never retry a completed repair merely because the app is off.
+        do {
+            let observed = try execute(launcher, ["--consumer-setup-observe"], stage)
+            guard observed.0 == 0,
+                  let last = String(data: observed.1, encoding: .utf8)?.split(separator: "\n").last else {
+                return RecoveryOutcome(result: result, observed: false, ready: false)
+            }
+            let status = try HostSetupResult(data: Data(last.utf8), destination: root)
+            return RecoveryOutcome(result: result, observed: status.ok, ready: status.ready)
+        } catch {
+            return RecoveryOutcome(result: result, observed: false, ready: false)
+        }
     }
     static func install(destination: URL, serviceRegistration: URL, support: URL?) throws -> Outcome {
         let files = FileManager.default

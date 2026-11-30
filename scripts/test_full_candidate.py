@@ -168,6 +168,70 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'selected host bytes'):
             candidate.validate_setup_archive(archive, metadata)
 
+    def test_recovery_composer_binds_producer_separately_from_application(self):
+        row = candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+        archive = self.root / 'archive' / row['asset_name']
+        with zipfile.ZipFile(archive, 'w') as payload:
+            payload.writestr('python/lib/python3.13/site-packages/amplifier_web/consumer_recovery.py', '# selected application command')
+        output = self.root / 'native'
+        template = output / 'HostSetup/Amplifier Host Setup.app/Contents'
+        template.mkdir(parents=True)
+        (template / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleShortVersionString': '1.0.0',
+            'CFBundleVersion': '1', 'CFBundleIdentifier': 'com.microsoft.amplifier.host-setup'}))
+        (output / 'HostSetup/HOST-SETUP-INFO.json').write_text(json.dumps({'source': 'b' * 40}))
+        class CompositionReached(Exception):
+            pass
+        with patch.dict('os.environ', AMPLIFIER_REQUIRE_NOTARIZATION='1'), \
+             patch.object(candidate.subprocess, 'check_output', side_effect=['c' * 40 + '\n', 'b' * 40 + '\n']), \
+             patch.object(candidate.subprocess, 'run', side_effect=CompositionReached) as run:
+            with self.assertRaises(CompositionReached):
+                candidate.compose_setup(row, output, self.root, archive,
+                                        producer_source='c' * 40, recovery_only=True)
+        args = run.call_args.args[0]
+        self.assertEqual(args[1], str(self.root / 'scripts/package_consumer_desktop.py'))
+        self.assertEqual(args[args.index('--host-archive') + 1], str(archive))
+        self.assertEqual(row['source'], 'a' * 40)
+        with patch.dict('os.environ', AMPLIFIER_REQUIRE_NOTARIZATION='1'), \
+             patch.object(candidate.subprocess, 'check_output', return_value='d' * 40 + '\n'), \
+             patch.object(candidate.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'composer source changed'):
+                candidate.compose_setup(row, output, self.root, archive, producer_source='c' * 40, recovery_only=True)
+            run.assert_not_called()
+
+    def test_recovery_requires_public_command_in_selected_payload(self):
+        row = candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+        archive = self.root / 'archive' / row['asset_name']
+        with zipfile.ZipFile(archive, 'w') as payload:
+            payload.writestr('unrelated.py', '# no recovery command')
+        with patch.dict('os.environ', AMPLIFIER_REQUIRE_NOTARIZATION='1'), \
+             patch.object(candidate.subprocess, 'check_output', return_value='c' * 40 + '\n'), \
+             patch.object(candidate.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'public recovery command'):
+                candidate.compose_setup(row, self.root, self.root, archive, producer_source='c' * 40, recovery_only=True)
+            run.assert_not_called()
+
+    def test_recovery_archive_requires_repair_mode_and_original_host_bytes(self):
+        import hashlib
+        archive = self.root / 'recovery.zip'
+        host, manifest = b'original host', b'original manifest'
+        metadata = {'recoveryOnly': True, 'native': {'version': '1.0.0', 'build': '1'}, 'host': {
+            'archive_sha256': hashlib.sha256(host).hexdigest(), 'manifest_sha256': hashlib.sha256(manifest).hexdigest()}}
+        def write(mode=True, included_host=host):
+            with zipfile.ZipFile(archive, 'w') as package:
+                prefix = 'Amplifier Recovery.app/Contents/'
+                package.writestr(prefix + 'Info.plist', plistlib.dumps({'CFBundleIdentifier': 'com.microsoft.amplifier.host-setup',
+                    'CFBundleExecutable': 'AmplifierHostSetup', 'CFBundleShortVersionString': '1.0.0',
+                    'CFBundleVersion': '1', 'AmplifierRecoveryOnly': mode}))
+                package.writestr(prefix + 'Resources/Host/host.zip', included_host)
+                package.writestr(prefix + 'Resources/Host/host.manifest.json', manifest)
+        write(); candidate.validate_setup_archive(archive, metadata)
+        write(mode=False)
+        with self.assertRaisesRegex(ValueError, 'identity changed'):
+            candidate.validate_setup_archive(archive, metadata)
+        write(included_host=b'changed')
+        with self.assertRaisesRegex(ValueError, 'selected host bytes'):
+            candidate.validate_setup_archive(archive, metadata)
+
 
 if __name__ == '__main__':
     unittest.main()
