@@ -210,6 +210,23 @@ class CandidateTests(unittest.TestCase):
                 candidate.compose_setup(row, self.root, self.root, archive, producer_source='c' * 40, recovery_only=True)
             run.assert_not_called()
 
+    def test_setup_rejects_a_host_that_cannot_install_and_migrate_before_composition(self):
+        row = candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+        archive = self.root / 'archive' / row['asset_name']
+        commands = ('consumer_setup', 'consumer_adoption', 'consumer_installation')
+        for missing in commands:
+            with self.subTest(missing=missing):
+                with zipfile.ZipFile(archive, 'w') as payload:
+                    for name in commands:
+                        if name != missing:
+                            payload.writestr(f'python/lib/python3.13/site-packages/amplifier_web/{name}.py', '# packaged command')
+                with patch.dict('os.environ', AMPLIFIER_REQUIRE_NOTARIZATION='1'), \
+                     patch.object(candidate.subprocess, 'check_output', return_value='c' * 40 + '\n'), \
+                     patch.object(candidate.subprocess, 'run') as run:
+                    with self.assertRaisesRegex(ValueError, 'public setup and migration commands: ' + missing):
+                        candidate.compose_setup(row, self.root, self.root, archive, producer_source='c' * 40)
+                    run.assert_not_called()
+
     def test_registered_entry_routes_recovery_without_full_app_or_upgrade(self):
         workflow = (candidate.ROOT / '.github/workflows/full-candidate.yml').read_text()
         standalone = workflow.split('  standalone-host-setup:', 1)[1].split('  full-candidate:', 1)[0]

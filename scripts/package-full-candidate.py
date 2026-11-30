@@ -45,10 +45,15 @@ def compose_setup(selection, output, checkout, archive, *, producer_source=None,
     selected_producer = producer_source or selection['source']
     if not re.fullmatch('[0-9a-f]{40}', selected_producer) or actual != selected_producer:
         raise ValueError('Canonical setup composer source changed')
-    if recovery_only:
-        with zipfile.ZipFile(archive) as payload:
-            if 'python/lib/python3.13/site-packages/amplifier_web/consumer_recovery.py' not in payload.namelist():
-                raise ValueError('The selected signed host does not contain the public recovery command')
+    required = ('consumer_recovery',) if recovery_only else (
+        'consumer_setup', 'consumer_adoption', 'consumer_installation')
+    with zipfile.ZipFile(archive) as payload:
+        files = set(payload.namelist())
+        missing = [name for name in required
+                   if f'python/lib/python3.13/site-packages/amplifier_web/{name}.py' not in files]
+        if missing:
+            capability = 'public recovery command' if recovery_only else 'public setup and migration commands'
+            raise ValueError(f'The selected signed host does not contain the {capability}: {", ".join(missing)}')
     native_manifest = output / 'HostSetup/HOST-SETUP-INFO.json'
     native = json.loads(native_manifest.read_bytes())
     source = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()

@@ -146,6 +146,11 @@ selected host bytes and final container hashes. Apple submission receipts stay
 separate. No companion or second updater is installed by this container.
 Signing/notarization does not establish interactive installer acceptance.
 
+Setup composition rejects a selected host missing its public setup, adoption or
+installation command. Recovery independently requires its public recovery
+command. These checks prevent packaging an incapable host; they do not replace
+fresh-install and existing-install qualification of the resulting signed app.
+
 Unified can download and verify this exact producer artifact for its release
 assembly. Signing credentials remain in the Mac repository's protected
 environment; a cross-repository handoff carries source/receipt-bound artifacts,
