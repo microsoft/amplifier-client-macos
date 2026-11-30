@@ -314,6 +314,24 @@ final class HostSetupAdmissionTests: XCTestCase {
         button.performClick(nil); await Task.yield()
         XCTAssertEqual(probe.count("trust"), 1)
     }
+    @MainActor func testValidatorFailureKeepsConnectionActionVisibleWithoutClaimingExistingBrowser() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe()
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { try HostSetupDiscovery(data: fixture.discovery(kind: "consumer", status: "ready"), destination: fixture.root) },
+            preparer: { _ in XCTFail("A connection failure must not repeat installation"); throw HostSetupError.invalidPackage },
+            browserTrust: { _, _ in probe.record("trust"); throw HostSetupError.invalidPackage },
+            connect: { _ in XCTFail("Unverified browser was opened") })
+        let (window, button, remote, stack) = try controls(controller); defer { window.close() }
+        try await wait { button.title == "Enable secure connection" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { button.title == "Check connection again" && button.isEnabled }
+        XCTAssertFalse(button.isHidden); XCTAssertTrue(remote.isEnabled)
+        let text = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
+        XCTAssertTrue(text.contains("could not be verified"))
+        XCTAssertFalse(text.contains("Amplifier is already running")); XCTAssertFalse(text.contains("Amplifier is ready"))
+        XCTAssertEqual(probe.count("trust"), 1)
+    }
     @MainActor func testRetainedLoopbackHTTPReadyWindowSkipsTrustWithoutClaimingTLS() async throws {
         _ = NSApplication.shared
         for browserOnly in [false, true] {

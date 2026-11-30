@@ -125,6 +125,36 @@ nwXbwqMJqs/neQHc
         XCTAssertEqual(HostSetupRunner.browserTrustArguments(certificate: certificate),
                        ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain.path, certificate.path])
     }
+    func testLocalValidatorFailureIsNotAnExistingBrowserAndNeverImportsTrust() throws {
+        let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
+        let home = base.appendingPathComponent("fresh-home")
+        try FileManager.default.createDirectory(at: home.appendingPathComponent("config"),
+            withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let id = String(repeating: "a", count: 32)
+        try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "installationId": id,
+            "stableName": "amplifier-\(id).local", "port": 8941])
+            .write(to: home.appendingPathComponent("config/consumer-network.json"))
+        let material = HostSetupRunner.LocalBrowserMaterial(installationRoot: base.appendingPathComponent("installation").path,
+            home: home, ca: rootPEM, leaf: Data("public leaf".utf8), origin: "https://localhost:8941", hostname: "localhost")
+        let errors: [HostSetupError] = [.invalidPackage, .incomplete("Connection validator unavailable")]
+        for (index, failure) in errors.enumerated() {
+            let operations = base.appendingPathComponent("operations-\(index)")
+            var validations = 0
+            XCTAssertThrowsError(try HostSetupRunner.localBrowserOperation(material, retrySettled: false,
+                base: operations, verify: { _, _ in false }, validate: { _ in
+                    validations += 1; throw failure
+                }, attempt: { _ in XCTFail("A failed validator must never import trust") })) { error in
+                switch (index, error) {
+                case (0, HostSetupError.invalidPackage): break
+                case (1, HostSetupError.incomplete(let message)): XCTAssertEqual(message, "Connection validator unavailable")
+                default: XCTFail("Validator failure became an existing browser: \(error)")
+                }
+            }
+            XCTAssertEqual(validations, 1)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: operations.path)
+                .filter { !$0.hasSuffix(".lock") }, [], "An unstarted import must leave no retry record")
+        }
+    }
     func testLocalMaterialReadsOnlyTheVerifiedExternalHome() throws {
         let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
         let installation = base.appendingPathComponent("installation")

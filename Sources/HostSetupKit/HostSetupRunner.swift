@@ -327,11 +327,18 @@ public enum HostSetupRunner {
         try operation.perform(retrySettled: retrySettled, verify: verify, admitAttempt: {
             // Existing browser-compatible trust is read above without changing
             // it. Every NEW import still requires the canonical constrained offer.
+            let identity: Data
             do {
-                try validateLocalBrowserMaterial(ca: material.ca, leaf: material.leaf,
-                    identity: read(material.home.appendingPathComponent("config/consumer-network.json"), limit: 8192),
-                    localOrigin: material.origin, validate: validate)
-            } catch { throw HostSetupError.existingBrowserSetup }
+                identity = try read(material.home.appendingPathComponent("config/consumer-network.json"), limit: 8192)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                // An older installation without consumer identity keeps its
+                // existing browser setup. A failed validator is a different
+                // problem and must not hide the connection action as though
+                // this freshly installed host were already usable.
+                throw HostSetupError.existingBrowserSetup
+            }
+            try validateLocalBrowserMaterial(ca: material.ca, leaf: material.leaf,
+                identity: identity, localOrigin: material.origin, validate: validate)
         }, attempt: attempt)
     }
     static func browserTrustArguments(certificate: URL) -> [String] {
