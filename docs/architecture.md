@@ -21,6 +21,11 @@ Python. Setup readiness must come from authenticated service health; registratio
 alone never enables Continue. Native certificate confirmation is a separate
 action, followed by the existing restricted browser pairing flow. A client-only
 download has no embedded payload and keeps the existing connection screen.
+The verified setup/observe result supplies the normalized application `home`
+separately from its installation root. Local certificate material comes only
+from that bound home, including after existing-home adoption; missing bindings
+or material fail without guessing `root/app`. Root/launcher identity,
+certificate fingerprint and canonical constrained-offer validation still apply.
 
 Transient certificate helpers use a dedicated POSIX process group. The native
 runner retains its direct child until all group signals finish, preventing PID
@@ -41,8 +46,8 @@ Browser-trust reuse requires both native leaf/hostname verification and a
 compatible SSL user-trust rule for the exact confirmed root. A macOS hostname
 `PolicyString` can pass native verification while Chromium ignores it, so that
 older rule enters the ordinary confirmed repair flow instead of reporting
-browser readiness. The unresolved-operation guard still runs before trust
-inspection or repair. Correct SSL-only trust is reused without another prompt.
+browser readiness. Recovery reads actual trust before deciding whether another
+import is allowed. Correct SSL-only trust is reused without another prompt.
 Both local and remote setup first use the included Unified offer validator to
 require critical installation-name constraints and a CA path length of zero;
 matching a local fingerprint alone never authorizes an unconstrained legacy CA.

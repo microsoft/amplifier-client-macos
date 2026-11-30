@@ -26,6 +26,7 @@ final class HostSetupTests: XCTestCase {
     }
     func response(registered: Any = true, ready: Bool = true, ok: Bool = true) throws -> Data {
         try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "ok": ok, "status": "installed", "root": destination.path,
+            "home": destination.appendingPathComponent("app").path,
             "version": "1.2.3", "launcher": destination.appendingPathComponent("bin/amplifier-unified").path,
             "service": ["requested": true, "registered": registered, "ready": ready],
             "network": ["origin": "https://localhost:8941", "caFingerprint": Array(repeating: "DD", count: 32).joined(separator: ":")]])
@@ -36,5 +37,19 @@ final class HostSetupTests: XCTestCase {
         XCTAssertFalse(try HostSetupResult(data: response(registered: NSNull(), ready: false, ok: false), destination: destination).ready)
         XCTAssertThrowsError(try HostSetupResult(data: response(registered: NSNull()), destination: destination))
         XCTAssertThrowsError(try HostSetupResult(data: response(), destination: URL(fileURLWithPath: "/private/other")))
+    }
+    func testAcceptedSetupRequiresItsExplicitNormalizedHomeBinding() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
+        let invalid: [Any] = [NSNull(), "", "relative/home", "~/home", "/", "/private/../home", "/private/home/", "/private/ho\u{0}me"]
+        for home in invalid {
+            value["home"] = home
+            XCTAssertThrowsError(try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination))
+        }
+        value.removeValue(forKey: "home")
+        XCTAssertThrowsError(try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination))
+        value["home"] = "/private/existing-host-home"
+        let result = try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination)
+        XCTAssertTrue(result.ready)
+        XCTAssertEqual(result.homeDirectory?.path, "/private/existing-host-home")
     }
 }

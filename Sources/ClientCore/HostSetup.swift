@@ -55,6 +55,7 @@ public struct HostSetupResult: Decodable {
     public let ok: Bool
     public let status: String
     public let root: String?
+    public let home: String?
     public let version: String?
     public let launcher: String?
     public let service: Service?
@@ -76,6 +77,7 @@ public struct HostSetupResult: Decodable {
               result.schemaVersion == 1 else { throw HostSetupError.invalidPackage }
         if result.ok {
             guard result.root == destination.path,
+                  result.homeDirectory != nil,
                   result.launcher == destination.appendingPathComponent("bin/amplifier-unified").path,
                   let network = result.network, let url = URLComponents(string: network.origin),
                   url.scheme == "https", url.host == "localhost", let port = url.port, (1...65535).contains(port),
@@ -85,6 +87,14 @@ public struct HostSetupResult: Decodable {
             else { throw HostSetupError.invalidPackage }
         }
         self = result
+    }
+    /// The verified installed owner supplies this binding; it can be outside
+    /// the installation root after an existing-home adoption.
+    public var homeDirectory: URL? {
+        guard let home, home.hasPrefix("/"), home != "/", !home.utf8.contains(0) else { return nil }
+        let url = URL(fileURLWithPath: home, isDirectory: true)
+        guard url.standardizedFileURL.path == home else { return nil }
+        return url
     }
     public var ready: Bool { ok && service?.requested == true && service?.registered == true && service?.ready == true }
 }

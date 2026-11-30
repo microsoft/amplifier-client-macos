@@ -2,6 +2,7 @@
 import XCTest
 import Foundation
 import Security
+import CryptoKit
 import ClientCore
 @testable import HostSetupKit
 
@@ -123,6 +124,59 @@ nwXbwqMJqs/neQHc
         let keychain = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
         XCTAssertEqual(HostSetupRunner.browserTrustArguments(certificate: certificate),
                        ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain.path, certificate.path])
+    }
+    func testLocalMaterialReadsOnlyTheVerifiedExternalHome() throws {
+        let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
+        let installation = base.appendingPathComponent("installation")
+        let home = base.appendingPathComponent("retained-home")
+        let tls = home.appendingPathComponent("config/tls")
+        let decoy = installation.appendingPathComponent("app/config/tls")
+        for path in [tls, decoy] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
+        let leaf = Data("retained home's exact leaf".utf8)
+        try rootPEM.write(to: tls.appendingPathComponent("ca.crt"))
+        try leaf.write(to: tls.appendingPathComponent("leaf.crt"))
+        // Even an available installation-root copy is not a fallback authority.
+        try rootPEM.write(to: decoy.appendingPathComponent("ca.crt"))
+        try Data("wrong root/app leaf".utf8).write(to: decoy.appendingPathComponent("leaf.crt"))
+        let id = String(repeating: "a", count: 32)
+        let identity = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1,
+            "installationId": id, "stableName": "amplifier-\(id).local", "port": 8941])
+        let identityPath = tls.deletingLastPathComponent().appendingPathComponent("consumer-network.json")
+        try identity.write(to: identityPath)
+        try JSONSerialization.data(withJSONObject: ["installationId": "wrong-root-identity"])
+            .write(to: decoy.deletingLastPathComponent().appendingPathComponent("consumer-network.json"))
+        let fingerprint = SHA256.hash(data: SecCertificateCopyData(try BrowserTrust.certificate(rootPEM)) as Data)
+            .map { String(format: "%02X", $0) }.joined(separator: ":")
+        let response: [String: Any] = ["schemaVersion": 1, "ok": true, "status": "current",
+            "root": installation.path, "home": home.path,
+            "launcher": installation.appendingPathComponent("bin/amplifier-unified").path,
+            "service": ["requested": true, "registered": true, "ready": true],
+            "network": ["origin": "https://localhost:8941", "caFingerprint": fingerprint]]
+        let result = try HostSetupResult(data: JSONSerialization.data(withJSONObject: response), destination: installation)
+        var validations = 0
+        let material = try HostSetupRunner.localBrowserMaterial(result, expectedDestination: installation) { data in
+            validations += 1
+            let offer = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(offer["installationId"] as? String, id)
+            XCTAssertEqual(offer["rootCertificate"] as? String, String(data: self.rootPEM, encoding: .ascii))
+            XCTAssertEqual(offer["serverCertificate"] as? String, String(data: leaf, encoding: .ascii))
+            return HostSetupRunner.Connection(ok: true, origin: "https://amplifier-\(id).local:8941",
+                digest: nil, comparisonCode: nil, trust: "not_requested", message: nil)
+        }
+        XCTAssertEqual(validations, 1)
+        XCTAssertEqual(material.installationRoot, installation.path)
+        XCTAssertEqual(material.ca, rootPEM); XCTAssertEqual(material.leaf, leaf)
+        // Both missing identity and missing certificate fail before any trust
+        // operation; neither case can select the readable root/app decoy.
+        try FileManager.default.removeItem(at: identityPath)
+        XCTAssertThrowsError(try HostSetupRunner.localBrowserMaterial(result, expectedDestination: installation) { _ in
+            XCTFail("Missing bound identity reached validation"); throw HostSetupError.invalidPackage
+        })
+        try identity.write(to: identityPath)
+        try FileManager.default.removeItem(at: tls.appendingPathComponent("ca.crt"))
+        XCTAssertThrowsError(try HostSetupRunner.localBrowserMaterial(result, expectedDestination: installation) { _ in
+            XCTFail("Missing bound certificate used root/app fallback"); throw HostSetupError.invalidPackage
+        })
     }
 }
 #endif
