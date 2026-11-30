@@ -210,6 +210,17 @@ class CandidateTests(unittest.TestCase):
                 candidate.compose_setup(row, self.root, self.root, archive, producer_source='c' * 40, recovery_only=True)
             run.assert_not_called()
 
+    def test_registered_entry_routes_recovery_without_full_app_or_upgrade(self):
+        workflow = (candidate.ROOT / '.github/workflows/full-candidate.yml').read_text()
+        standalone = workflow.split('  standalone-host-setup:', 1)[1].split('  full-candidate:', 1)[0]
+        full = workflow.split('  full-candidate:', 1)[1]
+        self.assertIn("inputs.package_kind == 'host-recovery'", standalone)
+        self.assertIn('uses: ./.github/workflows/host-setup-candidate.yml', standalone)
+        self.assertIn('producer_source: ${{ inputs.producer_source }}', standalone)
+        self.assertIn("mode: ${{ inputs.package_kind == 'host-recovery' && 'recovery' || 'setup' }}", standalone)
+        self.assertIn("inputs.package_kind == 'full'", full.split('    runs-on:', 1)[0])
+        self.assertNotIn("inputs.package_kind != 'host-setup'", full)
+
     def test_recovery_archive_requires_repair_mode_and_original_host_bytes(self):
         import hashlib
         archive = self.root / 'recovery.zip'
