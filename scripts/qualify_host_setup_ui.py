@@ -28,7 +28,7 @@ import uuid
 REPO = 'microsoft/amplifier-client-macos'
 BUNDLE = 'com.microsoft.amplifier.host-setup'
 REGISTRATION = 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist'
-CONTINUITY = ('dataIdentity', 'tlsFingerprint', 'chatIds', 'inputIds',
+CONTINUITY = ('dataIdentity', 'tlsFingerprint', 'tlsFiles', 'serverSettingsSha256', 'chatIds', 'inputIds',
               'modelSelections', 'stopStates', 'historyDigest')
 
 
@@ -94,12 +94,21 @@ def check_candidate(root, run, target, run_id, attempt):
     return metadata, archive
 
 
-def check_continuity(before, after):
+def check_continuity(before, after, *, mode='https'):
     require(all(key in before and key in after for key in CONTINUITY),
             'Missing explicit chat/input/model/Stop/identity continuity evidence')
+    require(mode in {'https', 'retained-loopback-http'}, 'Unsupported installation connection mode')
+    if mode == 'retained-loopback-http':
+        # The selected canonical helper admits only numeric-loopback HTTP and
+        # records absent TLS explicitly; an unknown fingerprint is not enough.
+        require(before['tlsFingerprint'] is None
+                and before['tlsFiles'] == {'exists': False, 'files': {}},
+                'The default HTTP baseline must explicitly preserve absent TLS material')
+    else:
+        require(bool(before['tlsFingerprint']), 'The HTTPS baseline must retain its fingerprint')
     require(bool(before['chatIds']) and bool(before['inputIds'])
             and bool(before['modelSelections']) and bool(before['stopStates'])
-            and all(before[key] for key in ('dataIdentity', 'tlsFingerprint', 'historyDigest')),
+            and all(before[key] for key in ('dataIdentity', 'serverSettingsSha256', 'historyDigest')),
             'Legacy baseline must contain actual synthetic state, not empty comparisons')
     require(all(before[key] == after[key] for key in CONTINUITY),
             'Legacy chat/input/model/Stop/identity state changed')
@@ -288,7 +297,7 @@ class Journey:
         # Never send helper output to Actions logs; it may contain credentials.
         for suffix, value in [('stdout', result.stdout), ('stderr', result.stderr)]:
             path = self.private / f'{self.sequence:03}.{suffix}'
-            with path.open('x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+            with open(path, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
                 stream.write(value)
         require(not check or result.returncode == 0,
                 f'Operation {self.sequence} did not complete (exit {result.returncode}); inspect private evidence')
@@ -382,7 +391,7 @@ class Journey:
         secret = connection_input(key,
                                   os.environ.get('QUALIFICATION_MODEL', ''),
                                   os.environ.get('QUALIFICATION_ENDPOINT', ''))
-        with self.connection.open('x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+        with open(self.connection, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
             json.dump(secret, stream)
         del secret, key
         latest = json.loads(self.run(['gh', 'api', f'repos/{REPO}/actions/runs/{a.run}']).stdout)
@@ -462,7 +471,7 @@ class Journey:
                     and observed.get('revision') == self.metadata['host']['source'],
                     'The installed consumer service did not authenticate as the selected application')
             if before is not None:
-                check_continuity(before, observed.get('continuity', {}))
+                check_continuity(before, observed.get('continuity', {}), mode=self.report['connection']['mode'])
                 self.report['continuity'] = {'before': before, 'after': observed['continuity'], 'unchanged': True}
             self.click('Open Amplifier')
             deadline = time.monotonic() + 15
