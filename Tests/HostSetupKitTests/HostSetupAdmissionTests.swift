@@ -108,6 +108,31 @@ final class HostSetupAdmissionTests: XCTestCase {
         let stopped = try HostSetupResult(data: fixture.result("installed", canStart: true), destination: fixture.root)
         XCTAssertTrue(try session.start(XCTUnwrap(stopped.operation)).ready)
     }
+    func testLocalTrustPreviewUsesVerifiedPayloadAndCanonicalRequestTransportOnly() throws {
+        let fixture = try fixture()
+        let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1,
+            "action": "local-browser-trust", "root": fixture.root.path, "home": fixture.directory.appendingPathComponent("retained-home").path,
+            "origin": "https://localhost:8941", "caFingerprint": "expected-root", "leafFingerprint": "expected-leaf"])
+        let reply = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "action": "local-browser-trust",
+            "ok": false, "trust": "not_requested", "message": "This synthetic installation is not ready."])
+        var commands = 0, extractions = 0, commandDirectories = [URL]()
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, directory in
+            if executable.path == "/usr/bin/ditto" { extractions += 1; try fixture.unpack(args); return (0, Data()) }
+            commands += 1; commandDirectories.append(directory)
+            XCTAssertTrue(executable.path.hasSuffix("/payload/python/bin/python3.13"))
+            XCTAssertEqual(Array(args.prefix(5)), ["-B", "-I", "-m", "amplifier_web.consumer_setup", "--request"])
+            let file = URL(fileURLWithPath: try XCTUnwrap(args.last))
+            XCTAssertEqual(try Data(contentsOf: file), request)
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+            return (1, reply)
+        }
+        let output = try session.localBrowserTrust(request)
+        XCTAssertEqual(output.0, 1); XCTAssertEqual(output.1, reply)
+        XCTAssertEqual(commands, 1); XCTAssertEqual(extractions, 1)
+        XCTAssertTrue(commandDirectories.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
+    }
     func testFailedOperationCanBeReopenedOnTheOwnersNonzeroExit() throws {
         let fixture = try fixture()
         let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
@@ -312,6 +337,24 @@ final class HostSetupAdmissionTests: XCTestCase {
         let text = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
         XCTAssertTrue(text.contains("Amplifier is already running")); XCTAssertFalse(text.contains("Amplifier is ready"))
         button.performClick(nil); await Task.yield()
+        XCTAssertEqual(probe.count("trust"), 1)
+    }
+    @MainActor func testValidatorFailureKeepsConnectionActionVisibleWithoutClaimingExistingBrowser() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe()
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { try HostSetupDiscovery(data: fixture.discovery(kind: "consumer", status: "ready"), destination: fixture.root) },
+            preparer: { _ in XCTFail("A connection failure must not repeat installation"); throw HostSetupError.invalidPackage },
+            browserTrust: { _, _ in probe.record("trust"); throw HostSetupError.invalidPackage },
+            connect: { _ in XCTFail("Unverified browser was opened") })
+        let (window, button, remote, stack) = try controls(controller); defer { window.close() }
+        try await wait { button.title == "Enable secure connection" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { button.title == "Check connection again" && button.isEnabled }
+        XCTAssertFalse(button.isHidden); XCTAssertTrue(remote.isEnabled)
+        let text = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
+        XCTAssertTrue(text.contains("could not be verified"))
+        XCTAssertFalse(text.contains("Amplifier is already running")); XCTAssertFalse(text.contains("Amplifier is ready"))
         XCTAssertEqual(probe.count("trust"), 1)
     }
     @MainActor func testRetainedLoopbackHTTPReadyWindowSkipsTrustWithoutClaimingTLS() async throws {

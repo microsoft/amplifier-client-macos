@@ -96,34 +96,115 @@ nwXbwqMJqs/neQHc
             try BrowserTrust.ready(root: self.rootPEM, leaf: leaf, hostname: name, settings: { _ in throw HostSetupError.trustCheckRequired("Unavailable") }, verifyLeaf: { _, _ in XCTFail("No success after unavailable trust"); return true })
         }) { _ in XCTFail("A read error repeated a trust mutation") })
     }
-    func testLocalMaterialUsesCanonicalValidatorBeforeTrustAndDoesNotAcceptItsRefusal() throws {
-        let id = String(repeating: "a", count: 32), leaf = Data("public leaf".utf8)
-        let identity = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "installationId": id, "stableName": "amplifier-\(id).local", "port": 8941])
+    private func localIdentity() throws -> Data {
+        let id = String(repeating: "a", count: 32)
+        return try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "installationId": id,
+            "stableName": "amplifier-\(id).local", "port": 8941])
+    }
+    private func localMaterial() -> HostSetupRunner.LocalBrowserMaterial {
+        // Certificate validation belongs to the canonical owner. These native
+        // tests exercise byte/identity binding and never import trust.
+        HostSetupRunner.LocalBrowserMaterial(installationRoot: "/synthetic-installation",
+            home: URL(fileURLWithPath: "/synthetic-home"), ca: rootPEM, leaf: rootPEM,
+            origin: "https://localhost:8941", hostname: "localhost")
+    }
+    private func localPreview(_ request: Data, changing fields: [String: Any] = [:]) throws -> Data {
+        var reply = try XCTUnwrap(JSONSerialization.jsonObject(with: request) as? [String: Any])
+        let id = String(repeating: "a", count: 32)
+        reply.merge(["ok": true, "trust": "not_requested", "installationId": id,
+            "stableName": "amplifier-\(id).local", "port": 8941]) { _, new in new }
+        reply.merge(fields) { _, new in new }
+        return try JSONSerialization.data(withJSONObject: reply)
+    }
+    func testLocalMaterialUsesCanonicalSetupRequestWithExactPublicFingerprints() throws {
         var validations = 0
-        try HostSetupRunner.validateLocalBrowserMaterial(ca: rootPEM, leaf: leaf, identity: identity, localOrigin: "https://localhost:8941") { data in
+        let material = localMaterial()
+        try HostSetupRunner.validateLocalBrowserMaterial(material, identity: localIdentity()) { data in
             validations += 1
-            let offer = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            XCTAssertEqual(Set(offer.keys), ["schemaVersion", "installationId", "origin", "rootCertificate", "serverCertificate"])
-            XCTAssertEqual(offer["rootCertificate"] as? String, String(data: self.rootPEM, encoding: .ascii))
-            XCTAssertEqual(offer["serverCertificate"] as? String, "public leaf")
-            return HostSetupRunner.Connection(ok: true, origin: "https://amplifier-\(id).local:8941", digest: nil, comparisonCode: nil, trust: "not_requested", message: nil)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(Set(request.keys), ["schemaVersion", "action", "root", "home", "origin", "caFingerprint", "leafFingerprint"])
+            XCTAssertEqual(request["schemaVersion"] as? Int, 1)
+            XCTAssertEqual(request["action"] as? String, "local-browser-trust")
+            XCTAssertEqual(request["root"] as? String, material.installationRoot)
+            XCTAssertEqual(request["home"] as? String, material.home.path)
+            XCTAssertEqual(request["origin"] as? String, material.origin)
+            let fingerprint = SHA256.hash(data: SecCertificateCopyData(try BrowserTrust.certificate(self.rootPEM)) as Data)
+                .map { String(format: "%02X", $0) }.joined(separator: ":")
+            XCTAssertEqual(request["caFingerprint"] as? String, fingerprint)
+            XCTAssertEqual(request["leafFingerprint"] as? String, fingerprint)
+            return (0, try self.localPreview(data))
         }
         XCTAssertEqual(validations, 1)
-        // Unified's validator owns real X.509 checks (including re-signed broad
-        // roots). Neither a thrown rejection nor an unsuccessful preview can
-        // become permission to reach the local OS trust operation.
-        XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(ca: rootPEM, leaf: leaf, identity: identity, localOrigin: "https://localhost:8941") { _ in
-            throw HostSetupError.incomplete("The root is not constrained to this installation.")
-        })
-        XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(ca: rootPEM, leaf: leaf, identity: identity, localOrigin: "https://localhost:8941") { _ in
-            HostSetupRunner.Connection(ok: false, origin: nil, digest: nil, comparisonCode: nil, trust: nil, message: nil)
-        })
+    }
+    func testLocalPreviewRejectsChangedBindingOrUnrecognizedResponse() throws {
+        let material = localMaterial(), identity = try localIdentity()
+        let changed: [String: Any] = ["schemaVersion": 2, "action": "different-action", "root": "/other-installation",
+            "home": "/other-home", "origin": "https://other.example:8941", "installationId": String(repeating: "b", count: 32),
+            "stableName": "other.local", "port": 8942, "caFingerprint": "different root", "leafFingerprint": "different leaf",
+            "trust": "already_imported"]
+        for (key, value) in changed {
+            XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(material, identity: identity) { request in
+                (0, try self.localPreview(request, changing: [key: value]))
+            }, key)
+        }
+        let outputs: [(Int32, Data)] = [(1, Data("No module named amplifier_web.consumer_setup".utf8)),
+                                      (0, Data("{}".utf8)), (0, Data())]
+        for (code, bytes) in outputs {
+            XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(material, identity: identity) { _ in (code, bytes) })
+        }
+        XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(material, identity: identity) { request in
+            (1, try self.localPreview(request))
+        }, "A positive body cannot override a failed command")
+    }
+    func testLocalPreviewPreservesStructuredRefusalAndThrownFailure() throws {
+        let material = localMaterial(), identity = try localIdentity()
+        let message = "The root is not constrained to this installation."
+        let refused = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "action": "local-browser-trust",
+            "ok": false, "trust": "not_requested", "message": message])
+        for code in [Int32(0), Int32(1)] {
+            XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(material, identity: identity) { _ in (code, refused) }) {
+                XCTAssertEqual($0.localizedDescription, message)
+            }
+        }
+        XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(material, identity: identity) { _ in
+            throw HostSetupError.incomplete(message)
+        }) { XCTAssertEqual($0.localizedDescription, message) }
     }
     func testLocalImportUsesSSLUserTrustWithoutHostnamePolicyString() {
         let certificate = URL(fileURLWithPath: "/public-test-root.pem")
         let keychain = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
         XCTAssertEqual(HostSetupRunner.browserTrustArguments(certificate: certificate),
                        ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain.path, certificate.path])
+    }
+    func testLocalValidatorFailureIsNotAnExistingBrowserAndNeverImportsTrust() throws {
+        let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
+        let home = base.appendingPathComponent("fresh-home")
+        try FileManager.default.createDirectory(at: home.appendingPathComponent("config"),
+            withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let id = String(repeating: "a", count: 32)
+        try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "installationId": id,
+            "stableName": "amplifier-\(id).local", "port": 8941])
+            .write(to: home.appendingPathComponent("config/consumer-network.json"))
+        let material = HostSetupRunner.LocalBrowserMaterial(installationRoot: base.appendingPathComponent("installation").path,
+            home: home, ca: rootPEM, leaf: rootPEM, origin: "https://localhost:8941", hostname: "localhost")
+        let errors: [HostSetupError] = [.invalidPackage, .incomplete("Connection validator unavailable")]
+        for (index, failure) in errors.enumerated() {
+            let operations = base.appendingPathComponent("operations-\(index)")
+            var validations = 0
+            XCTAssertThrowsError(try HostSetupRunner.localBrowserOperation(material, retrySettled: false,
+                base: operations, verify: { _, _ in false }, validate: { _ in
+                    validations += 1; throw failure
+                }, attempt: { _ in XCTFail("A failed validator must never import trust") })) { error in
+                switch (index, error) {
+                case (0, HostSetupError.invalidPackage): break
+                case (1, HostSetupError.incomplete(let message)): XCTAssertEqual(message, "Connection validator unavailable")
+                default: XCTFail("Validator failure became an existing browser: \(error)")
+                }
+            }
+            XCTAssertEqual(validations, 1)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: operations.path)
+                .filter { !$0.hasSuffix(".lock") }, [], "An unstarted import must leave no retry record")
+        }
     }
     func testLocalMaterialReadsOnlyTheVerifiedExternalHome() throws {
         let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
@@ -132,7 +213,7 @@ nwXbwqMJqs/neQHc
         let tls = home.appendingPathComponent("config/tls")
         let decoy = installation.appendingPathComponent("app/config/tls")
         for path in [tls, decoy] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
-        let leaf = Data("retained home's exact leaf".utf8)
+        let leaf = rootPEM
         try rootPEM.write(to: tls.appendingPathComponent("ca.crt"))
         try leaf.write(to: tls.appendingPathComponent("leaf.crt"))
         // Even an available installation-root copy is not a fallback authority.
@@ -159,12 +240,13 @@ nwXbwqMJqs/neQHc
         try HostSetupRunner.localBrowserOperation(material, retrySettled: false, base: operations,
             verify: { _, _ in false }, validate: { data in
             validations += 1
-            let offer = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            XCTAssertEqual(offer["installationId"] as? String, id)
-            XCTAssertEqual(offer["rootCertificate"] as? String, String(data: self.rootPEM, encoding: .ascii))
-            XCTAssertEqual(offer["serverCertificate"] as? String, String(data: leaf, encoding: .ascii))
-            return HostSetupRunner.Connection(ok: true, origin: "https://amplifier-\(id).local:8941",
-                digest: nil, comparisonCode: nil, trust: "not_requested", message: nil)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(request["root"] as? String, installation.path)
+            XCTAssertEqual(request["home"] as? String, home.path)
+            XCTAssertEqual(request["origin"] as? String, "https://localhost:8941")
+            XCTAssertEqual(request["caFingerprint"] as? String, fingerprint)
+            XCTAssertEqual(request["leafFingerprint"] as? String, fingerprint)
+            return (0, try self.localPreview(data))
         }, attempt: { _ in imports += 1 })
         XCTAssertEqual(validations, 1)
         XCTAssertEqual(imports, 1)

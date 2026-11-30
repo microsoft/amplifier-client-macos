@@ -2,6 +2,17 @@
 
 ## Consumer migration candidate (2026-11-30)
 
+Fresh local browser trust uses the verified host payload's
+`consumer_setup` action `local-browser-trust`. The request binds the installed
+root, external data home, selected HTTPS origin and root/leaf DER fingerprints;
+the reply must retain those values and the saved installation identity and port.
+The canonical owner validates authenticated installed readiness and constrained
+certificates without changing trust. Native setup alone handles macOS consent,
+SSL user trust and its recovery. Compatible existing trust is reused read-only;
+an unavailable validator remains a visible connection failure, not an
+"already running" result. This replaces the local dependency on the unshipped
+remote-offer module; it does not qualify remote offers or claim fresh GUI success.
+
 The retained local-HTTP addition consumes the explicit
 `network.mode: retained-loopback-http` reply from Unified's setup owner, with a
 numeric loopback origin and port and absent/null CA fields. It preserves an
