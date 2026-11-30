@@ -234,13 +234,32 @@ payload and owns final signing, installation, updates, rollback and publication.
 The template alone is not an installer download. An existing completed host is
 observed through its verified launcher and keeps its version and data.
 
-The initial local/remote choice has no default Return action. Before unpacking
-a fresh host, setup checks for an existing per-user Amplifier service. A
-competing registration produces an explanation directing the person to their
-existing app or the remote connection choice; its presence is not permission
-to execute, migrate or replace it. Only the installed owner's observation can
-identify its own registration for reuse. Unified retains the final service
-ownership check if registration changes during setup.
+The initial local/remote choice has no default Return action. The bundled
+Unified setup owner discovers existing installations before the native window
+offers a local action. A recognized script installation offers **Update
+Amplifier**; that explicit action asks Unified to adopt it while retaining its
+chat home. An existing consumer installation keeps its installed updater.
+The client neither searches legacy paths nor treats a service registration as
+authority to execute or replace it. Unified validates the discovered identity
+again before making changes and owns work preservation, handover and rollback.
+
+After adoption starts, the window observes the original operation. When the
+host reports that replacement has not begun, its waiting instruction can offer
+**Continue update** for the same operation. The initial Update action activates
+a newly prepared operation once; subsequent observation never activates it.
+A lost reply or closed window does not authorize a second adoption. Pending
+work, saved input and Stop remain under the host's existing controls. An
+installed but stopped host is not started by discovery or observation. Only
+confirmed readiness can enter the ordinary connection flow; an unknown or
+unsupported installation stays unchanged with a useful explanation.
+When Unified confirms the migrated installation is stopped and returns
+`canStart`, **Start Amplifier** sends that same operation handle to the canonical
+start action. The window clears the permission before sending; a lost response
+offers observation, never another start based on the earlier result.
+Closing during preparation or activation retires native callbacks without
+signalling the helper. The standalone app then quits; reopening discovers the
+durable operation, including a preparation that finished without a subsequent
+activation. It does not promise that a closed app will dispatch that next step.
 
 An explicitly selected [recovery download](host-recovery.md) reuses this window
 and signing pipeline. Its new bundled command repairs only the recognized cache

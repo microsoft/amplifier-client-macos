@@ -1,149 +1,350 @@
 #if os(macOS)
 import AppKit
+import CryptoKit
 import XCTest
 import ClientCore
 @testable import HostSetupKit
 
 final class HostSetupAdmissionTests: XCTestCase {
-    private func directory() throws -> URL {
-        let value = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-            .appendingPathComponent("Amplifier-admission-test-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: value, withIntermediateDirectories: false)
-        return value
+    private func fixture() throws -> SetupFixture {
+        let fixture = try SetupFixture()
+        addTeardownBlock { try? FileManager.default.removeItem(at: fixture.directory) }
+        return fixture
     }
-
-    func testDifferentServiceIsPreservedBeforeAnyPayloadWork() throws {
-        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
-        let service = root.appendingPathComponent("existing.plist")
-        let destination = root.appendingPathComponent("new-host")
-        let original = Data("existing uv host registration".utf8)
-        try original.write(to: service)
-        do {
-            // No payload exists: the actual install entry must report the
-            // existing service before reading, creating or unpacking one.
-            _ = try HostSetupRunner.install(destination: destination, serviceRegistration: service, support: nil)
-            XCTFail("Existing registration admitted another host")
-        } catch HostSetupError.existingInstallation { }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
-        XCTAssertEqual(try Data(contentsOf: service), original)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["existing.plist"])
+    func testBundledOwnerDiscoversAndReceivesExactSelectionBeforeChanges() throws {
+        let fixture = try fixture()
+        var requests = [[String: Any]](), extractions = 0, commandDirectories = [URL]()
+        let selection: [String: Any] = ["opaque": ["home": "backend-owned", "identity": [1, 2, 3]]]
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, directory in
+            if executable.path == "/usr/bin/ditto" { extractions += 1; try fixture.unpack(args); return (0, Data()) }
+            commandDirectories.append(directory)
+            XCTAssertEqual(Array(args.prefix(5)), ["-B", "-I", "-m", "amplifier_web.consumer_setup", "--request"])
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            requests.append(request)
+            switch request["action"] as? String {
+            case "discover": return (0, try fixture.discovery(selection: selection))
+            case "prepare":
+                XCTAssertEqual(request["selection"] as? NSDictionary, selection as NSDictionary)
+                XCTAssertNil(request["startup"], "Adoption must retain the existing startup choice")
+                XCTAssertEqual(request["archive"] as? String, fixture.support.appendingPathComponent("host.zip").path)
+                return (0, try fixture.result("prepared", canActivate: true))
+            case "activate", "observe":
+                XCTAssertEqual(Set(request.keys), ["schemaVersion", "action", "operation"])
+                XCTAssertEqual(request["operation"] as? NSDictionary, fixture.operation as NSDictionary)
+                return (0, try fixture.result("waiting", canActivate: true))
+            default: XCTFail("Unexpected effect"); return (1, Data())
+            }
+        }
+        let found = try session.discover()
+        XCTAssertEqual(requests.count, 1, "Discovery is the only initial command")
+        XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
+        let prepared = try session.prepare(found)
+        let operation = try XCTUnwrap(prepared.operation)
+        _ = try session.activate(operation)
+        _ = try session.observe(operation)
+        XCTAssertEqual(requests.compactMap { $0["action"] as? String }, ["discover", "prepare", "activate", "observe"])
+        XCTAssertEqual(extractions, 1)
+        XCTAssertThrowsError(try session.prepare(found))
+        XCTAssertEqual(requests.count, 4, "The same window cannot repeat preparation")
+        XCTAssertTrue(commandDirectories.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) },
+                      "Completed polls must not accumulate request files or logs")
+        XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
     }
-
-    func testAbsentServiceAndVerifiedOwnRegistrationRemainUsable() throws {
-        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
-        let service = root.appendingPathComponent("existing.plist")
-        XCTAssertNoThrow(try HostSetupRunner.checkServiceRegistration(at: service))
-        do {
-            _ = try HostSetupRunner.install(destination: root.appendingPathComponent("new-host"), serviceRegistration: service, support: nil)
-            XCTFail("Missing payload should remain unavailable")
-        } catch HostSetupError.unavailable { }
-        let original = Data("own registration".utf8); try original.write(to: service)
-        XCTAssertNoThrow(try HostSetupRunner.checkServiceRegistration(at: service, belongsToInstallation: true))
-        XCTAssertEqual(try Data(contentsOf: service), original)
-        XCTAssertThrowsError(try HostSetupRunner.checkServiceRegistration(at: service, belongsToInstallation: false))
+    func testLostPrepareResponseCanOnlyDiscoverAndObserve() throws {
+        let fixture = try fixture()
+        var attempted = false, actions = [String]()
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
+            if action == "prepare" { attempted = true; throw HostSetupError.incomplete("Unknown result") }
+            if action == "discover" { return (0, try fixture.discovery(status: attempted ? "unknown" : "discovered", includeOperation: attempted)) }
+            XCTAssertEqual(action, "observe")
+            return (0, try fixture.result("unknown"))
+        }
+        let found = try session.discover()
+        XCTAssertThrowsError(try session.prepare(found))
+        XCTAssertThrowsError(try session.prepare(found))
+        let resumed = try session.discover()
+        XCTAssertFalse(resumed.canActivate)
+        _ = try session.observe(XCTUnwrap(resumed.operation))
+        XCTAssertEqual(actions, ["discover", "prepare", "discover", "observe"])
     }
-
-    func testDanglingRegistrationIsNotTreatedAsAbsent() throws {
-        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
-        let service = root.appendingPathComponent("existing.plist")
-        try FileManager.default.createSymbolicLink(at: service, withDestinationURL: root.appendingPathComponent("missing"))
-        do {
-            _ = try HostSetupRunner.install(destination: root.appendingPathComponent("new-host"), serviceRegistration: service, support: nil)
-            XCTFail("Dangling registration admitted another host")
-        } catch HostSetupError.existingInstallation { }
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: service.path), root.appendingPathComponent("missing").path)
+    func testFreshSetupUsesItsOpaqueSelectionAndRequestsBackgroundStartup() throws {
+        let fixture = try fixture()
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            if request["action"] as? String == "discover" { return (0, try fixture.discovery(kind: "fresh")) }
+            XCTAssertEqual(request["action"] as? String, "prepare")
+            XCTAssertEqual(request["selection"] as? NSDictionary, ["identity": "opaque"] as NSDictionary)
+            XCTAssertEqual(request["startup"] as? Bool, true)
+            return (0, try fixture.result("prepared", canActivate: true))
+        }
+        _ = try session.prepare(session.discover())
     }
-
-    @MainActor func testOpeningChoiceAndReturnDoNotInstallButExplicitButtonDoes() async throws {
-        _ = NSApplication.shared
-        let invoked = expectation(description: "explicit local setup invokes installer")
-        let probe = InstallerProbe(invoked)
-        let controller = HostSetupWindow(browserOnly: true, installer: { try probe.install() }, connect: { _ in })
+    func testChangedPayloadAndChangedOperationAreRefused() throws {
+        let fixture = try fixture()
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            return (0, try fixture.result("unknown", id: String(repeating: "c", count: 32)))
+        }
+        let known = try HostSetupResult(data: fixture.result("prepared", canActivate: true), destination: fixture.root)
+        XCTAssertThrowsError(try session.observe(XCTUnwrap(known.operation)))
+        try Data("changed".utf8).write(to: fixture.support.appendingPathComponent("host.zip"))
+        let changed = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { _, _, _ in
+            XCTFail("Changed payload must never run"); return (0, Data())
+        }
+        XCTAssertThrowsError(try changed.discover())
+    }
+    func testStartPassesOnlyTheExactOperationToTheBundledOwner() throws {
+        let fixture = try fixture()
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? NSDictionary)
+            XCTAssertEqual(request, ["schemaVersion": 1, "action": "start", "operation": fixture.operation] as NSDictionary)
+            return (0, try fixture.result("ready"))
+        }
+        let stopped = try HostSetupResult(data: fixture.result("installed", canStart: true), destination: fixture.root)
+        XCTAssertTrue(try session.start(XCTUnwrap(stopped.operation)).ready)
+    }
+    @MainActor private func controls(_ controller: HostSetupWindow) throws -> (NSWindow, NSButton, NSButton, NSStackView) {
         let window = try XCTUnwrap(controller.window)
-        defer { window.close() }
         let stack = try XCTUnwrap(window.contentView?.subviews.compactMap { $0 as? NSStackView }.first)
-        let button = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }.first)
-        XCTAssertEqual(probe.calls, 0)
-        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r",
-            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
-        XCTAssertFalse(window.performKeyEquivalent(with: enter))
-        await Task.yield()
-        XCTAssertEqual(probe.calls, 0)
-        button.performClick(nil)
-        await fulfillment(of: [invoked], timeout: 2)
-        XCTAssertEqual(probe.calls, 1)
-        // The detached install can finish after the invocation expectation.
-        // Observe its actual settled presentation, bounded to this test.
-        let deadline = Date().addingTimeInterval(2)
-        while !button.isHidden && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
-        XCTAssertTrue(button.isHidden, "Known competing installation must not offer Check setup again")
-        let text = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
-        XCTAssertTrue(text.contains("Amplifier is already installed"))
-        XCTAssertTrue(text.contains("Open your existing Amplifier app to continue"))
-        let remote = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0 !== button })
-        XCTAssertTrue(remote.isEnabled); XCTAssertFalse(remote.isHidden)
-        XCTAssertEqual(remote.title, "Connect to another computer…")
-        button.performClick(nil)
-        await Task.yield()
-        XCTAssertEqual(probe.calls, 1, "A hidden retry must not redispatch installation")
+        let buttons = stack.arrangedSubviews.compactMap { $0 as? NSButton }
+        return (window, try XCTUnwrap(buttons.first), try XCTUnwrap(buttons.last), stack)
     }
-
-    @MainActor func testLegacyReadyHostOffersExistingConnectionWithoutEnableRetry() async throws {
+    @MainActor private func wait(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = Date().addingTimeInterval(3)
+        while !condition(), Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(condition(), file: file, line: line)
+    }
+    @MainActor func testScriptUpdateWaitsAndNeverAutomaticallyRepeatsActivation() async throws {
         _ = NSApplication.shared
-        let destination = URL(fileURLWithPath: "/private/synthetic-installed-host")
-        let data = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "ok": true, "status": "current",
-            "root": destination.path, "home": "/private/synthetic-retained-home",
-            "launcher": destination.appendingPathComponent("bin/amplifier-unified").path,
-            "service": ["requested": true, "registered": true, "ready": true],
-            "network": ["origin": "https://localhost:8941", "caFingerprint": Array(repeating: "DD", count: 32).joined(separator: ":")]])
-        let probe = LegacyTrustProbe()
-        let controller = HostSetupWindow(browserOnly: true, installer: {
-            HostSetupRunner.Outcome(result: try HostSetupResult(data: data, destination: destination), browserTrusted: false)
-        }, browserTrust: { _, retry in try probe.check(retry) }, connect: { _ in XCTFail("Unverified browser was opened") })
-        let window = try XCTUnwrap(controller.window); defer { window.close() }
-        let stack = try XCTUnwrap(window.contentView?.subviews.compactMap { $0 as? NSStackView }.first)
-        let button = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }.first)
+        let fixture = try fixture(), probe = SetupProbe()
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { probe.record("discover"); return try HostSetupDiscovery(data: fixture.discovery(), destination: fixture.root) },
+            preparer: { _ in probe.record("prepare"); return try HostSetupResult(data: fixture.result("prepared", canActivate: true), destination: fixture.root) },
+            activator: { _ in probe.record("activate"); return try HostSetupResult(data: fixture.result("waiting", canActivate: true), destination: fixture.root) },
+            observer: { _ in probe.record("observe"); return try HostSetupResult(data: fixture.result("waiting", canActivate: true), destination: fixture.root) },
+            pollNanoseconds: 30_000_000, connect: { _ in })
+        let (window, button, _, _) = try controls(controller); defer { window.close() }
+        try await wait { button.title == "Update Amplifier" && button.isEnabled }
+        XCTAssertEqual(probe.actions, ["discover"])
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        XCTAssertFalse(window.performKeyEquivalent(with: enter))
+        XCTAssertEqual(probe.actions, ["discover"])
         button.performClick(nil)
-        var deadline = Date().addingTimeInterval(2)
-        while button.title != "Enable secure connection" && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
-        XCTAssertEqual(button.title, "Enable secure connection")
+        try await wait { probe.count("observe") >= 1 && button.isEnabled }
+        XCTAssertEqual(probe.count("prepare"), 1); XCTAssertEqual(probe.count("activate"), 1)
+        XCTAssertEqual(button.title, "Continue update")
         button.performClick(nil)
-        deadline = Date().addingTimeInterval(2)
-        while !button.isHidden && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
-        XCTAssertTrue(button.isHidden)
+        try await wait { probe.count("activate") == 2 && button.isEnabled }
+        XCTAssertEqual(probe.count("prepare"), 1)
+    }
+    @MainActor func testUnknownReopenedOperationOnlyObservesAndCloseRetiresPolling() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe()
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { probe.record("discover"); return try HostSetupDiscovery(data: fixture.discovery(status: "unknown", includeOperation: true), destination: fixture.root) },
+            preparer: { _ in XCTFail("Reopen must not prepare"); throw HostSetupError.invalidPackage },
+            activator: { _ in XCTFail("Unknown operation must not activate"); throw HostSetupError.invalidPackage },
+            observer: { _ in probe.record("observe"); return try HostSetupResult(data: fixture.result("unknown"), destination: fixture.root) },
+            pollNanoseconds: 30_000_000, connect: { _ in })
+        let (window, button, _, _) = try controls(controller)
+        try await wait { button.title == "Check progress" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { probe.count("observe") >= 1 && button.isEnabled }
+        window.close()
+        let count = probe.count("observe")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(probe.count("observe"), count)
+        XCTAssertEqual(probe.count("prepare"), 0); XCTAssertEqual(probe.count("activate"), 0)
+    }
+    @MainActor func testLostActivationDoesNotReuseEarlierContinuePermission() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe()
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { probe.record("discover"); return try HostSetupDiscovery(data: fixture.discovery(status: "waiting", includeOperation: true, canActivate: true), destination: fixture.root) },
+            activator: { _ in probe.record("activate"); throw HostSetupError.incomplete("Connection interrupted") },
+            observer: { _ in probe.record("observe"); return try HostSetupResult(data: fixture.result("unknown"), destination: fixture.root) },
+            pollNanoseconds: 3_000_000_000, connect: { _ in })
+        let (window, button, _, _) = try controls(controller); defer { window.close() }
+        try await wait { button.title == "Continue update" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { button.title == "Check progress" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { probe.count("observe") == 1 && button.isEnabled }
+        XCTAssertEqual(probe.count("activate"), 1)
+    }
+    @MainActor func testLostPrepareNeverOffersAnotherUpdateFromTheSameWindow() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe()
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { probe.record("discover"); return try HostSetupDiscovery(data: fixture.discovery(), destination: fixture.root) },
+            preparer: { _ in probe.record("prepare"); throw HostSetupError.incomplete("Unknown result") },
+            activator: { _ in XCTFail("Unknown preparation must not activate"); throw HostSetupError.invalidPackage }, connect: { _ in })
+        let (window, button, _, _) = try controls(controller); defer { window.close() }
+        try await wait { button.title == "Update Amplifier" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { button.title == "Check progress" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { probe.count("discover") == 2 && button.isEnabled }
+        XCTAssertEqual(button.title, "Check progress")
+        button.performClick(nil)
+        try await wait { probe.count("discover") == 3 && button.isEnabled }
+        XCTAssertEqual(probe.count("prepare"), 1)
+    }
+    @MainActor func testClosingDuringPreparationRetiresPresentationWithoutCancellingOrReplaying() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe(), release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { probe.record("discover"); return try HostSetupDiscovery(data: fixture.discovery(), destination: fixture.root) },
+            preparer: { _ in
+                probe.record("prepare")
+                guard release.wait(timeout: .now() + 3) == .success else { throw HostSetupError.incomplete("Test timed out") }
+                return try HostSetupResult(data: fixture.result("prepared", canActivate: true), destination: fixture.root)
+            },
+            activator: { _ in probe.record("activate"); return try HostSetupResult(data: fixture.result("ready"), destination: fixture.root) },
+            observer: { _ in XCTFail("Closed window must not poll"); throw HostSetupError.invalidPackage },
+            pollNanoseconds: 30_000_000, connect: { _ in XCTFail("Closed window must not connect") })
+        let (window, button, _, stack) = try controls(controller)
+        try await wait { button.title == "Update Amplifier" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { probe.count("prepare") == 1 }
+        XCTAssertTrue(try XCTUnwrap(window.standardWindowButton(.closeButton)).isEnabled)
+        window.close()
+        let oldText = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        release.signal()
+        try await wait { probe.count("activate") == 1 }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue), oldText)
+        XCTAssertEqual(probe.actions, ["discover", "prepare", "activate"])
+    }
+    @MainActor func testStoppedConsumerAndBlockedInstallNeverStartOrMigrate() async throws {
+        _ = NSApplication.shared
+        for kind in ["consumer", "blocked"] {
+            let fixture = try fixture(), probe = SetupProbe()
+            let controller = HostSetupWindow(browserOnly: true,
+                discoverer: { probe.record("discover"); return try HostSetupDiscovery(data: fixture.discovery(kind: kind), destination: fixture.root) },
+                preparer: { _ in XCTFail("No preparation for existing consumer or blocked installation"); throw HostSetupError.invalidPackage },
+                activator: { _ in XCTFail("No implicit start"); throw HostSetupError.invalidPackage }, connect: { _ in })
+            let (window, button, remote, _) = try controls(controller)
+            try await wait { remote.isEnabled }
+            XCTAssertEqual(button.isHidden, kind == "blocked")
+            if kind == "consumer" {
+                XCTAssertEqual(button.title, "Check progress"); button.performClick(nil)
+                try await wait { probe.count("discover") == 2 && button.isEnabled }
+            }
+            window.close()
+        }
+    }
+    @MainActor func testStartIsExplicitAndLostResponseCannotStartAgain() async throws {
+        _ = NSApplication.shared
+        for lostResponse in [false, true] {
+            let fixture = try fixture(), probe = SetupProbe()
+            let controller = HostSetupWindow(browserOnly: true,
+                discoverer: { probe.record("discover"); return try HostSetupDiscovery(data: fixture.discovery(kind: "consumer", status: "installed",
+                    includeOperation: true, canStart: true), destination: fixture.root) },
+                observer: { _ in probe.record("observe"); return try HostSetupResult(data: fixture.result("unknown"), destination: fixture.root) },
+                starter: { _ in
+                    probe.record("start")
+                    if lostResponse { throw HostSetupError.incomplete("Start result unknown") }
+                    return try HostSetupResult(data: fixture.result("ready"), destination: fixture.root)
+                }, connect: { _ in XCTFail("Start is not browser approval") })
+            let (window, button, _, _) = try controls(controller)
+            try await wait { button.title == "Start Amplifier" && button.isEnabled }
+            XCTAssertEqual(probe.actions, ["discover"], "Discovery must leave a deliberately stopped host alone")
+            button.performClick(nil)
+            let expected = lostResponse ? "Check progress" : "Enable secure connection"
+            try await wait { button.title == expected && button.isEnabled }
+            if lostResponse {
+                button.performClick(nil)
+                try await wait { probe.count("observe") == 1 && button.isEnabled }
+                XCTAssertEqual(button.title, "Check progress")
+            }
+            XCTAssertEqual(probe.count("start"), 1)
+            window.close()
+        }
+    }
+    @MainActor func testLegacyReadyHostKeepsExistingTrustBoundary() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe()
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { try HostSetupDiscovery(data: fixture.discovery(kind: "consumer", status: "ready"), destination: fixture.root) },
+            preparer: { _ in XCTFail("An existing consumer keeps its updater"); throw HostSetupError.invalidPackage },
+            browserTrust: { _, retry in XCTAssertFalse(retry); probe.record("trust"); throw HostSetupError.existingBrowserSetup },
+            connect: { _ in XCTFail("Unverified browser was opened") })
+        let (window, button, remote, stack) = try controls(controller); defer { window.close() }
+        try await wait { button.title == "Enable secure connection" && button.isEnabled }
+        button.performClick(nil)
+        try await wait { button.isHidden }
+        XCTAssertTrue(remote.isEnabled)
         let text = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
-        XCTAssertTrue(text.contains("Amplifier is already running"))
-        XCTAssertTrue(text.contains("Open your existing Amplifier app or browser shortcut"))
-        XCTAssertFalse(text.contains("Amplifier is ready"))
-        let remote = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0 !== button })
-        XCTAssertTrue(remote.isEnabled); XCTAssertFalse(remote.isHidden)
+        XCTAssertTrue(text.contains("Amplifier is already running")); XCTAssertFalse(text.contains("Amplifier is ready"))
         button.performClick(nil); await Task.yield()
-        XCTAssertEqual(probe.calls, 1, "The existing-installation message must not repeat enable/check")
+        XCTAssertEqual(probe.count("trust"), 1)
     }
 }
 
-private final class LegacyTrustProbe: @unchecked Sendable {
+private final class SetupProbe: @unchecked Sendable {
     private let lock = NSLock()
-    private var count = 0
-    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
-    func check(_ retry: Bool) throws {
-        XCTAssertFalse(retry)
-        lock.lock(); count += 1; lock.unlock()
-        throw HostSetupError.existingBrowserSetup
-    }
+    private var recorded = [String]()
+    var actions: [String] { lock.lock(); defer { lock.unlock() }; return recorded }
+    func record(_ action: String) { lock.lock(); defer { lock.unlock() }; recorded.append(action) }
+    func count(_ action: String) -> Int { actions.filter { $0 == action }.count }
 }
 
-private final class InstallerProbe: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-    private let invoked: XCTestExpectation
-    init(_ invoked: XCTestExpectation) { self.invoked = invoked }
-    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
-    func install() throws -> HostSetupRunner.Outcome {
-        lock.lock(); count += 1; lock.unlock()
-        invoked.fulfill()
-        throw HostSetupError.existingInstallation
+private final class SetupFixture: @unchecked Sendable {
+    let directory: URL
+    let root: URL
+    let support: URL
+    let original: URL
+    let manifest = Data("synthetic selected manifest".utf8)
+    var operation: [String: Any] { ["id": String(repeating: "b", count: 32), "root": root.path] }
+    init() throws {
+        directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-setup-test-" + UUID().uuidString)
+        root = directory.appendingPathComponent("new-consumer")
+        support = directory.appendingPathComponent("support")
+        original = directory.appendingPathComponent("retained-chat")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try Data("retained chat and Stop".utf8).write(to: original)
+        let archive = Data("synthetic selected ZIP".utf8)
+        func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+        try archive.write(to: support.appendingPathComponent("host.zip"))
+        try manifest.write(to: support.appendingPathComponent("host.manifest.json"))
+        let selection: [String: Any] = ["schema_version": 1, "version": "1.2.3", "source": String(repeating: "a", count: 40),
+            "target": HostSetupRunner.target, "asset_name": "amplifier-unified-1.2.3-\(HostSetupRunner.target).zip",
+            "archive_sha256": digest(archive), "manifest_sha256": digest(manifest)]
+        try JSONSerialization.data(withJSONObject: selection).write(to: support.appendingPathComponent("delivery.json"))
+    }
+    func unpack(_ args: [String]) throws {
+        let extracted = URL(fileURLWithPath: args.last!)
+        try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+        try manifest.write(to: extracted.appendingPathComponent("bundle.json"))
+    }
+    func discovery(kind: String = "script", status: String = "discovered", selection: [String: Any] = ["identity": "opaque"],
+                   includeOperation: Bool = false, canActivate: Bool = false, canStart: Bool = false) throws -> Data {
+        var value: [String: Any] = ["schemaVersion": 1, "ok": true, "kind": kind, "status": status, "root": root.path,
+            "selection": ["script", "fresh"].contains(kind) ? selection : NSNull(), "canActivate": canActivate, "canStart": canStart]
+        if includeOperation { value["operation"] = operation }
+        if status == "ready" { value.merge(ready()) { _, new in new } }
+        return try JSONSerialization.data(withJSONObject: value)
+    }
+    private func ready() -> [String: Any] {
+        ["home": directory.appendingPathComponent("retained-home").path,
+         "launcher": root.appendingPathComponent("bin/amplifier-unified").path,
+         "service": ["requested": true, "registered": true, "ready": true],
+         "network": ["origin": "https://localhost:8941", "caFingerprint": Array(repeating: "AB", count: 32).joined(separator: ":")]]
+    }
+    func result(_ status: String, canActivate: Bool = false, canStart: Bool = false, id: String? = nil) throws -> Data {
+        var value: [String: Any] = ["schemaVersion": 1, "ok": true, "status": status, "root": root.path,
+                                  "operation": id.map { ["id": $0, "root": root.path] } ?? operation,
+                                  "canActivate": canActivate, "canStart": canStart]
+        if status == "ready" { value.merge(ready()) { _, new in new } }
+        return try JSONSerialization.data(withJSONObject: value)
     }
 }
 #endif

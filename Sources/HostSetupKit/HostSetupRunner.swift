@@ -4,9 +4,8 @@ import CryptoKit
 import ClientCore
 
 /// Native first-run adapter. Unified's installed setup owns all host lifecycle
-/// decisions. This adapter never resolves packages or replaces an active host.
+/// decisions. This adapter never resolves packages or replaces a host itself.
 public enum HostSetupRunner {
-    public struct Outcome { public let result: HostSetupResult; public let browserTrusted: Bool }
     public struct RecoveryOutcome {
         public let result: HostRecoveryResult
         public let observed: Bool
@@ -34,23 +33,6 @@ public enum HostSetupRunner {
     }
     static var destination: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Amplifier Host", isDirectory: true)
-    }
-    static var serviceRegistration: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/com.microsoft.amplifier-unified.plist")
-    }
-    /// Presence is a conflict, not authority to run or replace that service.
-    /// Only our installed launcher's authenticated observation can identify its
-    /// own registration. Unified still checks ownership when starting it.
-    static func checkServiceRegistration(at path: URL, belongsToInstallation: Bool = false) throws {
-        guard !belongsToInstallation else { return }
-        do {
-            _ = try FileManager.default.attributesOfItem(atPath: path.path)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return
-        } catch {
-            throw HostSetupError.incomplete("Amplifier’s existing background setup could not be checked. Its files are kept. You can still connect to another computer.")
-        }
-        throw HostSetupError.existingInstallation
     }
     private static func hash(_ file: URL) throws -> String {
         let input = try FileHandle(forReadingFrom: file); defer { try? input.close() }
@@ -114,9 +96,6 @@ public enum HostSetupRunner {
         try output.synchronize()
         return (process.terminationStatus, try read(log, limit: 1_048_576))
     }
-    public static func install() throws -> Outcome {
-        try install(destination: destination, serviceRegistration: serviceRegistration, support: support)
-    }
     public static func recover() throws -> RecoveryOutcome {
         try recover(destination: destination, support: support)
     }
@@ -165,63 +144,126 @@ public enum HostSetupRunner {
             return RecoveryOutcome(result: result, observed: false, ready: false)
         }
     }
-    static func install(destination: URL, serviceRegistration: URL, support: URL?) throws -> Outcome {
-        let files = FileManager.default
-        let root = destination.resolvingSymlinksInPath()
-        let launcher = root.appendingPathComponent("bin/amplifier-unified")
-        if !files.fileExists(atPath: launcher.path) {
-            // A uv or other existing installation uses the same per-user
-            // service. Explain that before unpacking a competing host.
-            try checkServiceRegistration(at: serviceRegistration)
+    /// One verified payload per window. All installation discovery and changes
+    /// go through the bundled owner; native code knows no legacy home paths.
+    public final class SetupSession: @unchecked Sendable {
+        private let lock = NSLock()
+        private let root: URL
+        private let support: URL?
+        private let execute: (URL, [String], URL) throws -> (Int32, Data)
+        private var stage: URL?
+        private var payload: HostPayload?
+        private var attemptedPreparation = false
+
+        public convenience init() { self.init(destination: HostSetupRunner.destination, support: HostSetupRunner.support) }
+        init(destination: URL, support: URL?,
+             execute: ((URL, [String], URL) throws -> (Int32, Data))? = nil) {
+            self.root = destination.resolvingSymlinksInPath()
+            self.support = support
+            self.execute = execute ?? { try run($0, $1, directory: $2) }
         }
-        guard let support else { throw HostSetupError.unavailable }
-        let selection = try HostPayload(data: read(support.appendingPathComponent("delivery.json"), limit: 16_384), target: target)
-        let archive = support.appendingPathComponent("host.zip")
-        let manifest = support.appendingPathComponent("host.manifest.json")
-        guard try hash(archive) == selection.archiveSHA256, try hash(manifest) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
-        let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Setup-" + UUID().uuidString, isDirectory: true)
-        try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { if !files.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) { try? files.removeItem(at: stage) } }
-        if files.fileExists(atPath: launcher.path) {
-            // An existing host keeps its own version, data and updater. Read
-            // authenticated readiness through that host's verified launcher.
-            func observe() throws -> HostSetupResult {
-                let output = try run(launcher, ["--consumer-setup-observe"], directory: stage)
-                guard output.0 == 0, let last = String(data: output.1, encoding: .utf8)?.split(separator: "\n").last else {
-                    throw HostSetupError.incomplete("The existing Amplifier installation could not be checked. Your files and settings are kept.")
+        deinit {
+            if let stage, !FileManager.default.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) {
+                try? FileManager.default.removeItem(at: stage)
+            }
+        }
+        private func preparePayload() throws -> (HostPayload, URL) {
+            if let payload, let stage { return (payload, stage) }
+            if let stage, FileManager.default.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) {
+                throw HostSetupError.incomplete("The setup helper has not finished. Its files are kept; reopen setup after it finishes.")
+            }
+            guard let support else { throw HostSetupError.unavailable }
+            let selection = try HostPayload(data: read(support.appendingPathComponent("delivery.json"), limit: 16_384), target: target)
+            let archive = support.appendingPathComponent("host.zip")
+            guard try hash(archive) == selection.archiveSHA256,
+                  try hash(support.appendingPathComponent("host.manifest.json")) == selection.manifestSHA256 else {
+                throw HostSetupError.invalidPackage
+            }
+            let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+                .appendingPathComponent("Amplifier-Setup-" + UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            stage = directory
+            let extracted = directory.appendingPathComponent("payload", isDirectory: true)
+            do {
+                let unpack = try execute(URL(fileURLWithPath: "/usr/bin/ditto"), ["-x", "-k", archive.path, extracted.path], directory)
+                guard unpack.0 == 0, try hash(extracted.appendingPathComponent("bundle.json")) == selection.manifestSHA256 else {
+                    throw HostSetupError.invalidPackage
                 }
-                return try HostSetupResult(data: Data(last.utf8), destination: root)
+            } catch {
+                if !FileManager.default.fileExists(atPath: directory.appendingPathComponent("keep-for-recovery").path) {
+                    try? FileManager.default.removeItem(at: directory); stage = nil
+                }
+                throw error
             }
-            var result = try observe()
-            if !result.ready {
-                try checkServiceRegistration(at: serviceRegistration,
-                                             belongsToInstallation: result.service?.registered == true)
-                // Same registration starts a stopped service; its owner
-                // refuses a different definition and leaves a live host alone.
-                let started = try run(launcher, ["--consumer-setup-service"], directory: stage)
-                guard started.0 == 0 else { throw HostSetupError.incomplete("Amplifier could not start. Its existing installation is kept.") }
-                result = try observe()
+            payload = selection
+            return (selection, directory)
+        }
+        private func call(_ request: Data, stage: URL) throws -> (Int32, Data) {
+            let command = stage.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: command, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            defer {
+                if FileManager.default.fileExists(atPath: command.appendingPathComponent("keep-for-recovery").path) {
+                    try? privateWrite(Data(), to: stage.appendingPathComponent("keep-for-recovery"))
+                } else { try? FileManager.default.removeItem(at: command) }
             }
-            guard result.ready else { throw HostSetupError.incomplete(result.service?.message ?? "Amplifier has not finished starting. You can check setup again.") }
-            return Outcome(result: result, browserTrusted: false)
+            let file = command.appendingPathComponent("request.json")
+            try privateWrite(request, to: file)
+            let output = try execute(stage.appendingPathComponent("payload/python/bin/python3.13"),
+                ["-B", "-I", "-m", "amplifier_web.consumer_setup", "--request", file.path], command)
+            guard let last = String(data: output.1, encoding: .utf8)?.split(separator: "\n").last else {
+                throw HostSetupError.incomplete("The update has not confirmed its result. Check progress to see what happened.")
+            }
+            return (output.0, Data(last.utf8))
         }
-        try checkServiceRegistration(at: serviceRegistration)
-        let extracted = stage.appendingPathComponent("payload", isDirectory: true)
-        let unpack = try run(URL(fileURLWithPath: "/usr/bin/ditto"), ["-x", "-k", archive.path, extracted.path], directory: stage)
-        guard unpack.0 == 0, try hash(extracted.appendingPathComponent("bundle.json")) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
-        let request = stage.appendingPathComponent("request.json")
-        try files.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try privateWrite(selection.request(archive: archive, destination: root, startup: true), to: request)
-        let output = try run(extracted.appendingPathComponent("python/bin/python3.13"),
-            ["-B", "-I", "-m", "amplifier_web.consumer_setup", "--request", request.path], directory: stage)
-        guard let last = String(data: output.1, encoding: .utf8)?.split(separator: "\n").last else { throw HostSetupError.invalidPackage }
-        let result = try HostSetupResult(data: Data(last.utf8), destination: root)
-        guard output.0 == 0, result.ready else {
-            throw HostSetupError.incomplete(result.service?.message ?? result.message ?? "Amplifier is installed but has not finished starting.")
+        public func discover() throws -> HostSetupDiscovery {
+            lock.lock(); defer { lock.unlock() }
+            let (_, stage) = try preparePayload()
+            let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "action": "discover", "destination": root.path])
+            let output = try call(request, stage: stage)
+            guard output.0 == 0 else {
+                throw HostSetupError.incomplete("Amplifier’s existing installation could not be checked. Its chats and settings are kept.")
+            }
+            return try HostSetupDiscovery(data: output.1, destination: root)
         }
-        // Trust is a separate user action. Merely preparing or starting a host
-        // never changes the Keychain or opens an untrusted browser page.
-        return Outcome(result: result, browserTrusted: false)
+        public func prepare(_ discovery: HostSetupDiscovery) throws -> HostSetupResult {
+            lock.lock(); defer { lock.unlock() }
+            guard [.fresh, .script].contains(discovery.kind), discovery.operation == nil, !attemptedPreparation else {
+                throw HostSetupError.incomplete("Check the existing update’s progress before starting anything else.")
+            }
+            let (payload, stage) = try preparePayload()
+            guard let support else { throw HostSetupError.unavailable }
+            // Mark before sending: a missing response must never replay prepare.
+            attemptedPreparation = true
+            let request = try payload.request(archive: support.appendingPathComponent("host.zip"), destination: root,
+                                               startup: discovery.kind == .fresh ? true : nil, selection: discovery.selection)
+            let output = try call(request, stage: stage)
+            let result = try HostSetupResult(data: output.1, destination: root)
+            if !result.ok, result.operation == nil {
+                throw HostSetupError.incomplete(result.message ?? "Setup could not prepare the update. Your existing installation is kept.")
+            }
+            guard result.operation != nil, output.0 == 0 || !result.ok else { throw HostSetupError.invalidPackage }
+            return result
+        }
+        public func activate(_ operation: HostSetupOperation) throws -> HostSetupResult {
+            try operationCall(.activate, operation: operation)
+        }
+        public func observe(_ operation: HostSetupOperation) throws -> HostSetupResult {
+            try operationCall(.observe, operation: operation)
+        }
+        public func start(_ operation: HostSetupOperation) throws -> HostSetupResult {
+            try operationCall(.start, operation: operation)
+        }
+        private func operationCall(_ action: HostSetupOperation.Action, operation: HostSetupOperation) throws -> HostSetupResult {
+            lock.lock(); defer { lock.unlock() }
+            guard operation.valid, operation.root == root.path else { throw HostSetupError.invalidPackage }
+            let (_, stage) = try preparePayload()
+            let output = try call(operation.request(action), stage: stage)
+            let result = try HostSetupResult(data: output.1, destination: root)
+            guard result.operation == operation, output.0 == 0 || !result.ok else { throw HostSetupError.invalidPackage }
+            return result
+        }
     }
     public static func allowLocalBrowser(_ result: HostSetupResult, retrySettled: Bool = false) throws {
         let material = try localBrowserMaterial(result)

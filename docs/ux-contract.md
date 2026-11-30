@@ -241,10 +241,18 @@ to this Mac and code comparison, and accepts `.amplifier-connection` files plus
 older `.connection.json` files. File names are a chooser aid, never trust evidence;
 the canonical validator and deliberate comparison still own admission.
 
-If local setup finds a different existing Amplifier installation, preserve it
-and explain how to continue with the existing app or another computer. Do not
-offer an unchanged setup retry or claim the existing service is running merely
-because its registration exists.
+Local setup first checks for an existing installation without changing it.
+For a recognized script installation, offer **Update Amplifier** and explain
+that chats and settings stay in place. That one action starts the host-owned
+update; display the host's instruction when existing work must finish. Offer
+**Continue update** only when the host confirms replacement has not started.
+For a confirmed stopped migration, offer **Start Amplifier** as a deliberate
+action. Discovery and progress checks never start it. An uncertain response
+offers **Check progress**, which only observes the original operation. Closing
+and reopening setup must not repeat it, clear Stop or resend chat input.
+An existing consumer installation keeps its ordinary updater. Unsupported or
+ambiguous installations stay unchanged with an explanation and the remote
+connection choice; registration alone never implies readiness.
 
 The composer offers a new-chat destination and chats for each connected service.
 The chosen destination stays attached to unfinished input even when that service

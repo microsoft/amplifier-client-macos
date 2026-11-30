@@ -52,4 +52,87 @@ final class HostSetupTests: XCTestCase {
         XCTAssertTrue(result.ready)
         XCTAssertEqual(result.homeDirectory?.path, "/private/existing-host-home")
     }
+    func discovery(_ changes: [String: Any] = [:]) throws -> Data {
+        var value: [String: Any] = ["schemaVersion": 1, "ok": true, "kind": "script", "status": "discovered",
+            "root": destination.path, "selection": ["identity": "opaque", "home": "/private/retained-home",
+                "nested": ["keepAllFields": [1, 2, 3]]], "operation": NSNull()]
+        value.merge(changes) { _, new in new }
+        return try JSONSerialization.data(withJSONObject: value)
+    }
+    func operation(_ id: String = String(repeating: "d", count: 32)) -> [String: Any] {
+        ["id": id, "root": destination.path]
+    }
+    func pending(_ changes: [String: Any] = [:]) throws -> Data {
+        var value: [String: Any] = ["schemaVersion": 1, "ok": true, "status": "prepared", "root": destination.path,
+                                   "operation": operation(), "canActivate": true]
+        value.merge(changes) { _, new in new }
+        return try JSONSerialization.data(withJSONObject: value)
+    }
+    func testScriptDiscoveryRoundTripsOpaqueSelectionInPrepare() throws {
+        let found = try HostSetupDiscovery(data: discovery(), destination: destination)
+        let selected = try HostPayload(data: payload(), target: "darwin-aarch64")
+        let request = try selected.request(archive: URL(fileURLWithPath: "/private/host.zip"),
+            destination: destination, startup: true, selection: found.selection)
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: request) as? [String: Any])
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: discovery()) as? [String: Any])
+        XCTAssertEqual(sent["action"] as? String, "prepare")
+        XCTAssertEqual(sent["selection"] as? NSDictionary, original["selection"] as? NSDictionary)
+        let fresh = try HostSetupDiscovery(data: discovery(["kind": "fresh"]), destination: destination)
+        XCTAssertEqual(fresh.selection, found.selection)
+    }
+    func testDiscoveryRejectsUnboundAndUnrecognizedChoices() throws {
+        let invalid: [[String: Any]] = [["kind": "other"], ["kind": "fresh", "selection": NSNull()], ["selection": []],
+            ["selection": NSNull()], ["root": "/private/other"], ["schemaVersion": true], ["ok": 1],
+            ["operation": ["id": "bad", "root": destination.path]],
+            ["operation": ["id": String(repeating: "d", count: 32), "root": "/private/other"]]]
+        for changed in invalid {
+            XCTAssertThrowsError(try HostSetupDiscovery(data: discovery(changed), destination: destination))
+        }
+    }
+    func testPreparedOperationDoesNotPretendTheHostIsReady() throws {
+        let result = try HostSetupResult(data: pending(), destination: destination)
+        XCTAssertFalse(result.ready); XCTAssertEqual(result.canActivate, true)
+        let command = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(result.operation).request(.observe)) as? NSDictionary)
+        XCTAssertEqual(command, ["schemaVersion": 1, "action": "observe", "operation": operation()] as NSDictionary)
+        XCTAssertThrowsError(try HostSetupResult(data: pending(["operation": NSNull()]), destination: destination))
+    }
+    func testOnlyKnownNoEffectStatesCanOfferActivation() throws {
+        for state in ["unknown", "failed", "ready"] {
+            XCTAssertThrowsError(try HostSetupResult(data: pending(["status": state]), destination: destination))
+            XCTAssertThrowsError(try HostSetupDiscovery(data: discovery(["status": state, "operation": operation(),
+                "canActivate": true]), destination: destination))
+        }
+        let waiting = try HostSetupResult(data: pending(["status": "waiting"]), destination: destination)
+        XCTAssertEqual(waiting.canActivate, true)
+        let unknown = try HostSetupResult(data: pending(["status": "unknown", "canActivate": false]), destination: destination)
+        XCTAssertFalse(unknown.ready); XCTAssertEqual(unknown.canActivate, false)
+    }
+    func testOperationRequestsRetainIdentityAndNeverIncludeInputOrStopChanges() throws {
+        let handle = try XCTUnwrap(HostSetupResult(data: pending(), destination: destination).operation)
+        for action in [HostSetupOperation.Action.activate, .observe, .rollback, .start] {
+            let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: handle.request(action)) as? [String: Any])
+            XCTAssertEqual(Set(sent.keys), ["schemaVersion", "action", "operation"])
+            XCTAssertEqual(sent["operation"] as? NSDictionary, operation() as NSDictionary)
+        }
+        for changed in [["id": "../elsewhere", "root": destination.path],
+                        ["id": String(repeating: "a", count: 32), "root": "/private/../other"]] {
+            XCTAssertThrowsError(try HostSetupResult(data: pending(["operation": changed]), destination: destination))
+        }
+    }
+    func testInstalledButStoppedIsNotReadinessOrPermissionToActivate() throws {
+        let result = try HostSetupResult(data: pending(["status": "installed", "canActivate": false]), destination: destination)
+        XCTAssertFalse(result.ready); XCTAssertEqual(result.canActivate, false)
+        XCTAssertNil(result.network)
+    }
+    func testStartPermissionRequiresAStoppedInstalledOperation() throws {
+        let stopped = try HostSetupResult(data: pending(["status": "installed", "canActivate": false, "canStart": true]), destination: destination)
+        XCTAssertFalse(stopped.ready); XCTAssertEqual(stopped.canStart, true)
+        for status in ["prepared", "waiting", "unknown", "failed", "ready"] {
+            XCTAssertThrowsError(try HostSetupResult(data: pending(["status": status, "canActivate": false, "canStart": true]), destination: destination))
+            XCTAssertThrowsError(try HostSetupDiscovery(data: discovery(["status": status, "operation": operation(), "canStart": true]), destination: destination))
+        }
+        XCTAssertThrowsError(try HostSetupResult(data: pending(["status": "installed", "canActivate": false,
+            "canStart": true, "operation": NSNull()]), destination: destination))
+    }
+
 }

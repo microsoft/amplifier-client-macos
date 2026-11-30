@@ -1,5 +1,26 @@
 # Mac contract assessment and work derived from gaps
 
+## Existing-script installation update candidate (2026-11-30)
+
+The approved install-over journey addresses MR4 continuity and MP1 interaction
+economy. Native setup consumes Unified's discovery and adoption owner and offers
+one **Update Amplifier** action for a recognized script installation. Unified
+keeps the existing chat home and owns waiting, handover, rollback and recovery;
+the Mac client presents and observes that operation. Existing consumer installs
+retain their updater. Unknown results do not permit another adoption, Stop
+clearing or input replay. A confirmed stopped migration can offer an explicit
+**Start Amplifier** action bound to the same operation.
+
+Focused native Swift checks on Apple silicon passed 39 tests covering opaque
+selection round-trips, operation identity, explicit activation/start, lost
+responses, window closure, stopped/unsupported installs, recovery and the
+existing browser-trust boundary. Completed polling commands remove their
+temporary requests and logs. These use synthetic backend replies and isolated
+files; they do not establish actual script-install adoption, OS trust prompts,
+signed distribution or a complete installed journey. Waiting still displays the
+canonical owner's instruction; these checks do not claim automatic old-host
+draining.
+
 ## Existing-host recovery candidate (2026-11-30)
 
 The [recovery-only download](host-recovery.md) addresses MR4/MR6 continuity when

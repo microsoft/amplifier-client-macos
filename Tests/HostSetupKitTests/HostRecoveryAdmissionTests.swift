@@ -119,7 +119,7 @@ final class HostRecoveryAdmissionTests: XCTestCase {
         let reply = try HostRecoveryResult(data: Data(#"{"schemaVersion":1,"ok":true,"status":"unchanged","root":"/private/owned-host"}"#.utf8), destination: root)
         let called = expectation(description: "explicit repair")
         let controller = HostSetupWindow(browserOnly: true,
-            installer: { XCTFail("Recovery must never install"); throw HostSetupError.invalidPackage },
+            discoverer: { XCTFail("Recovery must never discover or install"); throw HostSetupError.invalidPackage },
             browserTrust: { _, _ in XCTFail("Recovery must never change trust") },
             recovery: { called.fulfill(); return HostSetupRunner.RecoveryOutcome(result: reply, observed: true, ready: true) },
             connect: { _ in })
