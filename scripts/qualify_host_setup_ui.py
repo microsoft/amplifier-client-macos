@@ -11,9 +11,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import pwd
 import re
+import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -105,10 +109,13 @@ def check_model(result, nonce):
     proof = result.get('chat', {})
     require(result.get('ok') is True and proof.get('inference') == 'live OpenAI API'
             and proof.get('endpoint') == 'https://api.openai.com/v1'
+            and proof.get('model') == 'gpt-6.2-sol'
+            and isinstance(proof.get('provider'), str) and bool(proof['provider'].strip())
             and proof.get('terminal') == 'completed'
             and proof.get('providerRequestCount', 0) >= 1
             and proof.get('completedGenerations') == 1
             and proof.get('sessionId') and proof.get('inputId')
+            and proof.get('generationId') and proof.get('nonce') == nonce
             and proof.get('assistantText', '').strip() == nonce,
             'The installed app did not complete the requested real model reply')
     return proof
@@ -123,6 +130,95 @@ def connection_input(key, model, endpoint):
     require(model == 'gpt-6.2-sol' and endpoint == 'https://api.openai.com/v1',
             'Use the coordinated real model and endpoint')
     return {'apiKey': key, 'model': model, 'baseUrl': endpoint}
+
+
+def owned_file(path):
+    path = Path(path)
+    require(path.is_absolute() and path.resolve() == path, 'An installation file is aliased')
+    info = path.stat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+            and not info.st_mode & 0o022 and info.st_size <= 1024 * 1024,
+            'An installation file is not ordinary and owned by this account')
+    return path.read_bytes()
+
+
+def installed_runtime(home):
+    """Read the generated service and saved setup binding, never PATH or cwd."""
+    home = Path(home)
+    registration = home / REGISTRATION
+    raw = owned_file(registration)
+    value = plistlib.loads(raw)
+    require(value.get('Label') == 'com.microsoft.amplifier-unified'
+            and value.get('AmplifierUnifiedMarker') == 'amplifier-unified launch agent v1',
+            'The service is not the normal generated Amplifier service')
+    command = value.get('ProgramArguments', [])
+    require(isinstance(command, list) and len(command) >= 7
+            and all(isinstance(item, str) for item in command), 'The installed command is unavailable')
+    offset = 3 if command[1:3] == ['-m', 'amplifier_web'] else 1
+    tail = command[offset:]
+    require(len(tail) == 6 and tail[:2] == ['--no-open', '--data-dir']
+            and tail[3] == '--workspace' and tail[5] == 'serve', 'The installed command is customized')
+    app_home, workspace = Path(tail[2]), Path(tail[4])
+    require(all(p.is_absolute() and p.resolve() == p and p.is_relative_to(home)
+                for p in (app_home, workspace)), 'The service points outside this disposable account')
+    launcher = Path(command[0])
+    require(launcher.is_absolute() and launcher.is_relative_to(home), 'The launcher is outside this account')
+    result = {'home': app_home, 'launcher': launcher, 'registrationSha256': hashlib.sha256(raw).hexdigest()}
+    binding = app_home / 'config/consumer-installation.json'
+    if binding.exists():
+        root = home / 'Library/Application Support/Amplifier Host'
+        bound = json.loads(owned_file(binding))
+        record = json.loads(owned_file(root / 'consumer-installation.json'))
+        require(bound == {'schemaVersion': 1, 'root': str(root)} and record.get('phase') == 'complete'
+                and record.get('root') == str(root) and record.get('home') == str(app_home)
+                and record.get('launcher') == str(launcher) and launcher == root / 'bin/amplifier-unified'
+                and record.get('bootstrap') == str(root / 'bootstrap/python'),
+                'The completed consumer installation differs from its service')
+        python = Path(record['bootstrap']) / 'bin/python3.13'
+        result.update(kind='consumer', root=root)
+    else:
+        require(app_home == home / '.amplifier-unified', 'The script installation has another data folder')
+        if offset == 3:
+            python = launcher
+        else:
+            entry = launcher.resolve(strict=True)
+            require(entry.is_relative_to(home) and entry.name == 'amplifier-unified',
+                    'The legacy entry point is outside this account')
+            lines = owned_file(entry).decode().splitlines()
+            require(bool(lines) and lines[0].startswith('#!/'), 'The legacy entry point has no interpreter')
+            interpreter = lines[0][2:]
+            if lines[0] == '#!/bin/sh':
+                match = re.fullmatch(r"'''exec' (.+) \"\$0\" \"\$@\"", lines[1] if len(lines) > 1 else '')
+                parts = shlex.split(match[1]) if match else []
+                require(len(parts) == 1 and len(lines) > 2 and lines[2] == "' '''",
+                        'The legacy entry point wrapper is customized')
+                interpreter = parts[0]
+            python = Path(interpreter)
+            require(python.parent == entry.parent, 'The legacy interpreter does not belong to its entry point')
+        result.update(kind='script', root=None)
+    require(python.is_absolute() and python.is_relative_to(home) and python.is_file()
+            and re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', python.name),
+            'The exact installed Python is unavailable')
+    result['python'] = python
+    return result
+
+
+def state_request(operation, case, private, connection, version, revision, **extra):
+    return {'schemaVersion': 1, 'operation': operation, 'case': case,
+            'connectionFile': str(connection), 'privateDirectory': str(private),
+            'expectedVersion': version, 'expectedRevision': revision, **extra}
+
+
+def preflight_state_owner(path, source, run):
+    actual = run(['git', '-C', path, 'rev-parse', 'HEAD']).stdout.strip()
+    require(actual == source, 'Canonical qualification source changed')
+    files = ['tests/fixtures/' + name for name in (
+        'consumer_macos_ui_state.py', 'consumer_api_model.py', 'consumer_launchd_install.py')]
+    require(all((path / name).is_file() for name in files), 'The complete canonical fixture selection is unavailable')
+    tracked = run(['git', '-C', path, 'ls-tree', '-r', '--name-only', source, '--', *files]).stdout.splitlines()
+    require(set(tracked) == set(files), 'The canonical fixtures are not all tracked at the selected commit')
+    require(run(['git', '-C', path, 'diff', '--quiet', source, '--', *files], check=False).returncode == 0,
+            'The canonical fixture files differ from their selected commit')
 
 
 # System Events clicks an actual native button. No keyboard shortcut or backend
@@ -199,13 +295,16 @@ class Journey:
         return result
 
     def state(self, operation, **extra):
-        baseline = self.args.case == 'legacy' and operation in {'seed', 'stop-baseline'}
-        request = {'schemaVersion': 1, 'operation': operation, 'case': self.args.case,
-                   'connectionFile': str(self.connection), 'privateDirectory': str(self.private),
-                   'expectedVersion': self.args.legacy_version if baseline else self.metadata['host']['version'],
-                   'expectedRevision': self.args.legacy_source if baseline else self.metadata['host']['source'], **extra}
+        runtime = installed_runtime(Path.home())
+        baseline = self.args.case == 'legacy' and (operation == 'seed'
+                    or (operation == 'cleanup' and runtime['kind'] == 'script'))
+        request = state_request(operation, self.args.case, self.private, self.connection,
+                   self.args.legacy_version if baseline else self.metadata['host']['version'],
+                   self.args.legacy_source if baseline else self.metadata['host']['source'], **extra)
+        if runtime['kind'] == 'consumer':
+            request['installationRoot'] = str(runtime['root'])
         driver = self.args.state_owner / 'tests/fixtures/consumer_macos_ui_state.py'
-        output = self.run([sys.executable, driver], input=json.dumps(request), timeout=900)
+        output = self.run([runtime['python'], '-B', '-I', driver], input=json.dumps(request), timeout=900)
         value = json.loads(output.stdout)
         require(value.get('schemaVersion') == 1 and value.get('ok') is True,
                 'Canonical installation-state fixture did not confirm ' + operation)
@@ -257,16 +356,14 @@ class Journey:
         require(re.fullmatch('[0-9a-f]{40}', a.qualification_source)
                 and re.fullmatch('[0-9a-f]{40}', a.legacy_source)
                 and re.fullmatch(r'\d+\.\d+\.\d+', a.legacy_version), 'Select immutable sources and a stable baseline')
-        actual = self.run(['git', '-C', a.state_owner, 'rev-parse', 'HEAD']).stdout.strip()
-        require(actual == a.qualification_source, 'Canonical qualification source changed')
-        require((a.state_owner / 'tests/fixtures/consumer_macos_ui_state.py').is_file(),
-                'Canonical state/provider fixture is not available; do not run a partial GUI check')
-        secret = connection_input(os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', ''),
+        key = os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', '')
+        preflight_state_owner(a.state_owner, a.qualification_source, self.run)
+        secret = connection_input(key,
                                   os.environ.get('QUALIFICATION_MODEL', ''),
                                   os.environ.get('QUALIFICATION_ENDPOINT', ''))
         with self.connection.open('x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
             json.dump(secret, stream)
-        del secret
+        del secret, key
         latest = json.loads(self.run(['gh', 'api', f'repos/{REPO}/actions/runs/{a.run}']).stdout)
         require(latest.get('run_attempt') == a.attempt,
                 'The producer has a later attempt; inspect its artifacts before qualification')
@@ -279,7 +376,7 @@ class Journey:
                                     'nativeSource': self.metadata['native']['source']}
         self.report['runner'] = {'image': os.environ.get('ImageVersion'), 'macOS': platform.mac_ver()[0]}
         home = Path.home()
-        require(not any(p.exists() for p in [home / '.amplifier-unified', home / REGISTRATION,
+        require(not any(p.exists() for p in [home / '.amplifier-unified', home / '.amplifier', home / REGISTRATION,
                                              home / 'Library/Application Support/Amplifier Host']),
                 'This account already has an Amplifier installation; leave it untouched')
         require(self.run(['launchctl', 'print', f'gui/{os.getuid()}/com.microsoft.amplifier-unified'], check=False).returncode != 0,
@@ -308,9 +405,8 @@ class Journey:
             self.phase = 'legacy-state-seed'
             seeded = self.state('seed', nonce='AMPLIFIER-SEED-' + uuid.uuid4().hex.upper())
             before = seeded['continuity']
-            self.state('stop-baseline')
-            self.report['events'].append({'event': 'baseline-stopped-through-normal-owner',
-                                         'automaticDrain': False})
+            self.report['events'].append({'event': 'baseline-running-idle-before-native-update',
+                                         'chatStopAndHeldInputKept': True})
         blocker = module(a.state_owner / 'tests/fixtures/consumer_launchd_install.py')
         with blocker.blocked_pypi(self.report):
             self.phase = 'native-setup-choice'
@@ -321,11 +417,6 @@ class Journey:
             self.created_installation = True
             self.click(name)
             self.phase = 'native-installation'
-            if a.case == 'legacy':
-                name, migrated = self.wait_button(['Start Amplifier'])
-                self.capture('02-migrated-stopped', self.window('activate'))
-                self.click(name)
-                self.phase = 'native-explicit-start'
             name, installed = self.wait_button(['Enable secure connection', 'Open Amplifier'])
             self.capture('03-installed', self.window('activate'))
             # This performs the native trust action, not an injected trust file.
@@ -357,18 +448,22 @@ class Journey:
             self.report['events'].append({'event': 'setup-finished-after-open-amplifier'})
             self.report['nativeUI'] = True
             self.phase = 'real-installed-model-reply'
+            if a.case == 'fresh':
+                initialized = self.state('initialize', nonce='AMPLIFIER-SEED-' + uuid.uuid4().hex.upper())
+                self.report['freshInitialization'] = {'sessionId': initialized['chat']['sessionId'],
+                    'terminal': initialized['chat']['terminal'], 'model': initialized['chat']['model']}
             nonce = 'AMPLIFIER-UI-' + uuid.uuid4().hex.upper()
             model = self.state('chat', nonce=nonce)
             proof = check_model(model, nonce)
             self.report['realModel'] = True
             self.report['model'] = {key: proof[key] for key in ('inference', 'endpoint', 'terminal',
-                                    'providerRequestCount', 'completedGenerations', 'sessionId', 'inputId', 'assistantText')}
+                                    'provider', 'model', 'providerRequestCount', 'completedGenerations',
+                                    'sessionId', 'inputId', 'generationId', 'nonce', 'assistantText')}
 
     def finish(self):
         cleanup = {'ok': True, 'installationAttempted': self.created_installation}
         try:
-            # End only the exact app this fixture opened before asking the
-            # canonical state owner to remove this job's installation.
+            # End only the exact Setup app this fixture opened.
             if self.setup_started:
                 window = self.window()
                 if window.get('pid'):
@@ -384,16 +479,58 @@ class Journey:
                         time.sleep(.25)
                     else:
                         raise RuntimeError('Owned Setup process has not stopped')
-            if self.created_installation:
-                cleanup = self.state('cleanup')
-                require(all(cleanup.get(key) is True for key in ('serviceAbsent', 'registrationAbsent', 'ownedDataRemoved')),
-                        'Exact installed resource cleanup is not confirmed')
             cleanup['setupProcessAbsent'] = not self.setup_started or not self.window().get('pid')
             require(cleanup['setupProcessAbsent'], 'Setup process cleanup was not confirmed')
         except Exception as error:
-            cleanup = {'ok': False, 'errorType': type(error).__name__, 'message': 'Inspect private cleanup output; do not retry blindly'}
-        self.connection.unlink(missing_ok=True)
+            cleanup.update(ok=False, setupErrorType=type(error).__name__)
+        if self.created_installation:
+            try:
+                ledger_path = self.private / 'consumer-macos-ui-state.json'
+                ledger = json.loads(owned_file(ledger_path)) if ledger_path.exists() else {}
+                if ledger.get('baseline'):
+                    chat = self.state('cleanup')
+                    require(chat.get('archived') is True, 'Owned chat archive was not confirmed')
+                    cleanup['chat'] = {'archived': True, 'sessionId': chat['sessionId']}
+                else:
+                    cleanup['chat'] = {'initialized': False,
+                        'partialState': 'Any partial private state remains within the disposable job account'}
+            except Exception as error:
+                cleanup.update(ok=False, chatErrorType=type(error).__name__)
+            try:
+                registration = Path.home() / REGISTRATION
+                if registration.exists():
+                    runtime = installed_runtime(Path.home())
+                    require(sha(registration) == runtime['registrationSha256'],
+                            'The service changed before normal uninstall')
+                    self.run([runtime['launcher'], '--data-dir', runtime['home'], 'service', 'uninstall'])
+                domain = f'gui/{os.getuid()}'
+                self.run(['launchctl', 'print', domain])
+                cleanup['registrationAbsent'] = not registration.exists()
+                cleanup['serviceAbsent'] = self.run(['launchctl', 'print',
+                    domain + '/com.microsoft.amplifier-unified'], check=False).returncode != 0
+                require(cleanup['registrationAbsent'] and cleanup['serviceAbsent'],
+                        'Exact owned service removal was not confirmed')
+            except Exception as error:
+                cleanup.update(ok=False, serviceErrorType=type(error).__name__)
+        try:
+            self.connection.unlink(missing_ok=True)
+        except OSError as error:
+            cleanup.update(ok=False, connectionErrorType=type(error).__name__)
         cleanup['connectionFileRemoved'] = not self.connection.exists()
+        # The job's disposable account owns remaining app data, browser state
+        # and native trust. This is deliberately not a full-uninstaller claim.
+        cleanup['remainingResources'] = {'owner': 'GitHub-hosted disposable runner lifecycle',
+            'applicationDataRemoved': False, 'nativeTrustRemovalObserved': False,
+            'browserCleanupObserved': False, 'disposalObservedByThisProcess': False}
+        if cleanup['ok'] and not self.report.get('error'):
+            try:
+                require(self.private.resolve() == self.private
+                        and self.private.parent == Path.home() / 'Library/Caches/AmplifierSetupUI',
+                        'The owned private fixture folder changed')
+                shutil.rmtree(self.private)
+            except (OSError, ValueError) as error:
+                cleanup.update(ok=False, privateFilesErrorType=type(error).__name__)
+        cleanup['privateFixtureFilesRemoved'] = not self.private.exists()
         self.report['cleanup'] = cleanup
         self.report['ok'] = (self.report['nativeUI'] and self.report['realModel']
                              and self.report.get('hostsFileFixtureRemoved') is True

@@ -83,6 +83,8 @@ jobs:
           name: amplifier-unified-host-setup-${{ inputs.target }}
           path: candidate
       - name: Check the qualification fixture
+        env:
+          QUALIFICATION_STATE_OWNER: ${{ github.workspace }}/state-owner
         run: python3 -m unittest discover -s scripts -p 'test_host_setup_ui.py'
       - name: Use signed Setup, then check a real installed chat
         env:
