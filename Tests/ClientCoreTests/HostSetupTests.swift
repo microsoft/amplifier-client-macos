@@ -135,4 +135,67 @@ final class HostSetupTests: XCTestCase {
             "canStart": true, "operation": NSNull()]), destination: destination))
     }
 
+    func testReopenedOperationNeedsItsHandleNotANewSelection() throws {
+        for state in ["prepared", "waiting", "unknown", "failed", "rolled-back"] {
+            var value = try XCTUnwrap(JSONSerialization.jsonObject(with: pending()) as? [String: Any])
+            value["kind"] = "script"; value["status"] = state; value["ok"] = state != "failed"
+            value["canActivate"] = ["prepared", "waiting"].contains(state)
+            value["message"] = "Original operation message"
+            if state == "waiting" { value["service"] = ["state": "running", "ready": false] }
+            let data = try JSONSerialization.data(withJSONObject: value)
+            let found = try HostSetupDiscovery(data: data, destination: destination)
+            let result = try HostSetupResult(data: data, destination: destination)
+            XCTAssertNil(found.selection); XCTAssertEqual(found.operation, result.operation)
+            XCTAssertEqual(found.message, "Original operation message")
+            XCTAssertEqual(found.ok, state != "failed"); XCTAssertFalse(result.ready)
+        }
+    }
+
+    func testMigratedOperationReadyUsesActualHealthNotOriginalStartIntent() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
+        value["kind"] = "script"; value["status"] = "ready"; value["operation"] = operation()
+        value["service"] = ["requested": false, "registered": true, "ready": true]
+        let found = try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: destination)
+        XCTAssertNil(found.selection); XCTAssertTrue(try XCTUnwrap(found.installed).ready)
+        value["service"] = ["requested": false, "registered": true, "ready": false]
+        XCTAssertThrowsError(try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: destination))
+    }
+
+    func testOnlyCompletedConsumerDiscoveryCanBindAnotherInstallationRoot() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
+        value["kind"] = "consumer"; value["status"] = "ready"
+        value["selection"] = ["schemaVersion": 1, "identity": String(repeating: "e", count: 64)]
+        let defaultDestination = URL(fileURLWithPath: "/private/other-default")
+        let data = try JSONSerialization.data(withJSONObject: value)
+        let found = try HostSetupDiscovery(data: data, destination: defaultDestination)
+        XCTAssertEqual(found.installed?.root, destination.path)
+        XCTAssertTrue(try XCTUnwrap(found.installed).ready)
+        XCTAssertThrowsError(try HostSetupResult(data: data, destination: defaultDestination))
+        for kind in ["fresh", "script"] {
+            value["kind"] = kind
+            XCTAssertThrowsError(try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: defaultDestination))
+        }
+        value["kind"] = "consumer"; value["operation"] = operation()
+        XCTAssertThrowsError(try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: defaultDestination))
+        value.removeValue(forKey: "operation"); value["launcher"] = "/private/unrelated/bin/amplifier-unified"
+        XCTAssertThrowsError(try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: defaultDestination))
+    }
+
+    func testExistingHTTPSOriginIsPreservedWithoutAcceptingAURLWithOtherEffects() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
+        let fingerprint = Array(repeating: "DD", count: 32).joined(separator: ":")
+        for origin in ["https://host.example:9443", "https://host.example", "https://127.0.0.1:8941", "https://[::1]:8941"] {
+            value["network"] = ["origin": origin, "caFingerprint": fingerprint]
+            let result = try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination)
+            XCTAssertEqual(result.network?.origin, origin); XCTAssertTrue(result.ready)
+            XCTAssertNotNil(result.network?.hostname)
+        }
+        for origin in ["http://localhost:8941", "https://user@host.example:9443", "https://host.example/path",
+                       "https://host.example?secret=x", "https://host.example#fragment", "https://host.example:0",
+                       "https://host.example:65536", "https://host%2eexample:9443", " https://host.example:9443"] {
+            value["network"] = ["origin": origin, "caFingerprint": fingerprint]
+            XCTAssertThrowsError(try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination), origin)
+        }
+    }
+
 }

@@ -26,6 +26,11 @@ separately from its installation root. Local certificate material comes only
 from that bound home, including after existing-home adoption; missing bindings
 or material fail without guessing `root/app`. Root/launcher identity,
 certificate fingerprint and canonical constrained-offer validation still apply.
+A completed consumer installation can be discovered outside the default
+destination; its verified root binds the launcher and certificate operation.
+Fresh and script-update operation handles remain bound to the selected destination.
+An existing HTTPS origin is retained exactly, and leaf verification uses that
+hostname. This does not create a new address or permit an unqualified trust import.
 
 Transient certificate helpers use a dedicated POSIX process group. The native
 runner retains its direct child until all group signals finish, preventing PID
@@ -256,6 +261,10 @@ When Unified confirms the migrated installation is stopped and returns
 `canStart`, **Start Amplifier** sends that same operation handle to the canonical
 start action. The window clears the permission before sending; a lost response
 offers observation, never another start based on the earlier result.
+Reopened operations need their durable handle, not another discovery selection.
+Failed operation replies retain that handle and message even when the helper
+exits unsuccessfully. The original startup request is intent; readiness still
+requires actual registered, healthy service evidence.
 Closing during preparation or activation retires native callbacks without
 signalling the helper. The standalone app then quits; reopening discovers the
 durable operation, including a preparation that finished without a subsequent

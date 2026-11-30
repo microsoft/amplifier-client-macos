@@ -172,6 +172,7 @@ import ClientCore
         if status == "unknown" { heading.stringValue = "Check update progress" }
         if status == "failed" { heading.stringValue = "Update needs attention" }
         if status == "installed" { heading.stringValue = "Amplifier is installed" }
+        if status == "rolled-back" { heading.stringValue = "Previous installation restored" }
         detail.stringValue = message ?? (canActivate
             ? "Your chats are kept. Continue when the existing Amplifier is ready to switch."
             : "Your chats and settings stay in place. Checking the original update does not start it again.")

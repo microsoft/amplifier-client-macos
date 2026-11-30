@@ -170,6 +170,29 @@ nwXbwqMJqs/neQHc
         XCTAssertEqual(imports, 1)
         XCTAssertEqual(material.installationRoot, installation.path)
         XCTAssertEqual(material.ca, rootPEM); XCTAssertEqual(material.leaf, leaf)
+        // Discovery may find a completed consumer installation at a custom
+        // location and retain an HTTPS address other than localhost.
+        var existing = response
+        existing["kind"] = "consumer"; existing["status"] = "ready"
+        existing["network"] = ["origin": "https://host.example:9443", "caFingerprint": fingerprint]
+        let found = try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: existing),
+            destination: base.appendingPathComponent("unused-default"))
+        let existingResult = try XCTUnwrap(found.installed)
+        let existingMaterial = try HostSetupRunner.localBrowserMaterial(existingResult)
+        XCTAssertEqual(existingMaterial.installationRoot, installation.path)
+        XCTAssertEqual(existingMaterial.origin, "https://host.example:9443")
+        XCTAssertEqual(try HostSetupRunner.launcherForOpen(existingResult), installation.appendingPathComponent("bin/amplifier-unified"))
+        XCTAssertThrowsError(try HostSetupRunner.localBrowserMaterial(existingResult,
+            expectedDestination: base.appendingPathComponent("unused-default")))
+        try HostSetupRunner.localBrowserOperation(existingMaterial, retrySettled: false, base: base.appendingPathComponent("existing-trust"),
+            verify: { file, hostname in
+                XCTAssertEqual(hostname, "host.example"); XCTAssertEqual(try Data(contentsOf: file), leaf); return true
+            }, validate: { _ in XCTFail("Existing verified trust must not import again"); throw HostSetupError.invalidPackage },
+            attempt: { _ in XCTFail("Existing verified trust must not import again") })
+        XCTAssertThrowsError(try HostSetupRunner.localBrowserOperation(existingMaterial, retrySettled: false,
+            base: base.appendingPathComponent("unverified-existing-trust"), verify: { _, _ in false },
+            validate: { _ in XCTFail("An unrelated origin must not acquire the constrained installation trust"); throw HostSetupError.invalidPackage },
+            attempt: { _ in XCTFail("An unverified origin must not import a CA") }))
         // Already compatible trust needs no consumer identity or new import.
         try FileManager.default.removeItem(at: identityPath)
         try HostSetupRunner.localBrowserOperation(material, retrySettled: false, base: operations,

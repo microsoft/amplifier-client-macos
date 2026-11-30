@@ -84,6 +84,7 @@ private func normalizedSetupPath(_ path: String) -> Bool {
 public struct HostSetupDiscovery {
     public enum Kind: String { case fresh, script, consumer, blocked }
     public let kind: Kind
+    public let ok: Bool
     /// Opaque backend selection: round-trip the complete object, not a native
     /// reconstruction of installation identity or filesystem paths.
     public let selection: Data?
@@ -109,8 +110,10 @@ public struct HostSetupDiscovery {
         guard data.count <= 1_048_576,
               let fields = try? JSONDecoder().decode(Fields.self, from: data),
               let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              fields.schemaVersion == 1, fields.ok, let kind = Kind(rawValue: fields.kind),
-              fields.root == destination.path else { throw HostSetupError.invalidPackage }
+              fields.schemaVersion == 1, let kind = Kind(rawValue: fields.kind),
+              normalizedSetupPath(fields.root),
+              fields.root == destination.path || (kind == .consumer && fields.operation == nil)
+        else { throw HostSetupError.invalidPackage }
         let status = fields.status
         let selection: Data?
         if let object = value["selection"] as? [String: Any] {
@@ -119,10 +122,13 @@ public struct HostSetupDiscovery {
             guard value["selection"] == nil || value["selection"] is NSNull else { throw HostSetupError.invalidPackage }
             selection = nil
         }
-        guard ![.script, .fresh].contains(kind) || selection != nil else { throw HostSetupError.invalidPackage }
         let operation = fields.operation
         if let operation {
             guard operation.valid, operation.root == destination.path else { throw HostSetupError.invalidPackage }
+        }
+        guard fields.ok || (operation != nil && status == "failed"),
+              operation != nil || ![.script, .fresh].contains(kind) || selection != nil else {
+            throw HostSetupError.invalidPackage
         }
         let canActivate = fields.canActivate ?? false
         let canStart = fields.canStart ?? false
@@ -132,14 +138,16 @@ public struct HostSetupDiscovery {
         guard !canStart || (operation != nil && status == "installed" && !canActivate) else {
             throw HostSetupError.invalidPackage
         }
-        self.kind = kind; self.selection = selection; self.operation = operation
+        self.kind = kind; self.ok = fields.ok; self.selection = selection; self.operation = operation
         self.status = status; self.message = fields.message
         self.canActivate = canActivate
         self.canStart = canStart
         // Only the authenticated ready result enters browser/trust setup.
-        self.installed = kind == .consumer && status == "ready"
-            ? try HostSetupResult(data: data, destination: destination) : nil
-        if status == "ready", kind == .consumer, installed?.ready != true { throw HostSetupError.invalidPackage }
+        // A discovered completed consumer installation may live somewhere other
+        // than the default destination. Its verified launcher owns that root.
+        self.installed = (kind == .consumer || operation != nil) && status == "ready"
+            ? try HostSetupResult(data: data, destination: URL(fileURLWithPath: fields.root)) : nil
+        if status == "ready", installed?.ready != true { throw HostSetupError.invalidPackage }
     }
 }
 
@@ -158,7 +166,7 @@ public struct HostSetupResult: Decodable {
     public let canActivate: Bool?
     public let canStart: Bool?
     public struct Service: Decodable {
-        public let requested: Bool
+        public let requested: Bool?
         public let registered: Bool?
         public let ready: Bool
         public let reason: String?
@@ -167,11 +175,23 @@ public struct HostSetupResult: Decodable {
     public struct Network: Decodable {
         public let origin: String
         public let caFingerprint: String
+        /// The existing installation's exact HTTPS origin, not a new address or
+        /// a request to change its certificates, port or server configuration.
+        public var hostname: String? {
+            guard let url = URLComponents(string: origin), url.scheme == "https",
+                  let host = url.host, !host.isEmpty,
+                  url.percentEncodedHost == host,
+                  host.range(of: #"^[A-Za-z0-9.\-:\[\]]+$"#, options: .regularExpression) != nil,
+                  url.port == nil || (1...65535).contains(url.port!),
+                  url.user == nil, url.password == nil, url.path.isEmpty,
+                  url.query == nil, url.fragment == nil, url.url?.absoluteString == origin else { return nil }
+            return host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+        }
     }
     public init(data: Data, destination: URL) throws {
         guard data.count <= 1_048_576, let result = try? JSONDecoder().decode(Self.self, from: data),
               result.schemaVersion == 1,
-              ["prepared", "ready", "waiting", "unknown", "failed", "installed", "current", "observed"].contains(result.status)
+              ["prepared", "ready", "waiting", "unknown", "failed", "installed", "current", "observed", "rolled-back"].contains(result.status)
         else { throw HostSetupError.invalidPackage }
         if let operation = result.operation {
             guard operation.valid, operation.root == destination.path,
@@ -184,7 +204,7 @@ public struct HostSetupResult: Decodable {
                                          result.service?.ready != true && result.canActivate != true) else {
             throw HostSetupError.invalidPackage
         }
-        let pending = ["prepared", "waiting", "unknown", "failed"].contains(result.status) ||
+        let pending = ["prepared", "waiting", "unknown", "failed", "rolled-back"].contains(result.status) ||
             (result.status == "installed" && result.operation != nil && result.service?.ready != true)
         if result.ok && pending {
             guard result.operation != nil else { throw HostSetupError.invalidPackage }
@@ -192,11 +212,10 @@ public struct HostSetupResult: Decodable {
             guard result.root == destination.path,
                   result.homeDirectory != nil,
                   result.launcher == destination.appendingPathComponent("bin/amplifier-unified").path,
-                  let network = result.network, let url = URLComponents(string: network.origin),
-                  url.scheme == "https", url.host == "localhost", let port = url.port, (1...65535).contains(port),
-                  url.user == nil, url.password == nil, url.path.isEmpty, url.query == nil, url.fragment == nil,
+                  let network = result.network, network.hostname != nil,
                   network.caFingerprint.range(of: #"^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$"#, options: .regularExpression) != nil,
-                  result.service?.requested == false || (result.service?.registered == true && result.service?.ready == true)
+                  (result.status == "installed" && result.service?.requested == false) ||
+                    (result.service?.registered == true && result.service?.ready == true)
             else { throw HostSetupError.invalidPackage }
         }
         self = result
@@ -210,7 +229,7 @@ public struct HostSetupResult: Decodable {
         return url
     }
     public var ready: Bool {
-        !["prepared", "waiting", "unknown", "failed"].contains(status) &&
-            ok && service?.requested == true && service?.registered == true && service?.ready == true
+        !["prepared", "waiting", "unknown", "failed", "rolled-back"].contains(status) &&
+            ok && service?.registered == true && service?.ready == true
     }
 }

@@ -108,6 +108,33 @@ final class HostSetupAdmissionTests: XCTestCase {
         let stopped = try HostSetupResult(data: fixture.result("installed", canStart: true), destination: fixture.root)
         XCTAssertTrue(try session.start(XCTUnwrap(stopped.operation)).ready)
     }
+    func testFailedOperationCanBeReopenedOnTheOwnersNonzeroExit() throws {
+        let fixture = try fixture()
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            XCTAssertTrue(["discover", "observe"].contains(request["action"] as? String ?? ""))
+            return (1, try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "ok": false,
+                "kind": "script", "status": "failed", "root": fixture.root.path, "operation": fixture.operation,
+                "canActivate": false, "canStart": false, "message": "The original attempt failed; files were kept."]))
+        }
+        let found = try session.discover()
+        XCTAssertFalse(found.ok); XCTAssertNil(found.selection); XCTAssertFalse(found.canActivate)
+        let observed = try session.observe(XCTUnwrap(found.operation))
+        XCTAssertFalse(observed.ok); XCTAssertEqual(observed.status, "failed")
+        XCTAssertEqual(observed.message, found.message)
+    }
+    func testOwnerValidationFailureKeepsItsUsefulMessage() throws {
+        let fixture = try fixture()
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            return (1, try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "ok": false,
+                "status": "setup-failed", "message": "Check the existing installation's secure connection."]))
+        }
+        XCTAssertThrowsError(try session.discover()) { error in
+            XCTAssertEqual(error.localizedDescription, "Check the existing installation's secure connection.")
+        }
+    }
     @MainActor private func controls(_ controller: HostSetupWindow) throws -> (NSWindow, NSButton, NSButton, NSStackView) {
         let window = try XCTUnwrap(controller.window)
         let stack = try XCTUnwrap(window.contentView?.subviews.compactMap { $0 as? NSStackView }.first)
@@ -329,7 +356,7 @@ private final class SetupFixture: @unchecked Sendable {
                    includeOperation: Bool = false, canActivate: Bool = false, canStart: Bool = false) throws -> Data {
         var value: [String: Any] = ["schemaVersion": 1, "ok": true, "kind": kind, "status": status, "root": root.path,
             "selection": ["script", "fresh"].contains(kind) ? selection : NSNull(), "canActivate": canActivate, "canStart": canStart]
-        if includeOperation { value["operation"] = operation }
+        if includeOperation { value["operation"] = operation; value.removeValue(forKey: "selection") }
         if status == "ready" { value.merge(ready()) { _, new in new } }
         return try JSONSerialization.data(withJSONObject: value)
     }

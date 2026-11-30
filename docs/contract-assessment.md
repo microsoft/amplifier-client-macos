@@ -11,15 +11,18 @@ retain their updater. Unknown results do not permit another adoption, Stop
 clearing or input replay. A confirmed stopped migration can offer an explicit
 **Start Amplifier** action bound to the same operation.
 
-Focused native Swift checks on Apple silicon passed 39 tests covering opaque
+Focused native Swift checks on Apple silicon passed 45 tests covering opaque
 selection round-trips, operation identity, explicit activation/start, lost
 responses, window closure, stopped/unsupported installs, recovery and the
-existing browser-trust boundary. Completed polling commands remove their
-temporary requests and logs. These use synthetic backend replies and isolated
-files; they do not establish actual script-install adoption, OS trust prompts,
-signed distribution or a complete installed journey. Waiting still displays the
-canonical owner's instruction; these checks do not claim automatic old-host
-draining.
+existing browser-trust boundary. They include custom consumer locations,
+preserved HTTPS origins, reopened operations and failed helper replies.
+Completed polling commands remove their temporary requests and logs. A separate
+decoder check replays 11 responses emitted by the actual backend tests; the
+public regression fixture replaces only their temporary path prefix. These
+checks use isolated files and test replies; they do not establish actual
+script-install adoption, OS trust prompts, signed distribution or a complete
+installed journey. Waiting follows the canonical owner's instruction and
+permissions; service handover requires its separate native acceptance.
 
 ## Existing-host recovery candidate (2026-11-30)
 

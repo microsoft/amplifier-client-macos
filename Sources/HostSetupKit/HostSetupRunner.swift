@@ -154,6 +154,12 @@ public enum HostSetupRunner {
         private var stage: URL?
         private var payload: HostPayload?
         private var attemptedPreparation = false
+        private struct CommandFailure: Decodable {
+            let schemaVersion: Int
+            let ok: Bool
+            let status: String
+            let message: String
+        }
 
         public convenience init() { self.init(destination: HostSetupRunner.destination, support: HostSetupRunner.support) }
         init(destination: URL, support: URL?,
@@ -215,17 +221,22 @@ public enum HostSetupRunner {
             guard let last = String(data: output.1, encoding: .utf8)?.split(separator: "\n").last else {
                 throw HostSetupError.incomplete("The update has not confirmed its result. Check progress to see what happened.")
             }
-            return (output.0, Data(last.utf8))
+            let data = Data(last.utf8)
+            if output.0 != 0,
+               let failure = try? JSONDecoder().decode(CommandFailure.self, from: data),
+               failure.schemaVersion == 1, !failure.ok, failure.status == "setup-failed" {
+                throw HostSetupError.incomplete(failure.message)
+            }
+            return (output.0, data)
         }
         public func discover() throws -> HostSetupDiscovery {
             lock.lock(); defer { lock.unlock() }
             let (_, stage) = try preparePayload()
             let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "action": "discover", "destination": root.path])
             let output = try call(request, stage: stage)
-            guard output.0 == 0 else {
-                throw HostSetupError.incomplete("Amplifier’s existing installation could not be checked. Its chats and settings are kept.")
-            }
-            return try HostSetupDiscovery(data: output.1, destination: root)
+            let found = try HostSetupDiscovery(data: output.1, destination: root)
+            guard output.0 == 0 || !found.ok else { throw HostSetupError.invalidPackage }
+            return found
         }
         public func prepare(_ discovery: HostSetupDiscovery) throws -> HostSetupResult {
             lock.lock(); defer { lock.unlock() }
@@ -277,7 +288,7 @@ public enum HostSetupRunner {
             guard try runTransient(URL(fileURLWithPath: "/usr/bin/security"),
                 browserTrustArguments(certificate: publicRoot),
                 directory: stage, pidFile: stage.appendingPathComponent("active.pid")).0 == 0,
-                  try verify(stage.appendingPathComponent("server.pem"), "localhost") else {
+                  try verify(stage.appendingPathComponent("server.pem"), material.hostname) else {
                 throw HostSetupError.incomplete("Browser access was not confirmed.")
             }
         }
@@ -288,12 +299,14 @@ public enum HostSetupRunner {
         let ca: Data
         let leaf: Data
         let origin: String
+        let hostname: String
     }
-    static func localBrowserMaterial(_ result: HostSetupResult, expectedDestination: URL = destination) throws -> LocalBrowserMaterial {
+    static func localBrowserMaterial(_ result: HostSetupResult, expectedDestination: URL? = nil) throws -> LocalBrowserMaterial {
         guard result.ready, let savedRoot = result.root, let network = result.network,
-              savedRoot == expectedDestination.resolvingSymlinksInPath().path,
-              result.launcher == expectedDestination.resolvingSymlinksInPath().appendingPathComponent("bin/amplifier-unified").path,
+              let hostname = network.hostname,
+              expectedDestination == nil || savedRoot == expectedDestination!.resolvingSymlinksInPath().path,
               let home = result.homeDirectory else { throw HostSetupError.invalidPackage }
+        _ = try launcherForOpen(result)
         let root = home.appendingPathComponent("config/tls", isDirectory: true)
         let ca = try read(root.appendingPathComponent("ca.crt"), limit: 32_768)
         let leaf = try read(root.appendingPathComponent("leaf.crt"), limit: 32_768)
@@ -301,7 +314,8 @@ public enum HostSetupRunner {
               let der = Data(base64Encoded: pem.split(separator: "\n").filter { !$0.hasPrefix("-----") }.joined()),
               SHA256.hash(data: der).map({ String(format: "%02X", $0) }).joined(separator: ":") == network.caFingerprint
         else { throw HostSetupError.invalidPackage }
-        return LocalBrowserMaterial(installationRoot: savedRoot, home: home, ca: ca, leaf: leaf, origin: network.origin)
+        return LocalBrowserMaterial(installationRoot: savedRoot, home: home, ca: ca, leaf: leaf,
+                                    origin: network.origin, hostname: hostname)
     }
     static func localBrowserOperation(_ material: LocalBrowserMaterial, retrySettled: Bool,
                                       base: URL = TrustOperation.base,
@@ -309,7 +323,7 @@ public enum HostSetupRunner {
                                       validate: (Data) throws -> Connection = { try connection($0) },
                                       attempt: (URL) throws -> Void) throws {
         let operation = try TrustOperation(key: "local:" + material.installationRoot,
-                                           hostname: "localhost", certificate: material.leaf, base: base)
+                                           hostname: material.hostname, certificate: material.leaf, base: base)
         try operation.perform(retrySettled: retrySettled, verify: verify, admitAttempt: {
             // Existing browser-compatible trust is read above without changing
             // it. Every NEW import still requires the canonical constrained offer.
@@ -331,7 +345,7 @@ public enum HostSetupRunner {
               let name = saved["stableName"] as? String,
               name == "amplifier-" + installationID + ".local",
               let port = saved["port"] as? Int, (1...65535).contains(port),
-              localOrigin == "https://localhost:\(port)",
+              ["https://localhost:\(port)", "https://\(name):\(port)"].contains(localOrigin),
               let rootPEM = String(data: ca, encoding: .ascii), let leafPEM = String(data: leaf, encoding: .ascii)
         else { throw HostSetupError.invalidPackage }
         let origin = "https://\(name):\(port)"
@@ -343,12 +357,18 @@ public enum HostSetupRunner {
         guard preview.ok, preview.origin == origin, preview.trust == "not_requested" else { throw HostSetupError.invalidPackage }
     }
     public static func open(_ result: HostSetupResult) throws {
-        guard result.ready, let launcher = result.launcher,
-              launcher == destination.resolvingSymlinksInPath().appendingPathComponent("bin/amplifier-unified").path else { throw HostSetupError.invalidPackage }
-        let process = Process(); process.executableURL = URL(fileURLWithPath: launcher)
+        let process = Process(); process.executableURL = try launcherForOpen(result)
         process.arguments = ["open"]
         process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         try process.run() // Existing owner-browser entry owns the sign-in handoff.
+    }
+    static func launcherForOpen(_ result: HostSetupResult) throws -> URL {
+        guard result.ready, let root = result.root, root.hasPrefix("/"), root != "/", !root.utf8.contains(0),
+              URL(fileURLWithPath: root).standardizedFileURL.path == root,
+              let launcher = result.launcher,
+              launcher == URL(fileURLWithPath: root).appendingPathComponent("bin/amplifier-unified").path
+        else { throw HostSetupError.invalidPackage }
+        return URL(fileURLWithPath: launcher)
     }
     /// Inspect or confirm a public connection file with the included host's
     /// canonical validator. No host is installed or started by this helper.
