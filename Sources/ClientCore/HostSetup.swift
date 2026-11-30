@@ -174,18 +174,39 @@ public struct HostSetupResult: Decodable {
     }
     public struct Network: Decodable {
         public let origin: String
-        public let caFingerprint: String
-        /// The existing installation's exact HTTPS origin, not a new address or
-        /// a request to change its certificates, port or server configuration.
+        public let mode: String?
+        public let caFingerprint: String?
+        public let caCertificate: String?
+        /// Only the canonical setup owner can explicitly retain an existing
+        /// loopback HTTP connection. This never selects HTTP for a new host.
+        public var retainsLoopbackHTTP: Bool {
+            mode == "retained-loopback-http" && hostname != nil
+        }
+        /// The installation's exact origin, not permission to change its
+        /// address, certificates, port or server configuration.
         public var hostname: String? {
-            guard let url = URLComponents(string: origin), url.scheme == "https",
+            guard let url = URLComponents(string: origin),
                   let host = url.host, !host.isEmpty,
                   url.percentEncodedHost == host,
                   host.range(of: #"^[A-Za-z0-9.\-:\[\]]+$"#, options: .regularExpression) != nil,
                   url.port == nil || (1...65535).contains(url.port!),
                   url.user == nil, url.password == nil, url.path.isEmpty,
                   url.query == nil, url.fragment == nil, url.url?.absoluteString == origin else { return nil }
-            return host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+            let name = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+            if mode == "retained-loopback-http" {
+                let octets = name.split(separator: ".", omittingEmptySubsequences: false)
+                let ipv4Loopback = octets.count == 4 && octets.first == "127" && octets.allSatisfy {
+                    guard let number = Int($0), (0...255).contains(number) else { return false }
+                    return String(number) == String($0)
+                }
+                guard url.scheme == "http", url.port != nil, caFingerprint == nil, caCertificate == nil,
+                      name == "::1" || ipv4Loopback else { return nil }
+            } else {
+                guard mode == nil, url.scheme == "https",
+                      caFingerprint?.range(of: #"^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$"#,
+                                           options: .regularExpression) != nil else { return nil }
+            }
+            return name
         }
     }
     public init(data: Data, destination: URL) throws {
@@ -213,7 +234,6 @@ public struct HostSetupResult: Decodable {
                   result.homeDirectory != nil,
                   result.launcher == destination.appendingPathComponent("bin/amplifier-unified").path,
                   let network = result.network, network.hostname != nil,
-                  network.caFingerprint.range(of: #"^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$"#, options: .regularExpression) != nil,
                   (result.status == "installed" && result.service?.requested == false) ||
                     (result.service?.registered == true && result.service?.ready == true)
             else { throw HostSetupError.invalidPackage }

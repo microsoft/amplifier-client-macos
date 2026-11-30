@@ -2,6 +2,15 @@
 
 ## Consumer migration candidate (2026-11-30)
 
+The retained local-HTTP addition consumes the explicit
+`network.mode: retained-loopback-http` reply from Unified's setup owner, with a
+numeric loopback origin and port and absent/null CA fields. It preserves an
+existing script or adopted consumer connection without requesting certificate
+trust. HTTPS replies keep their existing shape and checks; fresh setup remains
+HTTPS. The hosted legacy journey now tests the untouched default HTTP script
+installation. Source checks, signed native compilation and actual installer
+interaction remain separate evidence.
+
 Standalone Setup now uses Unified's structured discovery and durable operations
 from `efac24a06` for recognized script installations and fresh installs. It keeps
 the installation's data roots and identity, follows the backend's explicit

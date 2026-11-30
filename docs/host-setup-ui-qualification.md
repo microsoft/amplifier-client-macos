@@ -24,10 +24,9 @@ configuration, tokens, operation logs or helper exceptions. Only the finite
 result and Setup-window screenshots are uploaded.
 
 The old install script runs normally in the runner account, before blocking
-standard PyPI hosts. Before seeding a chat, the fixture uses the installed CLI
-to stop the service, confirms its stopped state, runs `setup-tls default`, and
-starts it with verified HTTPS health. It creates only missing session storage
-at the generated service's recorded path; it imports no certificate trust.
+standard PyPI hosts. Before seeding a chat, the fixture observes the installed
+CLI's local HTTP health. It leaves the script's connection, service and folders
+unchanged: no TLS setup, restart, certificate import or preparatory repair.
 Unified's fixture then creates a real synthetic chat reply, held
 input, model selection and Stop state through their owners. The seeded service
 stays running and idle while **Update Amplifier** asks its normal owner to pause
@@ -37,8 +36,10 @@ separate focused coverage. Setup uses the real HOME and normal LaunchAgent paths
 there is no alternate-home simulation or mutation of a kept Mac.
 
 The native fixture activates the exact Setup executable, clicks **Set up on this
-Mac** or **Update Amplifier**, captures the actual window, then uses **Enable
-secure connection** and **Open Amplifier**. A helper does not start the service
+Mac** or **Update Amplifier**, captures the actual window, then uses **Open
+Amplifier**. Fresh setup requires **Enable secure connection** first. The old
+script case must retain loopback HTTP and go directly to **Open Amplifier**;
+certificate approval there is a failure, not a workaround. A helper does not start the service
 behind the UI. A certificate confirmation which
 cannot complete remains a failed check; the fixture does not inject trusted
 certificates or bypass a password prompt. A backend-only setup call, launcher

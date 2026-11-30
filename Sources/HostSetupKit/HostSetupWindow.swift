@@ -31,7 +31,7 @@ import ClientCore
     private var attemptedPreparation = false
     private var result: HostSetupResult?
     private var busy = false
-    private var trusted = false
+    private var readyToOpen = false
     private var retryTrust = false
     private var remoteConnection: HostConnectionWindow?
 
@@ -154,9 +154,20 @@ import ClientCore
     private func presentReady(_ value: HostSetupResult) {
         poll?.cancel(); poll = nil; operation = nil; canActivate = false; canStart = false
         result = value
+        if value.network?.retainsLoopbackHTTP == true {
+            presentConnectionReady()
+            return
+        }
         heading.stringValue = "Connect securely"
         detail.stringValue = "Allow this Mac to recognize its Amplifier connection. macOS may ask you to confirm. This lets the app and your browser open Amplifier securely."
         primary.isHidden = false; primary.title = "Enable secure connection"
+    }
+    private func presentConnectionReady() {
+        readyToOpen = true; heading.stringValue = "Amplifier is ready"
+        detail.stringValue = browserOnly
+            ? "Open Amplifier in your browser. Your chats and settings are ready."
+            : "Continue to connect this app. Your browser will ask you to approve the connection."
+        primary.isHidden = false; primary.title = browserOnly ? "Open Amplifier" : "Continue"
     }
     private func uncertain(_ message: String) {
         canActivate = false; canStart = false
@@ -276,7 +287,7 @@ import ClientCore
             }
             return
         }
-        if let result, trusted {
+        if let result, readyToOpen {
             if browserOnly {
                 do { try HostSetupRunner.open(result); close(); connect(result.network?.origin) }
                 catch { detail.stringValue = error.localizedDescription }
@@ -291,11 +302,7 @@ import ClientCore
                 do {
                     try await Task.detached { try allowBrowser(result, retry) }.value
                     guard let self, self.current(captured) else { return }
-                    self.settled(); self.trusted = true; self.heading.stringValue = "Amplifier is ready"
-                    self.detail.stringValue = self.browserOnly
-                        ? "Open Amplifier in your browser. Your chats and settings are ready."
-                        : "Continue to connect this app. Your browser will ask you to approve the connection."
-                    self.primary.title = self.browserOnly ? "Open Amplifier" : "Continue"
+                    self.settled(); self.presentConnectionReady()
                 } catch {
                     guard let self, self.current(captured) else { return }; self.settled()
                     self.detail.stringValue = error.localizedDescription

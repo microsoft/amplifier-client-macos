@@ -32,6 +32,15 @@ Fresh and script-update operation handles remain bound to the selected destinati
 An existing HTTPS origin is retained exactly, and leaf verification uses that
 hostname. This does not create a new address or permit an unqualified trust import.
 
+An existing local HTTP installation can retain its connection only when Unified
+explicitly returns `network.mode: retained-loopback-http`, a numeric loopback HTTP
+origin with its retained port, and no CA fields. The ready screen then offers
+**Open Amplifier** without certificate work or a secure-connection claim. It still
+uses the verified installed launcher and authenticated readiness. Missing or
+unknown modes cannot enable HTTP; HTTPS validation and fresh HTTPS setup stay
+unchanged. This applies to the original migration and later discovery of that
+completed consumer installation. Native setup changes no network configuration.
+
 Transient certificate helpers use a dedicated POSIX process group. The native
 runner retains its direct child until all group signals finish, preventing PID
 reuse from redirecting cleanup. Host installation/service supervision stays on
