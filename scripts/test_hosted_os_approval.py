@@ -43,6 +43,29 @@ class AccountTests(unittest.TestCase):
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_only_fixed_failure_kind_and_od_numeric_error_reach_result(self):
+        for details, expected in [
+            ({'failureKind': 'api-refusal', 'errorDomain': 'com.apple.OpenDirectory', 'errorCode': 5000},
+             {'failureKind': 'api-refusal', 'errorDomain': 'com.apple.OpenDirectory', 'errorCode': 5000}),
+            ({'failureKind': 'api-refusal', 'errorDomain': 'private-sentinel', 'errorCode': 5000},
+             {'failureKind': 'api-refusal'}),
+            ({'failureKind': 'api-refusal', 'errorDomain': 'com.apple.OpenDirectory', 'errorCode': 2**50},
+             {'failureKind': 'api-refusal'}),
+            ({'failureKind': 'bridge-exception', 'errorDomain': 'com.apple.OpenDirectory', 'errorCode': 5000},
+             {'failureKind': 'bridge-exception'}),
+            ({'failureKind': {'private': 'sentinel'}, 'errorDomain': ['private-sentinel'], 'errorCode': True}, {}),
+        ]:
+            output = json.dumps({'ok': False, 'stage': 'change-account-password', **details,
+                                 'description': 'private-sentinel', 'userInfo': {'password': 'private-sentinel'}})
+            with self.subTest(details=details), patch.object(approval.subprocess, 'run',
+                    return_value=subprocess.CompletedProcess([], 0, output, 'private-stderr')):
+                with self.assertRaises(approval.ApprovalError) as caught:
+                    approval.call(approval.PASSWORD_JXA, ['set', '/private/input'])
+            result = caught.exception.public_result([])
+            self.assertEqual(result, {'operation': 'account-password-set', 'stage': 'change-account-password',
+                                     'exitCode': 0, 'progress': [], **expected})
+            self.assertNotIn('private-', json.dumps(result))
+
     def test_fixed_helper_stage_reaches_final_result_without_raw_output(self):
         import qualify_host_setup_ui as fixture
         for script, action, stage, operation in [
@@ -204,6 +227,75 @@ class WindowPrivacyTests(unittest.TestCase):
         cleanup.assert_called_once_with(journey.root)
         self.assertFalse(journey.approval_input_pending)
         self.assertTrue(journey.report['osApproval']['passwordFileRemoved'])
+
+
+@unittest.skipUnless(shutil.which('node'), 'Node checks actual password JXA control flow')
+class PasswordBridgeTests(unittest.TestCase):
+    def exercise(self, *, change='success', verify='success', action='set',
+                 domain='com.apple.OpenDirectory', code='5000'):
+        options = json.dumps({'change': change, 'verify': verify, 'action': action, 'domain': domain, 'code': code})
+        harness = r'''
+const options=OPTIONS, boxedNil={}; let changes=0, verifies=0;
+global.ObjC={import:()=>{},unwrap:value=>value,deepUnwrap:value=>value}; global.Ref=()=>[];
+global.$=function(value){return arguments.length===0?boxedNil:{stringByResolvingSymlinksInPath:value}};
+const account={account:'runner',uid:501,home:'/Users/runner',fullName:'Anka',password:'Aa1!'+'a'.repeat(56)};
+function apiError(){return {domain:options.domain,code:options.code,
+ get localizedDescription(){throw Error('private-description must not be read')},
+ get userInfo(){throw Error('private-userInfo must not be read')}}}
+function outcome(mode,error){
+ if(mode==='exception')throw Error('private-sentinel bridge message');
+ if(mode==='refusal'){error[0]=apiError();return false}
+ if(mode==='empty-error')return false;
+ return true;
+}
+const record={recordName:'runner',valuesForAttributeError:key=>({uid:['501'],home:['/Users/runner'],name:['Anka']})[key],
+ changePasswordToPasswordError:(old,password,error)=>{if(old!==boxedNil)throw Error('Expected explicit boxed nil');changes++;return outcome(options.change,error)},
+ verifyPasswordError:(password,error)=>{verifies++;return outcome(options.verify,error)}};
+Object.assign($,{
+ NSFileManager:{defaultManager:{attributesOfItemAtPathError:()=>({NSFileType:'NSFileTypeRegular',
+ NSFileOwnerAccountID:501,NSFilePosixPermissions:384,NSFileReferenceCount:1,NSFileSize:512})}},
+ NSString:{stringWithContentsOfFileEncodingError:()=>JSON.stringify(account)},
+ NSUTF8StringEncoding:4,ODNode:{nodeWithSessionNameError:()=>({recordWithRecordTypeNameAttributesError:()=>record})},
+ ODSession:{defaultSession:{}},kODRecordTypeUsers:'users',kODAttributeTypeUniqueID:'uid',
+ kODAttributeTypeNFSHomeDirectory:'home',kODAttributeTypeFullName:'name',
+ NSProcessInfo:{processInfo:{environment:{objectForKey:key=>({SUDO_USER:'runner',SUDO_UID:'501'})[key]}}},
+ NSUserName:()=> 'runner'});
+'''.replace('OPTIONS', options)
+        tail = r'''
+const result=JSON.parse(run([options.action,'/Users/runner/Library/Caches/AmplifierSetupUI/fresh-'+'a'.repeat(32)+'/os-approval-password.json']));
+console.log(JSON.stringify({result,changes,verifies}));
+'''
+        done = subprocess.run(['node', '-'], input=harness + approval.PASSWORD_JXA + tail,
+                              text=True, capture_output=True, check=True)
+        self.assertNotIn('private-', done.stdout)
+        self.assertNotIn('Aa1!', done.stdout)
+        return json.loads(done.stdout)
+
+    def test_change_uses_explicit_boxed_nil_and_verify_does_not_change_password(self):
+        changed = self.exercise()
+        self.assertTrue(changed['result']['ok'])
+        self.assertEqual((changed['changes'], changed['verifies']), (1, 1))
+        verified = self.exercise(action='verify')
+        self.assertTrue(verified['result']['ok'])
+        self.assertEqual((verified['changes'], verified['verifies']), (0, 1))
+
+    def test_api_refusal_and_bridge_exception_are_distinct_without_raw_error(self):
+        for mode, kind in [('refusal', 'api-refusal'), ('exception', 'bridge-exception')]:
+            value = self.exercise(change=mode)
+            expected = {'ok': False, 'stage': 'change-account-password', 'failureKind': kind}
+            if mode == 'refusal': expected.update(errorDomain='com.apple.OpenDirectory', errorCode=5000)
+            self.assertEqual(value['result'], expected)
+            self.assertEqual((value['changes'], value['verifies']), (1, 0))
+        value = self.exercise(verify='refusal')
+        self.assertEqual(value['result']['stage'], 'verify-account-password')
+        self.assertEqual(value['result']['failureKind'], 'api-refusal')
+
+    def test_absent_unknown_or_nonfinite_errors_do_not_escape(self):
+        for options in [{'change': 'empty-error'}, {'change': 'refusal', 'domain': 'private-domain'},
+                        {'change': 'refusal', 'code': 'not-a-number'}, {'change': 'refusal', 'code': str(2**50)}]:
+            with self.subTest(options=options):
+                self.assertEqual(self.exercise(**options)['result'],
+                    {'ok': False, 'stage': 'change-account-password', 'failureKind': 'api-refusal'})
 
 
 @unittest.skipUnless(shutil.which('node'), 'Node checks actual JXA control flow')

@@ -23,6 +23,8 @@ PASSWORD_STAGES = frozenset({'private-input', 'local-account-identity',
                             'change-account-password', 'verify-account-password'})
 UI_STAGES = frozenset({'certificate-approval-ui'})
 TRANSPORT_STAGES = frozenset({'helper-exit', 'helper-output', 'helper-timeout', 'helper-start'})
+FAILURE_KINDS = frozenset({'api-refusal', 'bridge-exception', 'validation-refusal'})
+ERROR_DOMAINS = frozenset({'com.apple.OpenDirectory'})
 PROGRESS = ('hosted-account-verified', 'security-agent-verified', 'submission-fenced',
             'owner-marker-created', 'password-file-created', 'password-set-started',
             'password-set-confirmed', 'password-verification-started', 'password-verified',
@@ -30,17 +32,26 @@ PROGRESS = ('hosted-account-verified', 'security-agent-verified', 'submission-fe
 
 
 class ApprovalError(ValueError):
-    def __init__(self, message, *, operation=None, stage=None, exit_code=None):
+    def __init__(self, message, *, operation=None, stage=None, exit_code=None,
+                 failure_kind=None, error_domain=None, error_code=None):
         super().__init__(message)
         self.operation = operation if operation in OPERATIONS else None
         allowed = PASSWORD_STAGES if self.operation in {'account-password-set', 'account-password-verify'} else UI_STAGES
         self.stage = stage if isinstance(stage, str) and stage in allowed | TRANSPORT_STAGES else None
         self.exit_code = exit_code if type(exit_code) is int and -255 <= exit_code <= 255 else None
+        self.failure_kind = failure_kind if isinstance(failure_kind, str) and failure_kind in FAILURE_KINDS else None
+        self.error_domain = error_domain if isinstance(error_domain, str) and error_domain in ERROR_DOMAINS else None
+        self.error_code = error_code if type(error_code) is int and -(2**31) <= error_code < 2**31 else None
 
     def public_result(self, progress):
         # Only fixed source-owned words and a finite process status leave here.
-        return {'operation': self.operation, 'stage': self.stage, 'exitCode': self.exit_code,
-                'progress': [step for step in PROGRESS if step in progress]}
+        result = {'operation': self.operation, 'stage': self.stage, 'exitCode': self.exit_code,
+                  'progress': [step for step in PROGRESS if step in progress]}
+        if self.failure_kind:
+            result['failureKind'] = self.failure_kind
+        if self.failure_kind == 'api-refusal' and self.error_domain and self.error_code is not None:
+            result.update(errorDomain=self.error_domain, errorCode=self.error_code)
+        return result
 
 
 def require(condition, message):
@@ -79,18 +90,32 @@ PASSWORD_JXA = r'''
 ObjC.import('Foundation'); ObjC.import('OpenDirectory');
 function run(argv) {
   let stage = 'private-input';
+  const validationRefusal = {};
+  function refuse() { throw validationRefusal; }
+  function failure(kind, errorRef) {
+    const result = {ok:false, stage:stage, failureKind:kind};
+    if (errorRef) {
+      try {
+        const error = errorRef[0], domain = ObjC.unwrap(error.domain), code = Number(error.code);
+        if (domain === 'com.apple.OpenDirectory' && Number.isInteger(code) && code >= -2147483648 && code < 2147483648) {
+          result.errorDomain = domain; result.errorCode = code;
+        }
+      } catch (_) {} // No NSError descriptions, userInfo, or bridge messages.
+    }
+    return JSON.stringify(result);
+  }
   try {
     const operation = argv[0], path = argv[1], fm = $.NSFileManager.defaultManager;
     if (!['set','verify'].includes(operation) || argv.length !== 2 ||
         !/^\/Users\/runner\/Library\/Caches\/AmplifierSetupUI\/fresh-[a-f0-9]{32}\/os-approval-password.json$/.test(path) ||
-        ObjC.unwrap($(path).stringByResolvingSymlinksInPath) !== path) throw Error('input');
+        ObjC.unwrap($(path).stringByResolvingSymlinksInPath) !== path) refuse();
     const attributes = ObjC.deepUnwrap(fm.attributesOfItemAtPathError(path, Ref()));
     if (attributes.NSFileType !== 'NSFileTypeRegular' || attributes.NSFileOwnerAccountID !== 501 ||
         attributes.NSFilePosixPermissions !== 384 || attributes.NSFileReferenceCount !== 1 ||
-        attributes.NSFileSize > 4096) throw Error('input');
+        attributes.NSFileSize > 4096) refuse();
     const input = JSON.parse(ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, Ref())));
     if (input.account !== 'runner' || input.uid !== 501 || input.home !== '/Users/runner' ||
-        !/^Aa1![a-f0-9]{56}$/.test(input.password)) throw Error('input');
+        !/^Aa1![a-f0-9]{56}$/.test(input.password)) refuse();
     stage = 'local-account-identity';
     const node = $.ODNode.nodeWithSessionNameError($.ODSession.defaultSession, '/Local/Default', Ref());
     const record = node.recordWithRecordTypeNameAttributesError($.kODRecordTypeUsers, input.account, null, Ref());
@@ -98,20 +123,23 @@ function run(argv) {
     if (ObjC.unwrap(record.recordName) !== input.account ||
         JSON.stringify(values($.kODAttributeTypeUniqueID)) !== '["501"]' ||
         JSON.stringify(values($.kODAttributeTypeNFSHomeDirectory)) !== '["/Users/runner"]' ||
-        !values($.kODAttributeTypeFullName).includes(input.fullName)) throw Error('identity');
+        !values($.kODAttributeTypeFullName).includes(input.fullName)) refuse();
     if (operation === 'set') {
       const env = $.NSProcessInfo.processInfo.environment;
       if (ObjC.unwrap(env.objectForKey('SUDO_USER')) !== input.account ||
-          ObjC.unwrap(env.objectForKey('SUDO_UID')) !== '501') throw Error('caller');
+          ObjC.unwrap(env.objectForKey('SUDO_UID')) !== '501') refuse();
       stage = 'change-account-password';
-      if (!record.changePasswordToPasswordError(null, input.password, Ref())) throw Error('change');
-    } else if (ObjC.unwrap($.NSUserName()) !== input.account) throw Error('caller');
+      const changeError = Ref();
+      // JXA documents $() as Objective-C nil for the old password argument.
+      if (!record.changePasswordToPasswordError($(), input.password, changeError)) return failure('api-refusal', changeError);
+    } else if (ObjC.unwrap($.NSUserName()) !== input.account) refuse();
     stage = 'verify-account-password';
-    if (!record.verifyPasswordError(input.password, Ref())) throw Error('verify');
+    const verifyError = Ref();
+    if (!record.verifyPasswordError(input.password, verifyError)) return failure('api-refusal', verifyError);
     return JSON.stringify({ok:true, operation:operation, uid:501, account:'runner'});
-  } catch (_) {
+  } catch (error) {
     // Neither NSError descriptions nor record/credential values enter logs.
-    return JSON.stringify({ok:false, stage:stage});
+    return failure(error === validationRefusal ? 'validation-refusal' : 'bridge-exception');
   }
 }
 '''
@@ -206,7 +234,9 @@ def call(script, args, *, elevated=False, timeout=30):
     if result.get('ok') is not True:
         # Preserve only a fixed stage, never raw subprocess output or errors.
         raise ApprovalError('Owned OS approval helper did not confirm its operation',
-                            operation=operation, stage=result.get('stage'), exit_code=completed.returncode)
+                            operation=operation, stage=result.get('stage'), exit_code=completed.returncode,
+                            failure_kind=result.get('failureKind'), error_domain=result.get('errorDomain'),
+                            error_code=result.get('errorCode'))
     return result
 
 
