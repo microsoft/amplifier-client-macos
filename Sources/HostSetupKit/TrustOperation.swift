@@ -67,8 +67,10 @@ final class TrustOperation {
         return !TransientHelper.groupExists(pid)
     }
     func perform(retrySettled: Bool, verify: (URL, String) throws -> Bool,
+                 admitAttempt: () throws -> Void = {},
                  attempt: (URL) throws -> Void) throws {
         let files = FileManager.default
+        var admitted = false
         if files.fileExists(atPath: root.path) {
             let facts = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard facts.isDirectory == true, facts.isSymbolicLink != true else { throw HostSetupError.invalidPackage }
@@ -89,6 +91,8 @@ final class TrustOperation {
             guard childEnded else {
                 throw HostSetupError.trustCheckRequired("Finish or cancel any macOS approval, then check this connection again. Its earlier request is still unresolved.")
             }
+            // Do not offer a retry that this installation cannot safely make.
+            try admitAttempt(); admitted = true
             record.settled = true; try write(record)
             guard retrySettled else {
                 throw HostSetupError.trustRetryAvailable("This connection is not yet verified. Finish or cancel any macOS approval before trying the connection again.")
@@ -104,6 +108,10 @@ final class TrustOperation {
         if try verify(root.appendingPathComponent("server.pem"), hostname) {
             try files.removeItem(at: root); return
         }
+        // Validation here is read-only and precedes every new OS mutation.
+        // A refusal cannot leave a fresh retry record for an unstarted import.
+        do { if !admitted { try admitAttempt() } }
+        catch { try files.removeItem(at: root); throw error }
         record.settled = false; try write(record)
         do {
             try attempt(root)

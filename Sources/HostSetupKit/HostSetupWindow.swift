@@ -13,6 +13,7 @@ import ClientCore
     private let connect: (String?) -> Void
     private let browserOnly: Bool
     private let installer: @Sendable () throws -> HostSetupRunner.Outcome
+    private let browserTrust: @Sendable (HostSetupResult, Bool) throws -> Void
     private var result: HostSetupResult?
     private var busy = false
     private var trusted = false
@@ -23,10 +24,12 @@ import ClientCore
         self.init(browserOnly: browserOnly, installer: { try HostSetupRunner.install() }, connect: connect)
     }
     init(browserOnly: Bool, installer: @escaping @Sendable () throws -> HostSetupRunner.Outcome,
+         browserTrust: @escaping @Sendable (HostSetupResult, Bool) throws -> Void = { try HostSetupRunner.allowLocalBrowser($0, retrySettled: $1) },
          connect: @escaping (String?) -> Void) {
         self.connect = connect
         self.browserOnly = browserOnly
         self.installer = installer
+        self.browserTrust = browserTrust
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 360),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Set up Amplifier"; window.isReleasedWhenClosed = false
@@ -91,10 +94,11 @@ import ClientCore
         }
         if let result {
             let retry = retryTrust; retryTrust = false
+            let allowBrowser = browserTrust
             working("Enabling this Mac’s secure connection. macOS may ask you to confirm with your password.")
             Task { [weak self] in
                 do {
-                    try await Task.detached { try HostSetupRunner.allowLocalBrowser(result, retrySettled: retry) }.value
+                    try await Task.detached { try allowBrowser(result, retry) }.value
                     guard let self else { return }
                     self.settled(); self.trusted = true
                     self.heading.stringValue = "Amplifier is ready"
@@ -105,7 +109,10 @@ import ClientCore
                 } catch {
                     guard let self else { return }; self.settled()
                     self.detail.stringValue = error.localizedDescription
-                    if case HostSetupError.trustRetryAvailable = error {
+                    if case HostSetupError.existingBrowserSetup = error {
+                        self.heading.stringValue = "Amplifier is already running"
+                        self.primary.isHidden = true
+                    } else if case HostSetupError.trustRetryAvailable = error {
                         self.retryTrust = true; self.primary.title = "Try connection again"
                     } else { self.primary.title = "Check connection again" }
                 }

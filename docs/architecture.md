@@ -48,9 +48,13 @@ compatible SSL user-trust rule for the exact confirmed root. A macOS hostname
 older rule enters the ordinary confirmed repair flow instead of reporting
 browser readiness. Recovery reads actual trust before deciding whether another
 import is allowed. Correct SSL-only trust is reused without another prompt.
-Both local and remote setup first use the included Unified offer validator to
-require critical installation-name constraints and a CA path length of zero;
+Every new local or remote trust import uses the included Unified offer validator
+to require critical installation-name constraints and a CA path length of zero;
 matching a local fingerprint alone never authorizes an unconstrained legacy CA.
+Local setup may reuse exact, already browser-compatible trust after actual leaf
+verification without importing anything. A ready legacy host that cannot meet
+new-import validation and is not browser-verified is presented as an existing
+installation, with no repeated Enable/Retry action or claim of browser readiness.
 Trust is written only to the person's login keychain, for SSL, without a
 hostname policy string. This uses all names already permitted by the constrained
 certificate, including localhost/loopback, rather than the former additional

@@ -1,7 +1,7 @@
 import Foundation
 
 public enum HostSetupError: LocalizedError {
-    case unavailable, invalidPackage, wrongComputer, incomplete(String), existingInstallation
+    case unavailable, invalidPackage, wrongComputer, incomplete(String), existingInstallation, existingBrowserSetup
     case trustCheckRequired(String), trustRetryAvailable(String)
     public var errorDescription: String? {
         switch self {
@@ -11,6 +11,7 @@ public enum HostSetupError: LocalizedError {
         case .incomplete(let message): return message
         case .trustCheckRequired(let message), .trustRetryAvailable(let message): return message
         case .existingInstallation: return "Amplifier already has background setup for this Mac login. Open your existing Amplifier as usual, or choose Connect to another computer. This download leaves that installation and its updates unchanged."
+        case .existingBrowserSetup: return "Open your existing Amplifier app or browser shortcut to continue. This setup leaves that connection unchanged."
         }
     }
 }

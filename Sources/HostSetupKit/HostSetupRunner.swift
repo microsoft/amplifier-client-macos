@@ -172,12 +172,11 @@ public enum HostSetupRunner {
     }
     public static func allowLocalBrowser(_ result: HostSetupResult, retrySettled: Bool = false) throws {
         let material = try localBrowserMaterial(result)
-        let ca = material.ca, leaf = material.leaf
-        let operation = try TrustOperation(key: "local:" + material.installationRoot, hostname: "localhost", certificate: leaf)
+        let ca = material.ca
         let verify: (URL, String) throws -> Bool = { file, hostname in
             try BrowserTrust.ready(root: ca, leaf: file, hostname: hostname, verifyLeaf: verifyBrowserCertificate)
         }
-        try operation.perform(retrySettled: retrySettled, verify: verify) { stage in
+        try localBrowserOperation(material, retrySettled: retrySettled, verify: verify) { stage in
             let publicRoot = stage.appendingPathComponent("root.pem")
             try privateWrite(ca, to: publicRoot)
             guard try runTransient(URL(fileURLWithPath: "/usr/bin/security"),
@@ -188,9 +187,14 @@ public enum HostSetupRunner {
             }
         }
     }
-    static func localBrowserMaterial(_ result: HostSetupResult, expectedDestination: URL = destination,
-                                     validate: (Data) throws -> Connection = { try connection($0) }) throws
-        -> (installationRoot: String, ca: Data, leaf: Data) {
+    struct LocalBrowserMaterial {
+        let installationRoot: String
+        let home: URL
+        let ca: Data
+        let leaf: Data
+        let origin: String
+    }
+    static func localBrowserMaterial(_ result: HostSetupResult, expectedDestination: URL = destination) throws -> LocalBrowserMaterial {
         guard result.ready, let savedRoot = result.root, let network = result.network,
               savedRoot == expectedDestination.resolvingSymlinksInPath().path,
               result.launcher == expectedDestination.resolvingSymlinksInPath().appendingPathComponent("bin/amplifier-unified").path,
@@ -202,13 +206,24 @@ public enum HostSetupRunner {
               let der = Data(base64Encoded: pem.split(separator: "\n").filter { !$0.hasPrefix("-----") }.joined()),
               SHA256.hash(data: der).map({ String(format: "%02X", $0) }).joined(separator: ":") == network.caFingerprint
         else { throw HostSetupError.invalidPackage }
-        // Fingerprint equality alone is not permission to trust a legacy,
-        // unconstrained CA. Reuse Unified's canonical offer validator, including
-        // critical name constraints and CA path length, before any OS action.
-        try validateLocalBrowserMaterial(ca: ca, leaf: leaf,
-            identity: read(root.deletingLastPathComponent().appendingPathComponent("consumer-network.json"), limit: 8192),
-            localOrigin: network.origin, validate: validate)
-        return (savedRoot, ca, leaf)
+        return LocalBrowserMaterial(installationRoot: savedRoot, home: home, ca: ca, leaf: leaf, origin: network.origin)
+    }
+    static func localBrowserOperation(_ material: LocalBrowserMaterial, retrySettled: Bool,
+                                      base: URL = TrustOperation.base,
+                                      verify: (URL, String) throws -> Bool,
+                                      validate: (Data) throws -> Connection = { try connection($0) },
+                                      attempt: (URL) throws -> Void) throws {
+        let operation = try TrustOperation(key: "local:" + material.installationRoot,
+                                           hostname: "localhost", certificate: material.leaf, base: base)
+        try operation.perform(retrySettled: retrySettled, verify: verify, admitAttempt: {
+            // Existing browser-compatible trust is read above without changing
+            // it. Every NEW import still requires the canonical constrained offer.
+            do {
+                try validateLocalBrowserMaterial(ca: material.ca, leaf: material.leaf,
+                    identity: read(material.home.appendingPathComponent("config/consumer-network.json"), limit: 8192),
+                    localOrigin: material.origin, validate: validate)
+            } catch { throw HostSetupError.existingBrowserSetup }
+        }, attempt: attempt)
     }
     static func browserTrustArguments(certificate: URL) -> [String] {
         let keychain = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")

@@ -3,8 +3,8 @@ import Foundation
 import Security
 import ClientCore
 
-/// Read-only inspection of the exact CA already accepted by Unified's offer
-/// validator. Native TLS verification alone also accepts hostname-scoped rules
+/// Read-only inspection of an exact CA. Every new import separately requires
+/// Unified's offer validator. Native TLS verification also accepts hostname-scoped rules
 /// which Chromium deliberately ignores.
 enum BrowserTrust {
     static func certificate(_ pem: Data) throws -> SecCertificate {
@@ -38,8 +38,8 @@ enum BrowserTrust {
         let policy = unsafeBitCast(rawPolicy as CFTypeRef, to: SecPolicy.self)
         guard let properties = SecPolicyCopyProperties(policy) as? [String: Any],
               (properties[kSecPolicyOid as String] as? String) == (kSecPolicyAppleSSL as String) else { return false }
-        // An omitted result means trustRoot for a self-signed root. The canonical
-        // validator has already verified that root and its critical constraints.
+        // An omitted result means trustRoot for a self-signed root. Actual leaf
+        // verification remains necessary; a rule alone never grants readiness.
         if let result = row[kSecTrustSettingsResult as String] {
             guard let number = result as? NSNumber, CFGetTypeID(number as CFTypeRef) != CFBooleanGetTypeID(),
                   number.intValue == 1 else { return false } // kSecTrustSettingsResultTrustRoot

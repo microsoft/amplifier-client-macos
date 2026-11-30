@@ -153,8 +153,11 @@ nwXbwqMJqs/neQHc
             "service": ["requested": true, "registered": true, "ready": true],
             "network": ["origin": "https://localhost:8941", "caFingerprint": fingerprint]]
         let result = try HostSetupResult(data: JSONSerialization.data(withJSONObject: response), destination: installation)
-        var validations = 0
-        let material = try HostSetupRunner.localBrowserMaterial(result, expectedDestination: installation) { data in
+        let material = try HostSetupRunner.localBrowserMaterial(result, expectedDestination: installation)
+        let operations = base.appendingPathComponent("trust-operations")
+        var validations = 0, imports = 0
+        try HostSetupRunner.localBrowserOperation(material, retrySettled: false, base: operations,
+            verify: { _, _ in false }, validate: { data in
             validations += 1
             let offer = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             XCTAssertEqual(offer["installationId"] as? String, id)
@@ -162,21 +165,32 @@ nwXbwqMJqs/neQHc
             XCTAssertEqual(offer["serverCertificate"] as? String, String(data: leaf, encoding: .ascii))
             return HostSetupRunner.Connection(ok: true, origin: "https://amplifier-\(id).local:8941",
                 digest: nil, comparisonCode: nil, trust: "not_requested", message: nil)
-        }
+        }, attempt: { _ in imports += 1 })
         XCTAssertEqual(validations, 1)
+        XCTAssertEqual(imports, 1)
         XCTAssertEqual(material.installationRoot, installation.path)
         XCTAssertEqual(material.ca, rootPEM); XCTAssertEqual(material.leaf, leaf)
-        // Both missing identity and missing certificate fail before any trust
-        // operation; neither case can select the readable root/app decoy.
+        // Already compatible trust needs no consumer identity or new import.
         try FileManager.default.removeItem(at: identityPath)
-        XCTAssertThrowsError(try HostSetupRunner.localBrowserMaterial(result, expectedDestination: installation) { _ in
-            XCTFail("Missing bound identity reached validation"); throw HostSetupError.invalidPackage
-        })
+        try HostSetupRunner.localBrowserOperation(material, retrySettled: false, base: operations,
+            verify: { file, hostname in
+                XCTAssertEqual(hostname, "localhost"); XCTAssertEqual(try Data(contentsOf: file), leaf); return true
+            }, validate: { _ in XCTFail("Already-trusted legacy host was treated as a new import"); throw HostSetupError.invalidPackage },
+            attempt: { _ in XCTFail("Already-trusted host imported again") })
+        do {
+            try HostSetupRunner.localBrowserOperation(material, retrySettled: false, base: operations,
+                verify: { _, _ in false },
+                validate: { _ in XCTFail("Missing bound identity reached validation"); throw HostSetupError.invalidPackage },
+                attempt: { _ in XCTFail("Unqualified legacy material reached importer") })
+            XCTFail("Unverified legacy material reported readiness")
+        } catch HostSetupError.existingBrowserSetup {
+            XCTAssertTrue(HostSetupError.existingBrowserSetup.localizedDescription.contains("Open your existing Amplifier"))
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: operations.path)
+            .filter { !$0.hasSuffix(".lock") }, [], "No unstarted import should leave an automatic retry record")
         try identity.write(to: identityPath)
         try FileManager.default.removeItem(at: tls.appendingPathComponent("ca.crt"))
-        XCTAssertThrowsError(try HostSetupRunner.localBrowserMaterial(result, expectedDestination: installation) { _ in
-            XCTFail("Missing bound certificate used root/app fallback"); throw HostSetupError.invalidPackage
-        })
+        XCTAssertThrowsError(try HostSetupRunner.localBrowserMaterial(result, expectedDestination: installation))
     }
 }
 #endif

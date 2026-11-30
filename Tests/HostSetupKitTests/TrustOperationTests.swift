@@ -5,6 +5,35 @@ import ClientCore
 @testable import HostSetupKit
 
 final class TrustOperationTests: XCTestCase {
+    func testImportAdmissionRefusalDoesNotOfferRetryOrEraseAnEarlierAttempt() throws {
+        let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
+        do {
+            let operation = try TrustOperation(key: "host", hostname: "localhost", certificate: Data("leaf".utf8), base: base)
+            XCTAssertThrowsError(try operation.perform(retrySettled: false, verify: { _, _ in false }, admitAttempt: {
+                throw HostSetupError.existingBrowserSetup
+            }, attempt: { _ in XCTFail("Refused import started") })) { error in
+                guard case HostSetupError.existingBrowserSetup = error else { return XCTFail("Refusal became retry: \(error)") }
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base.path).filter { !$0.hasSuffix(".lock") }, [])
+        var earlier: URL?
+        do {
+            let operation = try TrustOperation(key: "host", hostname: "localhost", certificate: Data("leaf".utf8), base: base)
+            try operation.perform(retrySettled: false, verify: { _, _ in false }) { root in
+                earlier = root
+                throw TransientHelper.Unconfirmed(settled: true, timedOut: true)
+            }
+        } catch HostSetupError.trustCheckRequired { }
+        let receipt = try XCTUnwrap(earlier).appendingPathComponent("operation.json")
+        let original = try Data(contentsOf: receipt)
+        let operation = try TrustOperation(key: "host", hostname: "localhost", certificate: Data("leaf".utf8), base: base)
+        XCTAssertThrowsError(try operation.perform(retrySettled: false, verify: { _, _ in false }, admitAttempt: {
+            throw HostSetupError.existingBrowserSetup
+        }, attempt: { _ in XCTFail("Earlier refused operation retried") })) { error in
+            guard case HostSetupError.existingBrowserSetup = error else { return XCTFail("Refusal became retry: \(error)") }
+        }
+        XCTAssertEqual(try Data(contentsOf: receipt), original)
+    }
     private func directory() throws -> URL {
         let value = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-trust-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: value, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

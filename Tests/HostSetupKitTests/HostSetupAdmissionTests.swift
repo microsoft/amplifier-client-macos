@@ -88,6 +88,50 @@ final class HostSetupAdmissionTests: XCTestCase {
         await Task.yield()
         XCTAssertEqual(probe.calls, 1, "A hidden retry must not redispatch installation")
     }
+
+    @MainActor func testLegacyReadyHostOffersExistingConnectionWithoutEnableRetry() async throws {
+        _ = NSApplication.shared
+        let destination = URL(fileURLWithPath: "/private/synthetic-installed-host")
+        let data = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "ok": true, "status": "current",
+            "root": destination.path, "home": "/private/synthetic-retained-home",
+            "launcher": destination.appendingPathComponent("bin/amplifier-unified").path,
+            "service": ["requested": true, "registered": true, "ready": true],
+            "network": ["origin": "https://localhost:8941", "caFingerprint": Array(repeating: "DD", count: 32).joined(separator: ":")]])
+        let probe = LegacyTrustProbe()
+        let controller = HostSetupWindow(browserOnly: true, installer: {
+            HostSetupRunner.Outcome(result: try HostSetupResult(data: data, destination: destination), browserTrusted: false)
+        }, browserTrust: { _, retry in try probe.check(retry) }, connect: { _ in XCTFail("Unverified browser was opened") })
+        let window = try XCTUnwrap(controller.window); defer { window.close() }
+        let stack = try XCTUnwrap(window.contentView?.subviews.compactMap { $0 as? NSStackView }.first)
+        let button = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }.first)
+        button.performClick(nil)
+        var deadline = Date().addingTimeInterval(2)
+        while button.title != "Enable secure connection" && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(button.title, "Enable secure connection")
+        button.performClick(nil)
+        deadline = Date().addingTimeInterval(2)
+        while !button.isHidden && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(button.isHidden)
+        let text = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
+        XCTAssertTrue(text.contains("Amplifier is already running"))
+        XCTAssertTrue(text.contains("Open your existing Amplifier app or browser shortcut"))
+        XCTAssertFalse(text.contains("Amplifier is ready"))
+        let remote = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0 !== button })
+        XCTAssertTrue(remote.isEnabled); XCTAssertFalse(remote.isHidden)
+        button.performClick(nil); await Task.yield()
+        XCTAssertEqual(probe.calls, 1, "The existing-installation message must not repeat enable/check")
+    }
+}
+
+private final class LegacyTrustProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
+    func check(_ retry: Bool) throws {
+        XCTAssertFalse(retry)
+        lock.lock(); count += 1; lock.unlock()
+        throw HostSetupError.existingBrowserSetup
+    }
 }
 
 private final class InstallerProbe: @unchecked Sendable {
