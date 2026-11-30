@@ -13,6 +13,7 @@ final class TrustOperation {
         let key: String
         let hostname: String
         let certificateSHA256: String
+        // Retained schema name: helper exit only. OS authorization can outlive it.
         var settled = false
     }
     private let root: URL
@@ -59,7 +60,7 @@ final class TrustOperation {
         else { throw HostSetupError.invalidPackage }
         return record
     }
-    private func processSettled() -> Bool? {
+    private func childProcessEnded() -> Bool? {
         guard let text = try? String(contentsOf: root.appendingPathComponent("active.pid"), encoding: .utf8),
               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return nil }
         // Observation only. Never kill a PID/group restored from a receipt.
@@ -72,19 +73,25 @@ final class TrustOperation {
             let facts = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard facts.isDirectory == true, facts.isSymbolicLink != true else { throw HostSetupError.invalidPackage }
             var record = try existing()
-            guard record.settled || processSettled() == true else {
-                throw HostSetupError.trustCheckRequired("The earlier connection request has not finished. Its files are kept. Check again to see its result.")
-            }
-            record.settled = true; try write(record)
-            if try verify(root.appendingPathComponent("server.pem"), record.hostname) {
+            // macOS can finish authorization after the requesting process exits.
+            // Read actual trust even while that process is still unknown/alive.
+            let trusted = try verify(root.appendingPathComponent("server.pem"), record.hostname)
+            let childEnded = record.settled || childProcessEnded() == true
+            if trusted {
                 // A different hostname must still be verified by its own new
                 // operation; this only settles the prior host's request.
                 if record.hostname == hostname && record.certificateSHA256 == SHA256.hash(data: certificate).map({ String(format: "%02x", $0) }).joined() {
-                    try files.removeItem(at: root); return
+                    // A live helper may still reference its payload and files.
+                    if childEnded { try files.removeItem(at: root) }
+                    return
                 }
             }
+            guard childEnded else {
+                throw HostSetupError.trustCheckRequired("Finish or cancel any macOS approval, then check this connection again. Its earlier request is still unresolved.")
+            }
+            record.settled = true; try write(record)
             guard retrySettled else {
-                throw HostSetupError.trustRetryAvailable("The earlier request has ended. This connection is not yet verified. You can try the connection again.")
+                throw HostSetupError.trustRetryAvailable("This connection is not yet verified. Finish or cancel any macOS approval before trying the connection again.")
             }
             try files.removeItem(at: root)
         }
@@ -105,15 +112,15 @@ final class TrustOperation {
         } catch {
             if let unknown = error as? TransientHelper.Unconfirmed {
                 record.settled = unknown.settled; try write(record)
-                throw HostSetupError.trustCheckRequired("The connection request did not confirm its result. Check again to verify what macOS completed; it will not repeat the request.")
+                throw HostSetupError.trustCheckRequired("The connection is not yet confirmed. Finish or cancel any macOS approval, then check again. Amplifier will not repeat it automatically.")
             }
-            // A synchronous preparation/spawn failure or a returned child is
-            // settled. A surviving recorded child remains explicitly unknown.
-            record.settled = processSettled() ?? true; try write(record)
+            // Record child lifetime only; an OS approval can remain pending
+            // after a returned child or synchronous preparation/spawn failure.
+            record.settled = childProcessEnded() ?? true; try write(record)
             if record.settled {
-                throw HostSetupError.trustRetryAvailable("The connection request ended without confirming browser access. You can try the connection again.")
+                throw HostSetupError.trustRetryAvailable("Browser access is not yet confirmed. Finish or cancel any macOS approval before trying the connection again.")
             }
-            throw HostSetupError.trustCheckRequired("The connection request is still unresolved. Its files are kept. Check again before trying another request.")
+            throw HostSetupError.trustCheckRequired("Finish or cancel any macOS approval, then check this connection again. Its earlier request is still unresolved.")
         }
     }
 }

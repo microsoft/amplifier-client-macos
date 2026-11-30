@@ -4,6 +4,8 @@ import Darwin
 import HostProcess
 
 enum TransientHelper {
+    // settled describes only the contained process group, not a brokered OS
+    // authorization or its eventual trust effect.
     struct Unconfirmed: Error { let settled: Bool; let timedOut: Bool }
     static func groupExists(_ pid: Int32) -> Bool {
         guard pid > 1 else { return true }

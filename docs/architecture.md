@@ -29,8 +29,12 @@ its separate lifecycle path. A timed-out trust request keeps its public material
 and an owner-only operation record keyed by host identity, not the current leaf
 certificate or offer digest. Reopening either native app checks that operation
 before starting another. Check again uses read-only OS trust verification;
-completed trust can continue, and a known-settled unverified request offers an
-explicit retry. An unknown process/effect remains unresolved. No timeout implies
+completed trust can continue, and an unverified request whose helper exited offers
+an explicit retry after the person finishes or cancels any macOS approval. The
+retained `settled` field describes helper exit only: an OS authorization dialog
+can outlive that process and commit trust later. Recovery always checks actual
+trust first and never automatically imports again. Verified trust can continue
+while a helper is alive, retaining its files until exit is observed. No timeout implies
 rollback, and recovery never signals a process ID read from disk.
 
 Browser-trust reuse requires both native leaf/hostname verification and a
