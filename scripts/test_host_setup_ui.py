@@ -133,6 +133,7 @@ class InstalledRuntimeTests(unittest.TestCase):
         self.python = self.entry.parent / 'python3.13'; self.python.touch()
         self.entry.write_text('#!' + str(self.python) + '\nfrom amplifier_web.cli import main\n')
         self.app_home = self.home / '.amplifier-unified'; self.app_home.mkdir()
+        self.ownership = self.home / 'session state'
         self.registration = self.home / fixture.REGISTRATION
         self.registration.parent.mkdir(parents=True)
         self.command = [str(self.entry), '--no-open', '--data-dir', str(self.app_home),
@@ -141,7 +142,98 @@ class InstalledRuntimeTests(unittest.TestCase):
 
     def save(self):
         self.registration.write_bytes(plistlib.dumps({'Label': 'com.microsoft.amplifier-unified',
-            'AmplifierUnifiedMarker': 'amplifier-unified launch agent v1', 'ProgramArguments': self.command}))
+            'AmplifierUnifiedMarker': 'amplifier-unified launch agent v1', 'ProgramArguments': self.command,
+            'EnvironmentVariables': {'AMPLIFIER_SESSION_STATE_HOME': str(self.ownership)}}))
+
+    def baseline_journey(self, *, stopped=None, start=None, failure=None):
+        from types import SimpleNamespace
+        journey = fixture.Journey.__new__(fixture.Journey)
+        calls = []
+        def run(command, **options):
+            self.assertEqual(command[:7], [self.python, '-B', '-I', '-m', 'amplifier_web',
+                                           '--data-dir', self.app_home])
+            action = command[7:]
+            calls.append(action)
+            if action == failure:
+                raise ValueError('The original command did not complete')
+            if action == ['service', 'stop']:
+                return SimpleNamespace(returncode=0, stdout='')
+            if action == ['service', 'status', '--json']:
+                self.assertFalse(options['check'])
+                code, body = stopped or (1, {'ok': False, 'service': 'stopped'})
+                return SimpleNamespace(returncode=code, stdout=json.dumps(body))
+            if action == ['setup-tls', 'default']:
+                return SimpleNamespace(returncode=0, stdout='Created app-owned local CA and leaf certificate.\n')
+            self.assertEqual(action, ['service', 'start', '--json'])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(start or {
+                'ok': True, 'service': 'running', 'url': 'https://localhost:8941'}))
+        journey.run = run
+        return journey, calls
+
+    def test_legacy_baseline_accepts_empty_stop_output_and_leaves_https_running(self):
+        journey, calls = self.baseline_journey()
+        with patch.object(Path, 'home', return_value=self.home):
+            result = journey.prepare_legacy_baseline()
+        self.assertEqual(calls, [['service', 'stop'], ['service', 'status', '--json'],
+                                 ['setup-tls', 'default'], ['service', 'start', '--json']])
+        self.assertTrue(result['ordinaryStopConfirmed'] and result['ordinaryHTTPSStartConfirmed'])
+        self.assertTrue(result['ownershipDirectoryCreated'] and result['migrationStartsWithRunningHost'])
+        self.assertFalse(result['nativeTrustImported'])
+        self.assertEqual(self.ownership.stat().st_mode & 0o777, 0o700)
+
+    def test_baseline_does_not_change_tls_or_start_after_an_unconfirmed_stop(self):
+        for response in [(0, {'ok': True, 'service': 'running'}),
+                         (1, {'ok': False, 'service': 'unavailable'}),
+                         (1, {'ok': False, 'service': 'stopped', 'responding': True}),
+                         (2, {'ok': False, 'service': 'stopped'})]:
+            journey, calls = self.baseline_journey(stopped=response)
+            with self.subTest(response=response), patch.object(Path, 'home', return_value=self.home), self.assertRaises(ValueError):
+                journey.prepare_legacy_baseline()
+            self.assertEqual(calls, [['service', 'stop'], ['service', 'status', '--json']])
+            self.assertFalse(self.ownership.exists())
+
+    def test_baseline_never_retries_failed_service_or_tls_effects(self):
+        sequence = [['service', 'stop'], ['service', 'status', '--json'],
+                    ['setup-tls', 'default'], ['service', 'start', '--json']]
+        for action in (sequence[0], sequence[2], sequence[3]):
+            journey, calls = self.baseline_journey(failure=action)
+            with self.subTest(action=action), patch.object(Path, 'home', return_value=self.home), self.assertRaises(ValueError):
+                journey.prepare_legacy_baseline()
+            self.assertEqual(calls, sequence[:sequence.index(action) + 1])
+
+    def test_baseline_requires_https_health_after_start(self):
+        for change in [{'ok': False}, {'service': 'starting'}, {'url': 'http://localhost:8941'}]:
+            start = {'ok': True, 'service': 'running', 'url': 'https://localhost:8941', **change}
+            journey, calls = self.baseline_journey(start=start)
+            with self.subTest(change=change), patch.object(Path, 'home', return_value=self.home), self.assertRaises(ValueError):
+                journey.prepare_legacy_baseline()
+            self.assertEqual(calls.count(['service', 'start', '--json']), 1)
+
+    def test_baseline_uses_only_the_owned_service_session_folder(self):
+        original = self.ownership
+        alias = self.home / 'alias'; alias.symlink_to(self.app_home, target_is_directory=True)
+        for location in (self.home.parent / 'outside-account', self.home, alias / 'sessions'):
+            self.ownership = location; self.save()
+            journey, calls = self.baseline_journey()
+            with self.subTest(location=location), patch.object(Path, 'home', return_value=self.home), self.assertRaises(ValueError):
+                journey.prepare_legacy_baseline()
+            self.assertEqual(calls, [])
+        self.ownership = original; self.save()
+
+    def test_baseline_preserves_existing_session_storage_and_refuses_unsafe_permissions(self):
+        self.ownership.mkdir(mode=0o700)
+        saved = self.ownership / 'retained'; saved.write_bytes(b'unchanged')
+        journey, calls = self.baseline_journey()
+        with patch.object(Path, 'home', return_value=self.home):
+            result = journey.prepare_legacy_baseline()
+        self.assertFalse(result['ownershipDirectoryCreated'])
+        self.assertEqual(saved.read_bytes(), b'unchanged')
+        self.ownership.chmod(0o777)
+        journey, calls = self.baseline_journey()
+        with patch.object(Path, 'home', return_value=self.home), self.assertRaises(ValueError):
+            journey.prepare_legacy_baseline()
+        self.assertNotIn(['setup-tls', 'default'], calls)
+        self.assertEqual(self.ownership.stat().st_mode & 0o777, 0o777)
 
     def test_legacy_uses_service_entry_point_python_not_path_or_cwd(self):
         for wrapper in (False, True):

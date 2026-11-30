@@ -24,10 +24,14 @@ configuration, tokens, operation logs or helper exceptions. Only the finite
 result and Setup-window screenshots are uploaded.
 
 The old install script runs normally in the runner account, before blocking
-standard PyPI hosts. Unified's fixture creates a real synthetic chat reply, held
-input, model selection and Stop state through their owners. The original service
+standard PyPI hosts. Before seeding a chat, the fixture uses the installed CLI
+to stop the service, confirms its stopped state, runs `setup-tls default`, and
+starts it with verified HTTPS health. It creates only missing session storage
+at the generated service's recorded path; it imports no certificate trust.
+Unified's fixture then creates a real synthetic chat reply, held
+input, model selection and Stop state through their owners. The seeded service
 stays running and idle while **Update Amplifier** asks its normal owner to pause
-it and migrate. The helper does not stop the old service first. This qualifies
+it and migrate; the fixture does not stop it before that Update. This qualifies
 idle-host migration, not interruption of active work; stopped-host behavior has
 separate focused coverage. Setup uses the real HOME and normal LaunchAgent paths;
 there is no alternate-home simulation or mutation of a kept Mac.
@@ -42,6 +46,10 @@ health response, or a screenshot without the native actions is insufficient.
 The installed host must authenticate as the selected application, preserve the
 legacy state, and complete one new real model response. A waiting migration is
 not reported as ready, and **Check progress** is not an activation shortcut.
+The shared state helper observes ordinary first-connection maintenance for up
+to 180 seconds before admitting another action. Each read rechecks the selected
+installation; accepted or uncertain provider, chat and model requests are never
+replayed to get past maintenance.
 
 ## Shared fixture boundary
 
