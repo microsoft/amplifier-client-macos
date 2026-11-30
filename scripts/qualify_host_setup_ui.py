@@ -24,6 +24,7 @@ import time
 import traceback
 from urllib.parse import urlsplit
 import uuid
+import hosted_os_approval
 
 REPO = 'microsoft/amplifier-client-macos'
 BUNDLE = 'com.microsoft.amplifier.host-setup'
@@ -325,6 +326,8 @@ class Journey:
         self.setup_started = False
         self.created_installation = False
         self.connection = self.private / 'connection.json'
+        self.consent = None
+        self.approval_input_pending = False
 
     def run(self, args, *, input=None, timeout=120, check=True):
         self.sequence += 1
@@ -381,6 +384,32 @@ class Journey:
                 'Canonical installation-state fixture did not confirm ' + operation)
         return value
 
+    def approve_os_certificate(self):
+        """Answer only this fresh trial's normal, visible macOS consent prompt."""
+        self.phase = 'native-os-approval'
+        self.consent = hosted_os_approval.Consent(self.private, self.root)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            prompt = self.consent.inspect()
+            if prompt.get('present'):
+                # No AX dump or screenshot may run while secret input is active.
+                self.approval_input_pending = True
+                self.report['osApproval'] = self.consent.submit(prompt)
+                finish = time.monotonic() + 30
+                while self.consent.inspect().get('present'):
+                    require(time.monotonic() < finish,
+                            'macOS approval is still unconfirmed; do not repeat its input')
+                    time.sleep(.5)
+                self.approval_input_pending = False
+                self.report['osApproval'].update(hosted_os_approval.cleanup(self.root))
+                return
+            current = self.window()
+            if any(b['name'] == 'Open Amplifier' and b['enabled'] for b in current.get('buttons', [])):
+                self.report['osApproval'] = {'normalOSPromptNotRequired': True}
+                return
+            time.sleep(.5)
+        raise QualificationFailure('The owned certificate approval prompt was not observed')
+
     def observe_legacy_baseline(self):
         """Observe the normal script install without changing its connection."""
         home = Path.home()
@@ -421,6 +450,9 @@ class Journey:
 
     def failure_snapshot(self):
         if not self.setup_started:
+            return
+        if getattr(self, 'approval_input_pending', False):
+            self.report['failureSnapshot'] = {'available': False, 'reason': 'OS approval input is unresolved; no AX dump or screenshot'}
             return
         try:
             value = self.window()
@@ -551,6 +583,8 @@ class Journey:
             if name == 'Enable secure connection':
                 self.phase = 'native-secure-connection'
                 self.click(name)
+                self.approve_os_certificate()
+                self.phase = 'native-secure-connection'
                 name, installed = self.wait_button(['Open Amplifier'])
                 self.capture('04-secure-connection', self.window('activate'))
             self.phase = 'installed-service-observation'
@@ -588,6 +622,11 @@ class Journey:
 
     def finish(self):
         cleanup = {'ok': True, 'installationAttempted': self.created_installation}
+        try:
+            if getattr(self, 'consent', None) is not None:
+                cleanup['osApproval'] = hosted_os_approval.cleanup(self.root)
+        except Exception as error:
+            cleanup.update(ok=False, osApprovalCleanupErrorType=type(error).__name__)
         try:
             # End only the exact Setup app this fixture opened.
             if self.setup_started:
@@ -667,6 +706,19 @@ class Journey:
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == 'cleanup-os-approval':
+        parser = argparse.ArgumentParser(description='Remove only this hosted trial\'s private OS approval password')
+        parser.add_argument('--output', type=Path, required=True)
+        args = parser.parse_args(sys.argv[2:])
+        root = args.output.resolve()
+        temporary = Path(os.environ['RUNNER_TEMP']).resolve()
+        require(root.is_relative_to(temporary) and root != temporary,
+                'OS approval cleanup requires this runner temporary output')
+        result = hosted_os_approval.cleanup(root)
+        evidence = root / 'evidence'; evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
+        hosted_os_approval.private_json(evidence / 'os-approval-cleanup.json', result)
+        print(json.dumps(result))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--candidate', type=Path, required=True)
     parser.add_argument('--run', type=int, required=True)
