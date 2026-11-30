@@ -10,7 +10,7 @@ public enum HostSetupError: LocalizedError {
         case .wrongComputer: return "This download is for a different kind of Mac."
         case .incomplete(let message): return message
         case .trustCheckRequired(let message), .trustRetryAvailable(let message): return message
-        case .existingInstallation: return "Amplifier is already installed here. Use its own update controls; your existing work is kept."
+        case .existingInstallation: return "Amplifier already has background setup for this Mac login. Open your existing Amplifier as usual, or choose Connect to another computer. This download leaves that installation and its updates unchanged."
         }
     }
 }

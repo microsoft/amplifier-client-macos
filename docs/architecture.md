@@ -193,3 +193,11 @@ client updater. Unified composes this template with its exact sealed host
 payload and owns final signing, installation, updates, rollback and publication.
 The template alone is not an installer download. An existing completed host is
 observed through its verified launcher and keeps its version and data.
+
+The initial local/remote choice has no default Return action. Before unpacking
+a fresh host, setup checks for an existing per-user Amplifier service. A
+competing registration produces an explanation directing the person to their
+existing app or the remote connection choice; its presence is not permission
+to execute, migrate or replace it. Only the installed owner's observation can
+identify its own registration for reuse. Unified retains the final service
+ownership check if registration changes during setup.

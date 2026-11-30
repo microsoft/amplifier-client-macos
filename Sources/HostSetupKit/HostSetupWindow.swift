@@ -12,15 +12,21 @@ import ClientCore
     private let progress = NSProgressIndicator()
     private let connect: (String?) -> Void
     private let browserOnly: Bool
+    private let installer: @Sendable () throws -> HostSetupRunner.Outcome
     private var result: HostSetupResult?
     private var busy = false
     private var trusted = false
     private var retryTrust = false
     private var remoteConnection: HostConnectionWindow?
 
-    public init(browserOnly: Bool = false, connect: @escaping (String?) -> Void) {
+    public convenience init(browserOnly: Bool = false, connect: @escaping (String?) -> Void) {
+        self.init(browserOnly: browserOnly, installer: { try HostSetupRunner.install() }, connect: connect)
+    }
+    init(browserOnly: Bool, installer: @escaping @Sendable () throws -> HostSetupRunner.Outcome,
+         connect: @escaping (String?) -> Void) {
         self.connect = connect
         self.browserOnly = browserOnly
+        self.installer = installer
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 360),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Set up Amplifier"; window.isReleasedWhenClosed = false
@@ -36,7 +42,10 @@ import ClientCore
             detail.stringValue = "Everything you need is included. Amplifier runs in the background, including after you sign in. You use it in your browser; the companion app is optional."
         }
         primary.bezelStyle = .rounded; primary.target = self; primary.action = #selector(continueSetup)
-        primary.keyEquivalent = "\r"
+        // Opening/activating this choice is not permission to install locally.
+        // Keep ordinary Tab/Space activation, but do not consume an incidental
+        // Return intended for the previously focused application.
+        primary.keyEquivalent = ""
         other.bezelStyle = .rounded; other.target = self; other.action = #selector(connectElsewhere)
         progress.style = .spinning; progress.controlSize = .small; progress.isHidden = true
         window.contentView?.addSubview(stack)
@@ -104,9 +113,10 @@ import ClientCore
             return
         }
         working("Setting up Amplifier and checking that it is ready. You can keep using your Mac.")
+        let install = installer
         Task { [weak self] in
             do {
-                let outcome = try await Task.detached { try HostSetupRunner.install() }.value
+                let outcome = try await Task.detached { try install() }.value
                 guard let self else { return }; self.settled(); self.result = outcome.result
                 self.heading.stringValue = "Connect securely"
                 self.detail.stringValue = "Allow this Mac to recognize its Amplifier connection. macOS may ask you to confirm. This lets the app and your browser open Amplifier securely."

@@ -30,6 +30,23 @@ public enum HostSetupRunner {
     static var destination: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Amplifier Host", isDirectory: true)
     }
+    static var serviceRegistration: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/com.microsoft.amplifier-unified.plist")
+    }
+    /// Presence is a conflict, not authority to run or replace that service.
+    /// Only our installed launcher's authenticated observation can identify its
+    /// own registration. Unified still checks ownership when starting it.
+    static func checkServiceRegistration(at path: URL, belongsToInstallation: Bool = false) throws {
+        guard !belongsToInstallation else { return }
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: path.path)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return
+        } catch {
+            throw HostSetupError.incomplete("Amplifier’s existing background setup could not be checked. Its files are kept. You can still connect to another computer.")
+        }
+        throw HostSetupError.existingInstallation
+    }
     private static func hash(_ file: URL) throws -> String {
         let input = try FileHandle(forReadingFrom: file); defer { try? input.close() }
         var hash = SHA256()
@@ -93,17 +110,25 @@ public enum HostSetupRunner {
         return (process.terminationStatus, try read(log, limit: 1_048_576))
     }
     public static func install() throws -> Outcome {
+        try install(destination: destination, serviceRegistration: serviceRegistration, support: support)
+    }
+    static func install(destination: URL, serviceRegistration: URL, support: URL?) throws -> Outcome {
+        let files = FileManager.default
+        let root = destination.resolvingSymlinksInPath()
+        let launcher = root.appendingPathComponent("bin/amplifier-unified")
+        if !files.fileExists(atPath: launcher.path) {
+            // A uv or other existing installation uses the same per-user
+            // service. Explain that before unpacking a competing host.
+            try checkServiceRegistration(at: serviceRegistration)
+        }
         guard let support else { throw HostSetupError.unavailable }
         let selection = try HostPayload(data: read(support.appendingPathComponent("delivery.json"), limit: 16_384), target: target)
         let archive = support.appendingPathComponent("host.zip")
         let manifest = support.appendingPathComponent("host.manifest.json")
         guard try hash(archive) == selection.archiveSHA256, try hash(manifest) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
-        let files = FileManager.default
         let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Setup-" + UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { if !files.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) { try? files.removeItem(at: stage) } }
-        let root = destination.resolvingSymlinksInPath()
-        let launcher = root.appendingPathComponent("bin/amplifier-unified")
         if files.fileExists(atPath: launcher.path) {
             // An existing host keeps its own version, data and updater. Read
             // authenticated readiness through that host's verified launcher.
@@ -116,6 +141,8 @@ public enum HostSetupRunner {
             }
             var result = try observe()
             if !result.ready {
+                try checkServiceRegistration(at: serviceRegistration,
+                                             belongsToInstallation: result.service?.registered == true)
                 // Same registration starts a stopped service; its owner
                 // refuses a different definition and leaves a live host alone.
                 let started = try run(launcher, ["--consumer-setup-service"], directory: stage)
@@ -125,6 +152,7 @@ public enum HostSetupRunner {
             guard result.ready else { throw HostSetupError.incomplete(result.service?.message ?? "Amplifier has not finished starting. You can check setup again.") }
             return Outcome(result: result, browserTrusted: false)
         }
+        try checkServiceRegistration(at: serviceRegistration)
         let extracted = stage.appendingPathComponent("payload", isDirectory: true)
         let unpack = try run(URL(fileURLWithPath: "/usr/bin/ditto"), ["-x", "-k", archive.path, extracted.path], directory: stage)
         guard unpack.0 == 0, try hash(extracted.appendingPathComponent("bundle.json")) == selection.manifestSHA256 else { throw HostSetupError.invalidPackage }
