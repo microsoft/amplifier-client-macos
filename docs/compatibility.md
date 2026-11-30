@@ -1,5 +1,21 @@
 # Contract and host compatibility record
 
+## Consumer migration candidate (2026-11-30)
+
+Standalone Setup now uses Unified's structured discovery and durable operations
+from `efac24a06` for recognized script installations and fresh installs. It keeps
+the installation's data roots and identity, follows the backend's explicit
+Continue/Start permissions, and treats an uncertain operation as observation-only.
+An explicit Update can pause an unchanged idle installation through its normal
+service owner; discovery never stops or starts it.
+
+The native adapter at `f1668cc56b86c2c8b4cb824d48e8ce38fea318aa` passed 46 focused
+Mac tests, including all 11 actual backend replies. Existing custom installation
+locations and saved HTTPS addresses retain their certificate checks. These are
+source interoperability results. Signed Setup, actual fresh installation,
+install-over migration and real-model qualification remain separate requirements
+before the corresponding platform download is advertised as ready.
+
 ## Complete-download candidate (2026-11-28)
 
 The local setup adapter targets Unified's structured setup at
