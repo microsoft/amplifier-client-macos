@@ -23,8 +23,11 @@ import ClientCore
     private var remoteConnection: HostConnectionWindow?
 
     public convenience init(browserOnly: Bool = false, recoveryOnly: Bool = false, connect: @escaping (String?) -> Void) {
+        let repair: (@Sendable () throws -> HostSetupRunner.RecoveryOutcome)?
+        if recoveryOnly { repair = { try HostSetupRunner.recover() } }
+        else { repair = nil }
         self.init(browserOnly: browserOnly, installer: { try HostSetupRunner.install() },
-                  recovery: recoveryOnly ? { try HostSetupRunner.recover() } : nil, connect: connect)
+                  recovery: repair, connect: connect)
     }
     init(browserOnly: Bool, installer: @escaping @Sendable () throws -> HostSetupRunner.Outcome,
          browserTrust: @escaping @Sendable (HostSetupResult, Bool) throws -> Void = { try HostSetupRunner.allowLocalBrowser($0, retrySettled: $1) },
