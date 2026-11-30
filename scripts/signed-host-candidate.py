@@ -16,28 +16,94 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def validate_original(checkout, source, run_id, target):
-    if target not in TARGETS or not re.fullmatch('[a-f0-9]{40}', source) or not re.fullmatch('[0-9]+', run_id):
-        raise ValueError('Select an exact Unified source, original run and Mac target')
+def exact_checkout(checkout, source, label):
+    if not isinstance(source, str) or not re.fullmatch('[a-f0-9]{40}', source):
+        raise ValueError('Select an exact ' + label + ' source')
     actual = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
-    if actual != source:
-        raise ValueError('Canonical producer checkout does not match its source')
+    dirty = subprocess.check_output(['git', '-C', str(checkout), 'status', '--porcelain'], text=True).strip()
+    if actual != source or dirty:
+        raise ValueError(label + ' checkout must be clean and match its exact source')
+
+
+def run_identity(source, run_id, attempt):
+    if (not isinstance(source, str) or not re.fullmatch('[a-f0-9]{40}', source)
+            or not re.fullmatch('[1-9][0-9]*', str(run_id))
+            or not re.fullmatch('[1-9][0-9]*', str(attempt))):
+        raise ValueError('Select exact source, positive run ID and attempt')
+    return {'repository': 'microsoft/amplifier-unified', 'revision': source,
+            'run_id': str(run_id), 'run_attempt': str(attempt)}
+
+
+def canonical_inputs(checkout):
     spec = importlib.util.spec_from_file_location('canonical_inputs', checkout / 'scripts/consumer_desktop_inputs.py')
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+def validate_original(checkout, source, run_id, target, *, producer_source=None,
+                      original_attempt=1, application_checkout=None,
+                      application_run=None, application_attempt=1):
+    producer_source = producer_source or source
+    host = run_identity(producer_source, run_id, original_attempt)
+    run_id = host['run_id']
+    if target not in TARGETS or (producer_source != source and not application_run):
+        raise ValueError('Separate producer sources require an original application run')
+    exact_checkout(checkout, producer_source, 'Producer')
+    exact_checkout(application_checkout or checkout, source, 'Application')
+    module = canonical_inputs(checkout)
     def request(path):
         return json.loads(subprocess.check_output(['gh', 'api', path], text=True))
     run = request('repos/microsoft/amplifier-unified/actions/runs/' + run_id)
-    jobs = request('repos/microsoft/amplifier-unified/actions/runs/' + run_id + '/jobs?per_page=100')
+    if (str(run.get('id')) != host['run_id'] or str(run.get('run_attempt')) != host['run_attempt']
+            or run.get('path') != '.github/workflows/consumer-host-candidates.yml'):
+        raise ValueError('Select the exact native producer workflow and attempt')
+    jobs = request('repos/microsoft/amplifier-unified/actions/runs/' + run_id
+                   + '/attempts/' + host['run_attempt'] + '/jobs?per_page=100')
     if jobs['total_count'] != len(jobs['jobs']):
         raise ValueError('The full original job evidence is required')
-    module.validate_host_run(run, jobs['jobs'], source=source, target=target)
-    prepare = [job for job in jobs['jobs'] if job.get('name') == 'prepare-candidate']
-    if len(prepare) != 1 or prepare[0].get('conclusion') != 'success':
-        raise ValueError('Select the run that produced its own exact wheel and resolution inputs')
+    module.validate_host_run(run, jobs['jobs'], source=producer_source, target=target)
+    if application_run:
+        app = run_identity(source, application_run, application_attempt)
+        observed = request('repos/microsoft/amplifier-unified/actions/runs/' + app['run_id'])
+        if str(observed.get('id')) != app['run_id']:
+            raise ValueError('The original application run identity changed')
+        module.validate_application_run(observed, source=source, attempt=int(app['run_attempt']))
+    else:
+        prepare = [job for job in jobs['jobs'] if job.get('name') == 'prepare-candidate']
+        if (len(prepare) != 1 or prepare[0].get('status') != 'completed'
+                or prepare[0].get('conclusion') != 'success'):
+            raise ValueError('Select the run that produced its own exact wheel and resolution inputs')
 
 
-def receipt(payload, native_output, inputs, *, source, target, original_run, producer_source, producer_run):
+def validate_frozen_application(inputs, *, source, application_run, application_attempt):
+    if not application_run:
+        return
+    selected = run_identity(source, application_run, application_attempt)
+    saved = json.loads((Path(inputs) / 'frozen/application-run.json').read_bytes())
+    if (any(saved.get(key) != value for key, value in selected.items())
+            or saved.get('workflow') != '.github/workflows/release.yml'
+            or saved.get('status') != 'completed' or saved.get('conclusion') != 'success'):
+        raise ValueError('Frozen native inputs belong to a different original application run')
+
+
+def receipt(payload, native_output, inputs, *, source, target, original_run, producer_source, producer_run,
+            unified_producer_source=None, original_attempt=1, application_run=None,
+            application_attempt=1, producer_attempt=1):
     payload, native_output, inputs = map(Path, (payload, native_output, inputs))
+    unified_producer_source = unified_producer_source or source
+    if unified_producer_source != source and not application_run:
+        raise ValueError('Separate producer sources require an original application run')
+    run_identity(producer_source, producer_run, producer_attempt)
+    host_producer = run_identity(unified_producer_source, original_run, original_attempt)
+    application = run_identity(source, application_run or original_run,
+                               application_attempt if application_run else original_attempt)
+    validate_frozen_application(inputs, source=source, application_run=application_run,
+                                application_attempt=application_attempt)
+    if application_run:
+        prepared = json.loads((native_output / 'producer-inputs.json').read_bytes())
+        if (prepared.get('source') != source or prepared.get('applicationSource') != source
+                or prepared.get('producerSource') != unified_producer_source):
+            raise ValueError('The native build lost its separate producer/application source binding')
     bundle = json.loads((payload / 'bundle.json').read_bytes())
     candidate = json.loads((native_output / 'candidate.json').read_bytes())
     first_chat = json.loads((native_output / 'first-chat/first-chat-result.json').read_bytes())
@@ -63,6 +129,8 @@ def receipt(payload, native_output, inputs, *, source, target, original_run, pro
     return {'schema_version': 1, 'product': 'amplifier-unified', 'version': bundle['version'],
             'source': source, 'target': target,
             'producer': {'repository': 'microsoft/amplifier-client-macos', 'revision': producer_source, 'run_id': producer_run},
+            'producer_run_attempt': str(producer_attempt),
+            'application': application, 'host_producer': host_producer,
             'original_inputs': {'repository': 'microsoft/amplifier-unified', 'run_id': original_run,
                                 'source': source, 'files': inventory},
             'archive': {'name': archive.name, 'sha256': sha256(archive), 'bytes': archive.stat().st_size},
@@ -101,22 +169,36 @@ def notarize(native_output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('validate', 'notarize', 'receipt'))
+    parser.add_argument('operation', choices=('validate', 'validate-inputs', 'notarize', 'receipt'))
     parser.add_argument('--checkout', type=Path, required=True)
     parser.add_argument('--source', required=True)
     parser.add_argument('--original-run', required=True)
+    parser.add_argument('--producer-source')
+    parser.add_argument('--original-attempt', type=int, default=1)
+    parser.add_argument('--application-checkout', type=Path)
+    parser.add_argument('--application-run')
+    parser.add_argument('--application-attempt', type=int, default=1)
     parser.add_argument('--target', choices=TARGETS, required=True)
     parser.add_argument('--inputs', type=Path)
     parser.add_argument('--native-output', type=Path)
     args = parser.parse_args()
     if args.operation == 'validate':
-        validate_original(args.checkout, args.source, args.original_run, args.target)
+        validate_original(args.checkout, args.source, args.original_run, args.target,
+                          producer_source=args.producer_source, original_attempt=args.original_attempt,
+                          application_checkout=args.application_checkout, application_run=args.application_run,
+                          application_attempt=args.application_attempt)
+    elif args.operation == 'validate-inputs':
+        validate_frozen_application(args.inputs, source=args.source, application_run=args.application_run,
+                                    application_attempt=args.application_attempt)
     elif args.operation == 'notarize':
         notarize(args.native_output)
     else:
         value = receipt(args.native_output / 'host', args.native_output, args.inputs,
                         source=args.source, target=args.target, original_run=args.original_run,
-                        producer_source=os.environ['GITHUB_SHA'], producer_run=os.environ['GITHUB_RUN_ID'])
+                        producer_source=os.environ['GITHUB_SHA'], producer_run=os.environ['GITHUB_RUN_ID'],
+                        unified_producer_source=args.producer_source, original_attempt=args.original_attempt,
+                        application_run=args.application_run, application_attempt=args.application_attempt,
+                        producer_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
         (args.native_output / 'SIGNED-HOST-INFO.json').write_text(json.dumps(value, indent=2) + '\n')
 
 
