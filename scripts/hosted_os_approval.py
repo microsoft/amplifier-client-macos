@@ -17,8 +17,30 @@ import stat
 import subprocess
 
 
+OPERATIONS = frozenset({'account-password-set', 'account-password-verify',
+                        'certificate-prompt-inspect', 'certificate-prompt-submit'})
+PASSWORD_STAGES = frozenset({'private-input', 'local-account-identity',
+                            'change-account-password', 'verify-account-password'})
+UI_STAGES = frozenset({'certificate-approval-ui'})
+TRANSPORT_STAGES = frozenset({'helper-exit', 'helper-output', 'helper-timeout', 'helper-start'})
+PROGRESS = ('hosted-account-verified', 'security-agent-verified', 'submission-fenced',
+            'owner-marker-created', 'password-file-created', 'password-set-started',
+            'password-set-confirmed', 'password-verification-started', 'password-verified',
+            'prompt-submission-started', 'prompt-submission-confirmed')
+
+
 class ApprovalError(ValueError):
-    pass
+    def __init__(self, message, *, operation=None, stage=None, exit_code=None):
+        super().__init__(message)
+        self.operation = operation if operation in OPERATIONS else None
+        allowed = PASSWORD_STAGES if self.operation in {'account-password-set', 'account-password-verify'} else UI_STAGES
+        self.stage = stage if isinstance(stage, str) and stage in allowed | TRANSPORT_STAGES else None
+        self.exit_code = exit_code if type(exit_code) is int and -255 <= exit_code <= 255 else None
+
+    def public_result(self, progress):
+        # Only fixed source-owned words and a finite process status leave here.
+        return {'operation': self.operation, 'stage': self.stage, 'exitCode': self.exit_code,
+                'progress': [step for step in PROGRESS if step in progress]}
 
 
 def require(condition, message):
@@ -153,19 +175,39 @@ function run(argv) {
 
 
 def call(script, args, *, elevated=False, timeout=30):
+    operation = None
+    if script == PASSWORD_JXA and args and args[0] in {'set', 'verify'}:
+        operation = 'account-password-' + args[0]
+    elif script == PROMPT_JXA and args and args[0] in {'inspect', 'submit'}:
+        operation = 'certificate-prompt-' + args[0]
+    require(operation in OPERATIONS, 'Unknown OS approval helper operation')
     command = (['/usr/bin/sudo', '-n'] if elevated else []) + [
         '/usr/bin/osascript', '-l', 'JavaScript', '-', *map(str, args)]
     try:
         completed = subprocess.run(command, input=script, capture_output=True, text=True, timeout=timeout)
-        require(completed.returncode == 0 and len(completed.stdout) <= 4096,
-                'Owned OS approval helper did not complete')
+    except subprocess.TimeoutExpired:
+        raise ApprovalError('Owned OS approval result is unknown; do not replay it',
+                            operation=operation, stage='helper-timeout') from None
+    except OSError:
+        raise ApprovalError('Owned OS approval helper did not start',
+                            operation=operation, stage='helper-start') from None
+    if completed.returncode != 0:
+        raise ApprovalError('Owned OS approval helper did not complete',
+                            operation=operation, stage='helper-exit', exit_code=completed.returncode)
+    try:
+        if len(completed.stdout) > 4096:
+            raise ValueError()
         result = json.loads(completed.stdout)
-        require(isinstance(result, dict) and result.get('ok') is True,
-                'Owned OS approval helper did not confirm its operation')
-        return result
-    except (subprocess.TimeoutExpired, json.JSONDecodeError):
-        raise ApprovalError('Owned OS approval result is unknown; do not replay it') from None
-    # Deliberately discard all subprocess stdout/stderr; no credential logs.
+        if not isinstance(result, dict):
+            raise ValueError()
+    except ValueError:
+        raise ApprovalError('Owned OS approval result is unknown; do not replay it',
+                            operation=operation, stage='helper-output', exit_code=completed.returncode) from None
+    if result.get('ok') is not True:
+        # Preserve only a fixed stage, never raw subprocess output or errors.
+        raise ApprovalError('Owned OS approval helper did not confirm its operation',
+                            operation=operation, stage=result.get('stage'), exit_code=completed.returncode)
+    return result
 
 
 def private_json(path, value):
@@ -188,6 +230,7 @@ class Consent:
         self.file = self.private / 'os-approval-password.json'
         self.marker = Path(output) / 'os-approval-owner.json'
         self.attempted = False
+        self.progress = ['hosted-account-verified']
 
     def inspect(self):
         return call(PROMPT_JXA, ['inspect', '', '', self.identity['account'], self.identity['fullName']])
@@ -208,15 +251,23 @@ class Consent:
         subprocess.run(['/usr/bin/codesign', '--verify', '--strict',
                         '-R=anchor apple and identifier "com.apple.SecurityAgent"', str(executable)],
                        capture_output=True, check=True, timeout=20)
+        self.progress.append('security-agent-verified')
         self.attempted = True  # Fences all password/UI effects before the first one.
+        self.progress.append('submission-fenced')
         private_json(self.marker, {**self.identity, 'passwordFile': str(self.file)})
+        self.progress.append('owner-marker-created')
         private_json(self.file, {**self.identity, 'password': 'Aa1!' + secrets.token_hex(28)})
+        self.progress.extend(['password-file-created', 'password-set-started'])
         call(PASSWORD_JXA, ['set', self.file], elevated=True)
+        self.progress.extend(['password-set-confirmed', 'password-verification-started'])
         call(PASSWORD_JXA, ['verify', self.file])
+        self.progress.extend(['password-verified', 'prompt-submission-started'])
         result = call(PROMPT_JXA, ['submit', str(pid), self.file,
                                  self.identity['account'], self.identity['fullName']])
         require(result.get('submitted') is True, 'Normal OS approval input was not confirmed')
+        self.progress.append('prompt-submission-confirmed')
         return {'normalOSPromptSubmitted': True, 'accountPasswordVerified': True,
+                'progress': list(self.progress),
                 'accountPasswordDisposition': 'Owned disposable runner account; removed with that VM',
                 'trustOrPolicyBypass': False, 'keychainOperationPerformed': False}
 

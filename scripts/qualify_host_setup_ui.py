@@ -463,6 +463,9 @@ class Journey:
             self.report['failureSnapshot'] = {'available': False, 'errorType': type(error).__name__}
 
     def record_error(self, error):
+        if isinstance(error, hosted_os_approval.ApprovalError):
+            self.report['osApprovalFailure'] = error.public_result(
+                getattr(getattr(self, 'consent', None), 'progress', ()))
         self.report['error'] = {'type': type(error).__name__, 'operation': self.sequence,
             'phase': self.phase,
             'message': (public_diagnostic(str(error), secrets=self.redactions, private=self.private)

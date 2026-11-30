@@ -42,6 +42,46 @@ class AccountTests(unittest.TestCase):
         self.assertNotIn('secret-sentinel', str(failure.exception))
 
 
+class DiagnosticTests(unittest.TestCase):
+    def test_fixed_helper_stage_reaches_final_result_without_raw_output(self):
+        import qualify_host_setup_ui as fixture
+        for script, action, stage, operation in [
+            (approval.PASSWORD_JXA, 'set', 'change-account-password', 'account-password-set'),
+            (approval.PASSWORD_JXA, 'verify', 'verify-account-password', 'account-password-verify'),
+            (approval.PROMPT_JXA, 'submit', 'certificate-approval-ui', 'certificate-prompt-submit')]:
+            with self.subTest(action=action):
+                output = json.dumps({'ok': False, 'stage': stage, 'error': 'private-sentinel'})
+                with patch.object(approval.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, output, 'private-stderr')):
+                    with self.assertRaises(approval.ApprovalError) as caught:
+                        approval.call(script, [action, '/private/input'])
+                journey = fixture.Journey.__new__(fixture.Journey)
+                journey.report = {}; journey.phase = 'native-os-approval'; journey.sequence = 131
+                journey.consent = SimpleNamespace(progress=['submission-fenced', 'private-sentinel'])
+                journey.record_error(caught.exception)
+                self.assertEqual(journey.report['osApprovalFailure'], {
+                    'operation': operation, 'stage': stage, 'exitCode': 0, 'progress': ['submission-fenced']})
+                self.assertNotIn('private-sentinel', json.dumps(journey.report))
+                self.assertNotIn('private-stderr', json.dumps(journey.report))
+
+    def test_unknown_stage_exit_and_timeout_are_finite_without_raw_errors(self):
+        cases = [
+            (subprocess.CompletedProcess([], 0, '{"ok":false,"stage":"private-sentinel"}', ''), None, None, 0),
+            (subprocess.CompletedProcess([], 0, '{"ok":false,"stage":{"private":"sentinel"}}', ''), None, None, 0),
+            (subprocess.CompletedProcess([], 1, 'private-sentinel', 'private-stderr'), None, 'helper-exit', 1),
+            (subprocess.CompletedProcess([], 0, 'private-sentinel', 'private-stderr'), None, 'helper-output', 0),
+            (None, subprocess.TimeoutExpired('private-sentinel', 30, output='private-output', stderr='private-stderr'), 'helper-timeout', None),
+        ]
+        for completed, error, stage, code in cases:
+            with self.subTest(stage=stage, code=code):
+                with patch.object(approval.subprocess, 'run', return_value=completed, side_effect=error):
+                    with self.assertRaises(approval.ApprovalError) as caught:
+                        approval.call(approval.PASSWORD_JXA, ['set', '/private/input'])
+                public = caught.exception.public_result(['password-set-started'])
+                self.assertEqual(public, {'operation': 'account-password-set', 'stage': stage,
+                                         'exitCode': code, 'progress': ['password-set-started']})
+                self.assertNotIn('private-', json.dumps(public) + str(caught.exception))
+
+
 class PrivatePasswordTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
@@ -105,6 +145,39 @@ class PrivatePasswordTests(unittest.TestCase):
         self.assertTrue(journey.report['cleanup']['osApproval']['passwordFileRemoved'])
         self.assertFalse(journey.report['cleanup']['remainingResources']['disposalObservedByThisProcess'])
         self.assertNotIn('private-sentinel', (journey.evidence / 'result.json').read_text())
+
+    def test_password_set_failure_keeps_exact_progress_fences_replay_and_cleans_file(self):
+        consent = approval.Consent(self.private, self.output)
+        executable = Path('/System/Library/SecurityAgent')
+        original_stat = Path.stat
+        original_is_file = Path.is_file
+
+        def stat(path, *args, **kwargs):
+            return SimpleNamespace(st_uid=0) if path == executable else original_stat(path, *args, **kwargs)
+
+        def run(command, **kwargs):
+            if command[0] == '/bin/ps':
+                return subprocess.CompletedProcess(command, 0, str(executable) + '\n', '')
+            if command[0] == '/usr/bin/codesign':
+                return subprocess.CompletedProcess(command, 0, '', '')
+            return subprocess.CompletedProcess(command, 0,
+                '{"ok":false,"stage":"change-account-password","error":"private-sentinel"}', '')
+
+        prompt = {'present': True, 'kind': 'certificate-trust', 'accountMatched': True, 'pid': 42}
+        with patch.object(Path, 'stat', stat), patch.object(Path, 'is_file', lambda p: p == executable or original_is_file(p)), \
+                patch.object(approval.subprocess, 'run', side_effect=run) as calls:
+            with self.assertRaises(approval.ApprovalError) as caught:
+                consent.submit(prompt)
+            count = calls.call_count
+            with self.assertRaises(approval.ApprovalError): consent.submit(prompt)
+            self.assertEqual(calls.call_count, count)
+        self.assertTrue(consent.attempted)
+        self.assertEqual(caught.exception.public_result(consent.progress), {
+            'operation': 'account-password-set', 'stage': 'change-account-password', 'exitCode': 0,
+            'progress': ['hosted-account-verified', 'security-agent-verified', 'submission-fenced',
+                         'owner-marker-created', 'password-file-created', 'password-set-started']})
+        self.assertTrue(consent.file.exists())
+        self.assertTrue(approval.cleanup(self.output)['passwordFileRemoved'])
 
 
 class WindowPrivacyTests(unittest.TestCase):
