@@ -14,22 +14,30 @@ import ClientCore
     private let browserOnly: Bool
     private let installer: @Sendable () throws -> HostSetupRunner.Outcome
     private let browserTrust: @Sendable (HostSetupResult, Bool) throws -> Void
+    private let recovery: (@Sendable () throws -> HostSetupRunner.RecoveryOutcome)?
+    private var recoveryFinished = false
     private var result: HostSetupResult?
     private var busy = false
     private var trusted = false
     private var retryTrust = false
     private var remoteConnection: HostConnectionWindow?
 
-    public convenience init(browserOnly: Bool = false, connect: @escaping (String?) -> Void) {
-        self.init(browserOnly: browserOnly, installer: { try HostSetupRunner.install() }, connect: connect)
+    public convenience init(browserOnly: Bool = false, recoveryOnly: Bool = false, connect: @escaping (String?) -> Void) {
+        let repair: (@Sendable () throws -> HostSetupRunner.RecoveryOutcome)?
+        if recoveryOnly { repair = { try HostSetupRunner.recover() } }
+        else { repair = nil }
+        self.init(browserOnly: browserOnly, installer: { try HostSetupRunner.install() },
+                  recovery: repair, connect: connect)
     }
     init(browserOnly: Bool, installer: @escaping @Sendable () throws -> HostSetupRunner.Outcome,
          browserTrust: @escaping @Sendable (HostSetupResult, Bool) throws -> Void = { try HostSetupRunner.allowLocalBrowser($0, retrySettled: $1) },
+         recovery: (@Sendable () throws -> HostSetupRunner.RecoveryOutcome)? = nil,
          connect: @escaping (String?) -> Void) {
         self.connect = connect
         self.browserOnly = browserOnly
         self.installer = installer
         self.browserTrust = browserTrust
+        self.recovery = recovery
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 360),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Set up Amplifier"; window.isReleasedWhenClosed = false
@@ -43,6 +51,13 @@ import ClientCore
         if browserOnly {
             heading.stringValue = "Set up Amplifier on this Mac"
             detail.stringValue = "Everything you need is included. Amplifier runs in the background, including after you sign in. You use it in your browser; the companion app is optional."
+        }
+        if recovery != nil {
+            window.title = "Repair Amplifier"
+            heading.stringValue = "Repair your existing Amplifier"
+            detail.stringValue = "Repair a known update problem by removing only verified generated cache files. Your chats, settings and running work stay in place. Then continue the normal update in Amplifier. This download does not install a new copy."
+            primary.title = "Repair Amplifier"
+            other.isHidden = true
         }
         primary.bezelStyle = .rounded; primary.target = self; primary.action = #selector(continueSetup)
         // Opening/activating this choice is not permission to install locally.
@@ -85,6 +100,27 @@ import ClientCore
     }
     @objc private func continueSetup() {
         guard !busy, !primary.isHidden else { return }
+        if let recovery {
+            if recoveryFinished { close(); connect(nil); return }
+            working("Checking and repairing the existing installation. Your running work stays in place.")
+            Task { [weak self] in
+                do {
+                    let outcome = try await Task.detached { try recovery() }.value
+                    guard let self else { return }; self.settled(); self.recoveryFinished = true
+                    self.heading.stringValue = outcome.result.status == "repaired" ? "Repair complete" : "No repair needed"
+                    self.detail.stringValue = outcome.observed
+                        ? "Open your existing Amplifier and continue its normal update. Your chats and settings are kept."
+                        : "The installation files passed recovery, but the existing app’s status could not be confirmed. Open your existing Amplifier to check it and continue the normal update."
+                    self.primary.title = "Done"
+                } catch {
+                    guard let self else { return }; self.settled(); self.recoveryFinished = true
+                    self.heading.stringValue = "Recovery needs attention"
+                    self.detail.stringValue = error.localizedDescription
+                    self.primary.title = "Close"
+                }
+            }
+            return
+        }
         if let result, trusted {
             if browserOnly {
                 do { try HostSetupRunner.open(result); close(); connect(result.network?.origin) }

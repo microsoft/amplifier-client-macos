@@ -5,16 +5,20 @@ cd "$(dirname "$0")/.."
 tempo_app=${1:-"$PWD/dist/Amplifier.app"}
 tempo_dmg=${2:-"$PWD/dist/Amplifier-macOS.dmg"}
 tempo_kind=${3:-desktop}
-[[ "$tempo_kind" == desktop || "$tempo_kind" == host-setup ]] || { echo 'Choose desktop or host-setup.' >&2; exit 1; }
+[[ "$tempo_kind" == desktop || "$tempo_kind" == host-setup || "$tempo_kind" == host-recovery ]] || { echo 'Choose desktop, host-setup or host-recovery.' >&2; exit 1; }
 tempo_stage=$(mktemp -d)
 trap 'rm -rf "$tempo_stage"' EXIT
 ditto "$tempo_app" "$tempo_stage/$(basename "$tempo_app")"
-ln -s /Applications "$tempo_stage/Applications"
 tempo_volume='Amplifier for Mac'
-if [[ "$tempo_kind" == host-setup ]]; then
+if [[ "$tempo_kind" == host-recovery ]]; then
+  cp Repair-Host.txt "$tempo_stage/Repair.txt"
+  tempo_volume='Amplifier Recovery'
+elif [[ "$tempo_kind" == host-setup ]]; then
+  ln -s /Applications "$tempo_stage/Applications"
   cp Install-Host-Setup.txt "$tempo_stage/Install.txt"
   tempo_volume='Amplifier Host Setup'
 else
+  ln -s /Applications "$tempo_stage/Applications"
   if [[ -f "$tempo_app/Contents/Resources/Host/delivery.json" ]]; then
     cp Install-Complete.txt "$tempo_stage/Install.txt"
   else

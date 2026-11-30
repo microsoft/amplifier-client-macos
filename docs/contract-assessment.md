@@ -1,5 +1,17 @@
 # Mac contract assessment and work derived from gaps
 
+## Existing-host recovery candidate (2026-11-30)
+
+The [recovery-only download](host-recovery.md) addresses MR4/MR6 continuity when
+recognized generated Python caches prevent the old launcher from validating its
+otherwise unchanged payload. It reuses the native setup window and signed DMG
+producer, runs the new canonical recovery command before old observation, and
+keeps host updates, service lifecycle, data and trust with their existing owners.
+Source checks cover exact-root result handling, command ordering, refusal,
+original-host byte preservation and separate producer/application identities.
+Native compilation, signed-package interaction and public delivery require their
+own exact-source receipts; this entry does not claim them from source tests.
+
 ## Complete-download work (2026-11-28)
 
 MR4 now includes the approved optional full download. The draft adds a first-run

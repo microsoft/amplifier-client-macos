@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import shutil
 import plistlib
+import re
 import tempfile
 import zipfile
 import sys
@@ -20,12 +21,14 @@ ROOT = Path(__file__).resolve().parents[1]
 def validate_setup_archive(archive, metadata):
     """Check the standalone container still carries the selected original host."""
     with zipfile.ZipFile(archive) as package:
-        prefix = 'Amplifier Host Setup.app/Contents/'
+        recovery = metadata.get('recoveryOnly', False)
+        prefix = ('Amplifier Recovery.app' if recovery else 'Amplifier Host Setup.app') + '/Contents/'
         info = plistlib.loads(package.read(prefix + 'Info.plist'))
         if (info.get('CFBundleIdentifier') != 'com.microsoft.amplifier.host-setup'
                 or info.get('CFBundleExecutable') != 'AmplifierHostSetup'
                 or info.get('CFBundleShortVersionString') != metadata['native']['version']
-                or info.get('CFBundleVersion') != metadata['native']['build']):
+                or info.get('CFBundleVersion') != metadata['native']['build']
+                or info.get('AmplifierRecoveryOnly', False) is not recovery):
             raise ValueError('Standalone setup identity changed')
         for name, selected in (('host.zip', 'archive_sha256'), ('host.manifest.json', 'manifest_sha256')):
             with package.open(prefix + 'Resources/Host/' + name) as source:
@@ -33,14 +36,19 @@ def validate_setup_archive(archive, metadata):
                     raise ValueError('Standalone setup changed its selected host bytes')
 
 
-def compose_setup(selection, output, checkout, archive):
+def compose_setup(selection, output, checkout, archive, *, producer_source=None, recovery_only=False):
     """Use the same sealed host and existing Mac setup/signing owners."""
     output, checkout, archive = [Path(path).resolve() for path in (output, checkout, archive)]
     if os.environ.get('AMPLIFIER_REQUIRE_NOTARIZATION') != '1':
         raise ValueError('Standalone setup requires the normal signed/notarized owner')
     actual = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
-    if actual != selection['source']:
+    selected_producer = producer_source or selection['source']
+    if not re.fullmatch('[0-9a-f]{40}', selected_producer) or actual != selected_producer:
         raise ValueError('Canonical setup composer source changed')
+    if recovery_only:
+        with zipfile.ZipFile(archive) as payload:
+            if 'python/lib/python3.13/site-packages/amplifier_web/consumer_recovery.py' not in payload.namelist():
+                raise ValueError('The selected signed host does not contain the public recovery command')
     native_manifest = output / 'HostSetup/HOST-SETUP-INFO.json'
     native = json.loads(native_manifest.read_bytes())
     source = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
@@ -48,11 +56,12 @@ def compose_setup(selection, output, checkout, archive):
         raise ValueError('Build the standalone native setup from this exact source')
     source_app = output / 'HostSetup/Amplifier Host Setup.app'
     info = plistlib.loads((source_app / 'Contents/Info.plist').read_bytes())
-    metadata = {'schema_version': 1, 'product': 'amplifier-host-installer',
+    metadata = {'schema_version': 1, 'product': 'amplifier-host-recovery' if recovery_only else 'amplifier-host-installer',
                 'target': selection['target'], 'host': selection,
+                'recoveryOnly': recovery_only, 'composerSource': selected_producer,
                 'native': {'repository': REPO, 'source': source, 'version': info['CFBundleShortVersionString'],
                            'build': info['CFBundleVersion'], 'bundleIdentifier': info['CFBundleIdentifier']}}
-    name = f"amplifier-unified-setup-{selection['version']}-{selection['target']}"
+    name = f"amplifier-unified-{'recovery' if recovery_only else 'setup'}-{selection['version']}-{selection['target']}"
     def run(*args):
         subprocess.run([str(arg) for arg in args], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory(prefix='amplifier-host-setup-compose-') as temporary:
@@ -62,11 +71,20 @@ def compose_setup(selection, output, checkout, archive):
             '--host-archive', archive, '--output', composed, '--target', selection['target'],
             '--host-manifest-sha256', selection['manifest_sha256'], '--host-archive-sha256', selection['archive_sha256'])
         app = composed / 'Amplifier Host Setup.app'
+        if recovery_only:
+            info_path = app / 'Contents/Info.plist'
+            recovery_info = plistlib.loads(info_path.read_bytes())
+            recovery_info.update(AmplifierRecoveryOnly=True, CFBundleDisplayName='Amplifier Recovery',
+                                 CFBundleName='Amplifier Recovery')
+            info_path.write_bytes(plistlib.dumps(recovery_info))
+            renamed = composed / 'Amplifier Recovery.app'
+            app.rename(renamed); app = renamed
         (app / 'Contents/Resources/BUILD-INFO.json').write_text(json.dumps(metadata, indent=2) + '\n')
         run('bash', ROOT / 'sign-app.sh', app, 'host-setup')
         run('ditto', '-c', '-k', '--keepParent', app, output / (name + '.zip'))
         run('bash', ROOT / 'notarize-app.sh', app, output / (name + '.zip'))
-        run('bash', ROOT / 'scripts/package-dmg.sh', app, output / (name + '.dmg'), 'host-setup')
+        run('bash', ROOT / 'scripts/package-dmg.sh', app, output / (name + '.dmg'),
+            'host-recovery' if recovery_only else 'host-setup')
     validate_setup_archive(output / (name + '.zip'), metadata)
     metadata.update(assets={name + extension: digest(output / (name + extension)) for extension in ('.zip', '.dmg')},
                     signing={'kind': 'DeveloperID', 'notarized': True, 'diskImageNotarized': True},
@@ -154,6 +172,8 @@ def main():
     parser.add_argument('--run', required=True)
     parser.add_argument('--target', required=True)
     parser.add_argument('--checkout', type=Path)
+    parser.add_argument('--producer-source', help='Exact Unified composer revision, independent of the application source')
+    parser.add_argument('--recovery-only', action='store_true', help='Repair an existing installation; never offer fresh setup')
     parser.add_argument('--output', type=Path, default=Path('dist'))
     parser.add_argument('--candidate-root', type=Path)
     parser.add_argument('--candidate-run')
@@ -173,7 +193,8 @@ def main():
         reuse_candidate(args.candidate_root, args.output, previous, jobs['jobs'], host_run=args.run, selection=row)
         return
     if args.operation == 'host-setup':
-        receipt = compose_setup(row, args.output, args.checkout, args.host_root / 'archive' / row['asset_name'])
+        receipt = compose_setup(row, args.output, args.checkout, args.host_root / 'archive' / row['asset_name'],
+                                producer_source=args.producer_source, recovery_only=args.recovery_only)
         receipt.update(producer={'repository': REPO, 'revision': receipt['native']['source'],
                                  'run_id': os.environ.get('GITHUB_RUN_ID')},
                        hostRun=args.run, hostReceiptSha256=digest(args.host_root / 'SIGNED-HOST-INFO.json'))

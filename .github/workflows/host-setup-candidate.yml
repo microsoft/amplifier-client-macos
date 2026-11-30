@@ -8,6 +8,12 @@ on:
       target:
         type: string
         required: true
+      producer_source:
+        type: string
+        required: false
+      mode:
+        type: string
+        default: setup
   workflow_dispatch:
     inputs:
       host_run:
@@ -18,6 +24,15 @@ on:
         type: choice
         options: [darwin-aarch64, darwin-x86_64]
         default: darwin-aarch64
+      producer_source:
+        description: Exact Unified composer source (blank uses the application source)
+        type: string
+        required: false
+      mode:
+        description: Recovery repairs an existing installation and never offers fresh setup
+        type: choice
+        options: [setup, recovery]
+        default: setup
 permissions:
   contents: read
   actions: read
@@ -31,6 +46,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TARGET: ${{ inputs.target }}
       HOST_RUN: ${{ inputs.host_run }}
+      SETUP_MODE: ${{ inputs.mode || 'setup' }}
+      COMPOSER_SOURCE: ${{ inputs.producer_source }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,7 +65,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/amplifier-unified
-          ref: ${{ steps.host.outputs.source }}
+          ref: ${{ inputs.producer_source || steps.host.outputs.source }}
           path: canonical-unified
           persist-credentials: false
       - name: Check release tooling and select the normal macOS SDK
@@ -60,6 +77,8 @@ jobs:
               output.write('AMPLIFIER_NOTARY_RECEIPTS_DIR=' + os.environ['RUNNER_TEMP'] + '/full-notary-receipts\n')
           PY
           sudo xcode-select -s /Applications/Xcode_26.3.app
+      - name: Check recovery admission and native presentation
+        run: swift test --filter 'HostRecovery|HostSetupAdmission'
       - name: Prepare existing Developer ID and notary owner
         env:
           AMPLIFIER_CERTIFICATE_P12: ${{ secrets.AMPLIFIER_CERTIFICATE_P12 }}
@@ -74,7 +93,15 @@ jobs:
       - name: Compose and sign standalone setup with the original host ZIP
         env:
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
-        run: python3 scripts/package-full-candidate.py host-setup --host-root signed-host --run "$HOST_RUN" --target "$TARGET" --checkout canonical-unified
+        run: |
+          options=()
+          if [ -n "$COMPOSER_SOURCE" ]; then options+=(--producer-source "$COMPOSER_SOURCE"); fi
+          case "$SETUP_MODE" in
+            setup) ;;
+            recovery) options+=(--recovery-only) ;;
+            *) echo 'Unknown setup mode'; exit 1 ;;
+          esac
+          python3 scripts/package-full-candidate.py host-setup --host-root signed-host --run "$HOST_RUN" --target "$TARGET" --checkout canonical-unified "${options[@]}"
       - name: Remove temporary signing credentials
         if: always()
         run: python3 scripts/ci-signing.py cleanup
@@ -95,6 +122,8 @@ jobs:
           path: |
             dist/amplifier-unified-setup-*.zip
             dist/amplifier-unified-setup-*.dmg
+            dist/amplifier-unified-recovery-*.zip
+            dist/amplifier-unified-recovery-*.dmg
             dist/HOST-SETUP-CANDIDATE.json
             dist/notary
           if-no-files-found: warn
