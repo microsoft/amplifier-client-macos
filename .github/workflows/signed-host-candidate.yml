@@ -141,8 +141,10 @@ jobs:
             ${{ runner.temp }}/signed-host/archive
             ${{ runner.temp }}/signed-host/SIGNED-HOST-INFO.json
             ${{ runner.temp }}/signed-host/NOTARY-HOST.json
+            ${{ runner.temp }}/signed-host/candidate.json
             ${{ runner.temp }}/signed-host/producer-inputs.json
             ${{ runner.temp }}/signed-host/inputs/materialization.json
             ${{ runner.temp }}/signed-host/inputs/wheel-receipts.json
+            ${{ runner.temp }}/signed-host/inputs/uv.lock
             ${{ runner.temp }}/signed-host/first-chat/first-chat-result.json
           if-no-files-found: warn

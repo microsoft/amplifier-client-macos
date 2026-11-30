@@ -250,6 +250,8 @@ class SourceBindingTests(unittest.TestCase):
         self.assertLess(workflow.index(' validate-inputs '), workflow.index('Prepare existing Developer ID'))
         self.assertIn('application_args=(--application-checkout "$GITHUB_WORKSPACE/application-unified")', workflow)
         self.assertIn('ref: ${{ inputs.producer_source || inputs.source }}', workflow)
+        for path in ('candidate.json', 'inputs/materialization.json', 'inputs/wheel-receipts.json', 'inputs/uv.lock'):
+            self.assertIn('${{ runner.temp }}/signed-host/' + path, workflow)
 
 
 if __name__ == '__main__':
