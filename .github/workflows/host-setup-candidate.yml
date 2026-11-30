@@ -1,0 +1,129 @@
+name: Signed standalone Mac setup candidate
+on:
+  workflow_call:
+    inputs:
+      host_run:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      producer_source:
+        type: string
+        required: false
+      mode:
+        type: string
+        default: setup
+  workflow_dispatch:
+    inputs:
+      host_run:
+        description: Completed signed standalone host candidate run in this repository
+        type: string
+        required: true
+      target:
+        type: choice
+        options: [darwin-aarch64, darwin-x86_64]
+        default: darwin-aarch64
+      producer_source:
+        description: Exact Unified composer source (blank uses the application source)
+        type: string
+        required: false
+      mode:
+        description: Recovery repairs an existing installation and never offers fresh setup
+        type: choice
+        options: [setup, recovery]
+        default: setup
+permissions:
+  contents: read
+  actions: read
+jobs:
+  host-setup-candidate:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'microsoft/amplifier-client-macos'
+    runs-on: ${{ inputs.target == 'darwin-x86_64' && 'macos-15-intel' || 'macos-15' }}
+    environment: signing
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ inputs.target }}
+      HOST_RUN: ${{ inputs.host_run }}
+      SETUP_MODE: ${{ inputs.mode || 'setup' }}
+      COMPOSER_SOURCE: ${{ inputs.producer_source }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.host_run }}
+          name: amplifier-unified-signed-host-${{ inputs.target }}
+          path: signed-host
+      - name: Verify the exact completed signed host and unchanged notarized archive
+        id: host
+        run: python3 scripts/package-full-candidate.py select --host-root signed-host --run "$HOST_RUN" --target "$TARGET"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/amplifier-unified
+          ref: ${{ inputs.producer_source || steps.host.outputs.source }}
+          path: canonical-unified
+          persist-credentials: false
+      - name: Check release tooling and select the normal macOS SDK
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 - <<'PY'
+          import os
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AMPLIFIER_NOTARY_RECEIPTS_DIR=' + os.environ['RUNNER_TEMP'] + '/full-notary-receipts\n')
+          PY
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+      - name: Check recovery admission and native presentation
+        run: swift test --filter 'HostRecovery|HostSetupAdmission'
+      - name: Prepare existing Developer ID and notary owner
+        env:
+          AMPLIFIER_CERTIFICATE_P12: ${{ secrets.AMPLIFIER_CERTIFICATE_P12 }}
+          AMPLIFIER_CERTIFICATE_PASSWORD: ${{ secrets.AMPLIFIER_CERTIFICATE_PASSWORD }}
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_NOTARY_KEY_P8: ${{ secrets.AMPLIFIER_NOTARY_KEY_P8 }}
+          AMPLIFIER_NOTARY_KEY_ID: ${{ secrets.AMPLIFIER_NOTARY_KEY_ID }}
+          AMPLIFIER_NOTARY_ISSUER_ID: ${{ secrets.AMPLIFIER_NOTARY_ISSUER_ID }}
+        run: python3 scripts/ci-signing.py
+      - name: Build the existing standalone native setup template
+        run: bash scripts/build-host-setup.sh
+      - name: Compose and sign standalone setup with the original host ZIP
+        env:
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+        run: |
+          options=()
+          if [ -n "$COMPOSER_SOURCE" ]; then options+=(--producer-source "$COMPOSER_SOURCE"); fi
+          case "$SETUP_MODE" in
+            setup) ;;
+            recovery) options+=(--recovery-only) ;;
+            *) echo 'Unknown setup mode'; exit 1 ;;
+          esac
+          python3 scripts/package-full-candidate.py host-setup --host-root signed-host --run "$HOST_RUN" --target "$TARGET" --checkout canonical-unified "${options[@]}"
+      - name: Remove temporary signing credentials
+        if: always()
+        run: python3 scripts/ci-signing.py cleanup
+      - name: Collect finite Apple submission evidence
+        if: always()
+        run: |
+          python3 - <<'PYRECEIPT'
+          import os, shutil
+          from pathlib import Path
+          output = Path('dist/notary'); output.mkdir(parents=True, exist_ok=True)
+          for path in (Path(os.environ['RUNNER_TEMP']) / 'full-notary-receipts').glob('*.json'):
+              shutil.copyfile(path, output / path.name)
+          PYRECEIPT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: amplifier-unified-host-setup-${{ inputs.target }}
+          path: |
+            dist/amplifier-unified-setup-*.zip
+            dist/amplifier-unified-setup-*.dmg
+            dist/amplifier-unified-recovery-*.zip
+            dist/amplifier-unified-recovery-*.dmg
+            dist/HOST-SETUP-CANDIDATE.json
+            dist/notary
+          if-no-files-found: warn

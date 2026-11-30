@@ -8,7 +8,10 @@ if [[ -n "${AMPLIFIER_SIGNING_KEYCHAIN:-}" ]]; then tempo_notary_options+=(--key
 tempo_submission=$(mktemp)
 trap 'rm -f "$tempo_submission"' EXIT
 # A rejected or timed-out submission fails the build; there is no unsigned fallback.
-xcrun notarytool submit "$tempo_archive" "${tempo_notary_options[@]}" --wait --timeout 20m --output-format json > "$tempo_submission"
+tempo_notary_status=0
+xcrun notarytool submit "$tempo_archive" "${tempo_notary_options[@]}" --wait --timeout 20m --output-format json > "$tempo_submission" || tempo_notary_status=$?
+python3 "$(dirname "$0")/scripts/notary-receipt.py" "$tempo_archive" "$tempo_submission" "$tempo_notary_status"
+[[ "$tempo_notary_status" == 0 ]] || exit "$tempo_notary_status"
 python3 - "$tempo_submission" <<'PY'
 import json, sys
 result = json.load(open(sys.argv[1]))

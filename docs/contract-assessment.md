@@ -1,5 +1,80 @@
 # Mac contract assessment and work derived from gaps
 
+## Existing-script installation update candidate (2026-11-30)
+
+The approved install-over journey addresses MR4 continuity and MP1 interaction
+economy. Native setup consumes Unified's discovery and adoption owner and offers
+one **Update Amplifier** action for a recognized script installation. Unified
+keeps the existing chat home and owns waiting, handover, rollback and recovery;
+the Mac client presents and observes that operation. Existing consumer installs
+retain their updater. Unknown results do not permit another adoption, Stop
+clearing or input replay. A confirmed stopped migration can offer an explicit
+**Start Amplifier** action bound to the same operation.
+
+Focused native Swift checks on Apple silicon passed 45 tests covering opaque
+selection round-trips, operation identity, explicit activation/start, lost
+responses, window closure, stopped/unsupported installs, recovery and the
+existing browser-trust boundary. They include custom consumer locations,
+preserved HTTPS origins, reopened operations and failed helper replies.
+Completed polling commands remove their temporary requests and logs. A separate
+decoder check replays 11 responses emitted by the actual backend tests; the
+public regression fixture replaces only their temporary path prefix. These
+checks use isolated files and test replies; they do not establish actual
+script-install adoption, OS trust prompts, signed distribution or a complete
+installed journey. Waiting follows the canonical owner's instruction and
+permissions; service handover requires its separate native acceptance.
+
+## Existing-host recovery candidate (2026-11-30)
+
+The [recovery-only download](host-recovery.md) addresses MR4/MR6 continuity when
+recognized generated Python caches prevent the old launcher from validating its
+otherwise unchanged payload. It reuses the native setup window and signed DMG
+producer, runs the new canonical recovery command before old observation, and
+keeps host updates, service lifecycle, data and trust with their existing owners.
+Source checks cover exact-root result handling, command ordering, refusal,
+original-host byte preservation and separate producer/application identities.
+Native compilation, signed-package interaction and public delivery require their
+own exact-source receipts; this entry does not claim them from source tests.
+
+## Complete-download work (2026-11-28)
+
+MR4 now includes the approved optional full download. The draft adds a first-run
+choice, selected-payload validation, Unified setup invocation, certificate
+confirmation and the existing restricted connection flow. Source tests exercise
+selection and result handling. They do not establish native installer acceptance.
+Native evidence below records exact candidates separately from these model
+tests. Interactive trust and pairing, nearby-host selection, real network
+transitions and shared ecosystem-map publication remain separate work.
+
+The receiving-device path is implemented in the same draft: both full-app
+first setup and standalone Host Setup offer **Connect to another computer**.
+The full app also offers **Find a computer** in Connection settings.
+The native file picker previews the canonical helper's comparison code; an
+explicit matching-code action passes the exact preview digest to Unified's
+validator and leaves certificate approval to macOS. Continue opens the browser
+or ordinary companion pairing. This path does not install a local host or ask
+the person to run Terminal. A client-only download does not carry the validator;
+the standalone setup helper supplies that optional receiving-device path.
+Source/native compilation is qualified; actual button/prompt interaction and
+real LAN name resolution remain separate acceptance. Certificate trust alone
+does not establish that the remote host is currently reachable.
+
+The draft now adds a shared saved/nearby picker using the host's existing Bonjour
+publication. Its pure selection and authenticated-probe tests cover malformed
+hints, conflicting advertised origins, duplicate observations, saved pause and
+identity preservation, and changed-host rejection at the original credential
+destination. [Native checks at `425130d`](https://github.com/microsoft/amplifier-client-macos/actions/runs/46221342577)
+passed all 65 core tests, the universal app and standalone setup build, plus the
+existing native checks. Actual browsing remains separate acceptance. The browser
+is scoped to this window; unknown hosts retain the file/code/OS-trust flow. LAN-to-Tailscale alternate-route association remains unimplemented.
+
+The canonical [ARM64 signed host run](https://github.com/microsoft/amplifier-client-macos/actions/runs/46216255234)
+and [Intel signed host run](https://github.com/microsoft/amplifier-client-macos/actions/runs/46217244858)
+passed actual Work first-chat preparation with external networking denied and a
+synthetic inference response. Apple accepted each unchanged canonical host ZIP.
+Those are exact candidate payload results, not public availability, a full-app
+upgrade result or a live-provider claim.
+
 Assessment date: 2026-10-20. This is evidence, not a new promise or a blanket pass.
 Use the [compatibility record](compatibility.md) for source/peer limits and
 [release readiness](release-readiness.md) for the signed candidate record.
@@ -205,3 +280,80 @@ service and session, keeps unread separate from the current status, and counts
 the resulting chat bubbles including working chats. Dismissing a bubble records
 the displayed occurrences' exact fingerprints. Earlier v1 hosts retain the
 existing notice-based status until their service is updated.
+
+## Complete-download update-channel candidate (2026-11-29)
+
+MR4's complete-download continuity now uses the existing Sparkle updater with
+separate architecture-specific full feeds. The signed producer reuses Unified's
+canonical composer, exact public host selections and unchanged host archives;
+its publisher rejects lost full channels, host downgrades and client-only
+archive substitution. Existing client-only updates retain their feed and assets.
+The full app rejects an inherited client-only feed before Sparkle starts.
+
+Synthetic release tests cover the selection, bytes, feed identity and publication
+boundary. [Native checks at `bc11e6a`](https://github.com/microsoft/amplifier-client-macos/actions/runs/46219608895)
+passed, including native Swift and the 29 release-tool tests.
+
+The [ARM64 full composition](https://github.com/microsoft/amplifier-client-macos/actions/runs/46218049920)
+at client source `846b7b133886aca714e8e280983147d941dfb0ea` signed and notarized
+the full app and DMG. Its later qualification-tool compilation failed before an
+update started. The [corrected updater trial](https://github.com/microsoft/amplifier-client-macos/actions/runs/46219612138)
+reused those same signed bytes, verified their original receipt, and passed a
+real Sparkle 2.10.0 installation from an owned signed build-zero fixture to
+0.1.11 build 12 in 199.508 seconds. The full feed and exact host ZIP/manifest
+survived; installed code-signature and Gatekeeper assessments passed. The
+temporary app, updater tool and loopback listener were removed. This tests
+Sparkle's supported external-bundle installer, not menu-click interaction,
+user preferences, live host adoption, OS trust prompts or public availability.
+
+The updated full ZIP is SHA-256
+`8bd6dd0d3043fe66a679e7b69fc9b41b2d4e5770a32aeb403cbc110bf11f8696`;
+its embedded host is 0.134.2, exact Unified source
+`91a5611ccfb5bff65ba6874659fcb848bbdfcffb`, canonical ZIP SHA-256
+`29dbf9e7249c1ef12d5014936e2f38e58ce21be661b8effe9ce6da5dcda217b4`.
+The separate [Intel full candidate and updater trial](https://github.com/microsoft/amplifier-client-macos/actions/runs/46220036378)
+at client source `bc11e6a8902c8aaad9eca5385d2dec7053e2633c` also passed:
+Apple accepted the full app and disk image; real Sparkle build 0 to build 12 took
+259.233 seconds, preserving the full channel and host bytes. Code-signature and
+Gatekeeper checks passed, and the temporary app/tool/listener were removed.
+Its full ZIP is SHA-256
+`dbf4263ed90438bbf6a5de936973260ee9dcaa09fd72ee04d7cdff25db6a7405`;
+its original Intel host source is `e1b51de8db6077a251a78c0197d273b6720eeea6`,
+canonical ZIP SHA-256
+`8d5be13192e695dd54e3d729862e207de523d17cc3a08eac4117348c57c6669e`.
+These are separate exact candidates, not a common-source public release or
+qualification of newer picker/source changes. Original signed candidates and
+finite receipts remain available; local copies of the no-longer-needed signed
+build-zero ZIP fixtures were removed after verifying their recorded digests.
+
+Reviewed canonical composer: Unified `7dbd153cd5f3c11c48dedd528a76f932139d9ab0`;
+that candidate reference is not a released host selection.
+
+The [standalone ARM64 Host Setup container](https://github.com/microsoft/amplifier-client-macos/actions/runs/46221291530)
+at native source `e0e733a83a269e66398de358404c115d08a68bfb` also passed
+Developer ID signing, Apple notarization and Gatekeeper checks for the native
+setup app and disk image. It carries the exact ARM64 host ZIP above, unchanged,
+and installs no companion. The final setup ZIP is SHA-256
+`4f0b4b9fad2d0a137398291cbe42c0d6b3279b401cb8ebaaec8bd6ad92191ee2`;
+its DMG is `202ccf603e7e4a73365720def5805683f00370ed410dd2449c700b015508e2cb`.
+`HOST-SETUP-CANDIDATE.json` binds original host and native producer runs, source
+and final asset hashes. This qualifies the distribution container, not button
+interaction, an installed host journey or a new public release.
+
+The separate [Intel Host Setup container](https://github.com/microsoft/amplifier-client-macos/actions/runs/46221935134)
+at native source `425130d71b55527fc9e0415655691c141790e082` passed the same
+signing/notarization path with its original Intel host. Its ZIP is SHA-256
+`adf5d4930b9b0e534487bc29c978be3ae35c9c35c135b9a34ea5acea86cc0a21`;
+its DMG is `83590f2cb27d16e3fbc9562f5c14acb79a572b478c31869b93b523906e807c33`.
+
+### Transient trust helper containment
+
+Native source `4789dfc2f178bc6e6f1c2fc91445d8047a38aef2` separately fixes
+timeout recovery for temporary certificate helpers. Its [Mac checks](https://github.com/microsoft/amplifier-client-macos/actions/runs/46222725260)
+passed 70 tests and universal/standalone compilation. A real shell child that
+ignored TERM was settled with its process group in 1.491 seconds; the test
+verified that child and group had ended while an independent process remained
+alive. Normal completion, retained unknown state, completed-trust recovery,
+changed offers, concurrent windows and explicit settled retry also passed.
+The 30 release-tool tests passed. No OS certificate prompt was answered in
+these tests, and earlier signed containers do not include this newer fix.

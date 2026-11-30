@@ -1,4 +1,15 @@
-# Amplifier for Mac 0.1.11
+# Amplifier for Mac 0.1.12
+
+Complete downloads include setup for Amplifier on this Mac. Setup recognizes
+supported script installations and offers **Update Amplifier**, keeping their
+chats, settings and computer identity in place. A stopped installation stays
+stopped until you choose **Start Amplifier**.
+
+Reopening Setup checks an interrupted attempt before offering another action.
+The same signed setup is available as a standalone disk image for people who
+use Amplifier in their browser.
+
+## Previous release: 0.1.11
 
 Tempo shows one bubble per chat on each connected service. The count includes
 every chat in the list after your visibility settings and dismissals are applied.

@@ -1,0 +1,13 @@
+Amplifier Recovery
+
+Open Amplifier Recovery from this disk image, then choose Repair Amplifier.
+
+This repairs a known update problem in an existing Amplifier installation.
+It checks the original installed files, backs up and removes only the recognized
+generated cache files, then checks the installation again.
+
+Your chats, settings and running work stay in place. Recovery does not install
+Amplifier, restart it, change permissions or choose an update for you.
+
+After recovery, open your existing Amplifier and continue the normal update.
+Close this recovery window and eject the disk image when finished.

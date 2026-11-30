@@ -7,10 +7,94 @@ not a separate authority for attention, permissions or recovery.
 
 ## Current client
 
-The root Swift package has two targets. `ClientCore` owns endpoint validation,
+The Swift package separates the shared client, native app and setup presentation. `ClientCore` owns endpoint validation,
 restricted device pairing, compact host observation, URL routing and durable
 reply intent. `AmplifierApp` owns AppKit, UserNotifications, Keychain, login
-startup, Sparkle and the Tempo surfaces. The app does not embed an agent runtime.
+startup, Sparkle and the Tempo surfaces. The client process does not embed an
+agent runtime. A full download may carry a sealed standalone Unified host archive
+in its signed resources. The separately installed host owns the agent runtime.
+
+`HostSetupWindow` presents first-run local setup or an existing-host connection.
+`HostSetupRunner` checks the embedded delivery's architecture and exact digests,
+then calls Unified's structured `consumer_setup` entrypoint from its private
+Python. Setup readiness must come from authenticated service health; registration
+alone never enables Continue. Native certificate confirmation is a separate
+action, followed by the existing restricted browser pairing flow. A client-only
+download has no embedded payload and keeps the existing connection screen.
+The verified setup/observe result supplies the normalized application `home`
+separately from its installation root. Local certificate material comes only
+from that bound home, including after existing-home adoption; missing bindings
+or material fail without guessing `root/app`. Root/launcher identity,
+certificate fingerprint and canonical constrained-offer validation still apply.
+A completed consumer installation can be discovered outside the default
+destination; its verified root binds the launcher and certificate operation.
+Fresh and script-update operation handles remain bound to the selected destination.
+An existing HTTPS origin is retained exactly, and leaf verification uses that
+hostname. This does not create a new address or permit an unqualified trust import.
+
+Transient certificate helpers use a dedicated POSIX process group. The native
+runner retains its direct child until all group signals finish, preventing PID
+reuse from redirecting cleanup. Host installation/service supervision stays on
+its separate lifecycle path. A timed-out trust request keeps its public material
+and an owner-only operation record keyed by host identity, not the current leaf
+certificate or offer digest. Reopening either native app checks that operation
+before starting another. Check again uses read-only OS trust verification;
+completed trust can continue, and an unverified request whose helper exited offers
+an explicit retry after the person finishes or cancels any macOS approval. The
+retained `settled` field describes helper exit only: an OS authorization dialog
+can outlive that process and commit trust later. Recovery always checks actual
+trust first and never automatically imports again. Verified trust can continue
+while a helper is alive, retaining its files until exit is observed. No timeout implies
+rollback, and recovery never signals a process ID read from disk.
+
+Browser-trust reuse requires both native leaf/hostname verification and a
+compatible SSL user-trust rule for the exact confirmed root. A macOS hostname
+`PolicyString` can pass native verification while Chromium ignores it, so that
+older rule enters the ordinary confirmed repair flow instead of reporting
+browser readiness. Recovery reads actual trust before deciding whether another
+import is allowed. Correct SSL-only trust is reused without another prompt.
+Every new local or remote trust import uses the included Unified offer validator
+to require critical installation-name constraints and a CA path length of zero;
+matching a local fingerprint alone never authorizes an unconstrained legacy CA.
+Local setup may reuse exact, already browser-compatible trust after actual leaf
+verification without importing anything. A ready legacy host that cannot meet
+new-import validation and is not browser-verified is presented as an existing
+installation, with no repeated Enable/Retry action or claim of browser readiness.
+Trust is written only to the person's login keychain, for SSL, without a
+hostname policy string. This uses all names already permitted by the constrained
+certificate, including localhost/loopback, rather than the former additional
+remote-host-only OS restriction. Actual leaf/hostname verification remains
+required. Native TLS success still does not establish an installed browser's
+acceptance or sign-in.
+
+This adapter is a draft integration. Exact signed full-package assembly and an
+ARM64 and Intel Sparkle updates are qualified in the [assessment](contract-assessment.md).
+Native certificate interaction, physical nearby-host selection and real network
+transitions remain unqualified. No full installer release is claimed by these
+candidate checks.
+
+`NearbyHostBrowser` observes Unified's existing `_amplifier-web._tcp.local.`
+Bonjour publication only while the connection window is open. `NearbyHosts`
+validates the installation-name/HTTPS contract, coalesces duplicate hints and
+rejects conflicting origins. Saved registrations match only their original
+origin; Bonjour's installation ID is not the companion's authenticated host
+identity. Selecting a saved row performs a fresh authenticated identity check.
+Choosing a new nearby row downloads only its fixed `/setup/connection` public
+offer. A dedicated ephemeral transport sends no credentials or cookies, follows
+no redirects, bounds time and bytes, and accepts a bootstrap TLS challenge only
+for that exact selected HTTPS origin and GET. Its peer certificate and downloaded
+material remain untrusted: the included Unified validator checks the constrained
+chain, then the native adapter requires the exact selected installation/origin
+and the observed peer leaf to match. Only the existing independent comparison
+code confirmation can enter `TrustOperation` and the ordinary OS trust prompt.
+This bootstrap never changes the normal authenticated transports or system TLS
+policy. Explicit connection-file import remains the fallback for an unreachable
+or older host. No advertised address changes a saved credential, registry entry
+or captured pending action. Cancellation retires the original fetch; a late
+result cannot reopen a closed window or grant trust.
+Local-network denial leaves the saved/file paths available. Tailscale alternate
+origins are not silently substituted; that needs an authenticated association
+contract, independent of local discovery.
 
 `HostClient` uses the host's current HTTP API. It attaches a native client,
 follows the advertised bounded sessions/attention/activity collections and polls
@@ -53,6 +137,38 @@ navigation and capability grants, and reject untrusted frames/content. Define
 web/native version negotiation, sign-in, downloads, file pickers and window reuse
 before qualifying this as a complete client. None of that workspace bridge ships
 in the initial companion-focused preview.
+
+## Alternate origins: proposed next boundary
+
+This is a proposal, not implemented route switching. Unified's authenticated
+native attach response (`client_observations.py`) is the existing owner for a
+versioned connection capability. A candidate capability would bind its durable
+`hostIdentity`, consumer `installationId`, canonical local origin, and currently
+ready Tailscale origin, with a revision and expiry. `consumer_network.py` and
+`consumer_tailscale.py` remain the origin/certificate owners. Bonjour stays an
+untrusted hint. There is no additional enrollment service or peer-grant ledger.
+
+The client would store accepted route metadata on the existing registration,
+separately from its original Keychain credential account and captured pending
+intents. Before sending credentials to an alternate origin, it must prove that
+origin is the same accepted host. A cached name association alone is insufficient
+after a MagicDNS name is reassigned or a route certificate changes. The smallest
+bounded version can pin the authenticated route certificate with a finite
+expiry, then require reconfirmation on change. Seamless rotation while the
+original route is unavailable needs an additional public, nonce-bound identity
+proof using a previously accepted host key; its protocol and key lifecycle must
+be specified and tested before adding automatic switching.
+
+The shared owners are Unified's `contracts/client-state.v1.md`,
+`contracts/device-connections.v1.md` and `docs/clients/native-pairing.md`; Mac
+`ClientCore` would implement the negotiated capability. Windows needs its own
+adapter acceptance. Cases must include spoofed hints, reassigned names, changed
+certificates, expiry/revocation, missing old routes, stale replies and pending
+messages through a route change. Unsupported hosts keep today's exact-origin
+behavior. A PWA remains a separate origin-bound browser installation: an
+authenticated native route association does not move browser cookies, service
+workers or unsent forms between `.local` and `.ts.net`. Prefer a stable trusted
+origin and explicit navigation when a different browser origin is required.
 
 ## Optional device seam
 
@@ -113,3 +229,49 @@ or replay a chat command. Corrupt storage is preserved for recovery.
 
 Avatar/placement/visibility/sound/grouping remain local. Existing followed-chat
 exceptions remain local; host pins are the shared opt-in for agent-created chats.
+## Shared host setup presentation
+
+`HostSetupKit` supplies the same native setup flow to the optional full client
+and the standalone `AmplifierHostSetup` application. The standalone application
+opens the host's existing owner-browser entry; it installs no companion or
+client updater. Unified composes this template with its exact sealed host
+payload and owns final signing, installation, updates, rollback and publication.
+The template alone is not an installer download. An existing completed host is
+observed through its verified launcher and keeps its version and data.
+
+The initial local/remote choice has no default Return action. The bundled
+Unified setup owner discovers existing installations before the native window
+offers a local action. A recognized script installation offers **Update
+Amplifier**; that explicit action asks Unified to adopt it while retaining its
+chat home. An existing consumer installation keeps its installed updater.
+The client neither searches legacy paths nor treats a service registration as
+authority to execute or replace it. Unified validates the discovered identity
+again before making changes and owns work preservation, handover and rollback.
+
+After adoption starts, the window observes the original operation. When the
+host reports that replacement has not begun, its waiting instruction can offer
+**Continue update** for the same operation. The initial Update action activates
+a newly prepared operation once; subsequent observation never activates it.
+A lost reply or closed window does not authorize a second adoption. Pending
+work, saved input and Stop remain under the host's existing controls. An
+installed but stopped host is not started by discovery or observation. Only
+confirmed readiness can enter the ordinary connection flow; an unknown or
+unsupported installation stays unchanged with a useful explanation.
+When Unified confirms the migrated installation is stopped and returns
+`canStart`, **Start Amplifier** sends that same operation handle to the canonical
+start action. The window clears the permission before sending; a lost response
+offers observation, never another start based on the earlier result.
+Reopened operations need their durable handle, not another discovery selection.
+Failed operation replies retain that handle and message even when the helper
+exits unsuccessfully. The original startup request is intent; readiness still
+requires actual registered, healthy service evidence.
+Closing during preparation or activation retires native callbacks without
+signalling the helper. The standalone app then quits; reopening discovers the
+durable operation, including a preparation that finished without a subsequent
+activation. It does not promise that a closed app will dispatch that next step.
+
+An explicitly selected [recovery download](host-recovery.md) reuses this window
+and signing pipeline. Its new bundled command repairs only the recognized cache
+additions before the old launcher observes the installation. It has no fresh
+setup, service-start or certificate action, and leaves updates to the existing
+host. Composer and application revisions remain separately recorded.

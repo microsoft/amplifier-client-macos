@@ -1,0 +1,21 @@
+Amplifier for Mac — complete download
+
+1. Drag Amplifier.app to Applications.
+2. Eject this disk image and open Amplifier from Applications.
+3. Choose Set up on this Mac. Setup includes the host and needed software.
+4. Allow the secure local connection when macOS asks, then connect in your browser.
+
+If Amplifier already runs on another computer, choose Connect to another computer.
+Use its connection file and compare the code shown on both computers. You can
+connect without installing a second host.
+
+Tempo is the optional desktop companion. The full workspace also opens in your
+browser, where you can install it as a web app.
+
+An existing working host and its conversations are kept. The host continues in
+the background when you close the native app. Its updates are managed in
+Amplifier's Updates settings. The native app has its own Check for Updates.
+
+Removing this native app does not remove the host or your conversations.
+See the connection and privacy guide for the separate uninstall choices:
+https://github.com/microsoft/amplifier-client-macos

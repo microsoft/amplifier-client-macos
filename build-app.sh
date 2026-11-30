@@ -47,6 +47,12 @@ metadata = {
     'updateFeed': __import__('os').environ.get('AMPLIFIER_UPDATE_FEED_URL') or None,
 }
 Path('dist/BUILD-INFO.json').write_text(json.dumps(metadata, indent=2) + '\n')
+Path('dist/CLIENT-INFO.json').write_text(json.dumps({
+    'schema_version': 1, 'product': 'amplifier-client-macos',
+    'version': metadata['version'], 'source': metadata['sourceRevision'],
+    'targets': ['darwin-aarch64', 'darwin-x86_64'],
+    'entrypoint': 'Contents/MacOS/Amplifier',
+}, indent=2) + '\n')
 METADATA
 cp "$PWD/dist/BUILD-INFO.json" "$companion_app/Contents/Resources/"
 tempo_archs=$(lipo -archs "$companion_app/Contents/MacOS/Amplifier")

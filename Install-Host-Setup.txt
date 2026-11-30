@@ -1,0 +1,14 @@
+Amplifier Host Setup
+
+Drag Amplifier Host Setup into Applications, then open it.
+
+Choose Set up on this Mac, or Update Amplifier if setup finds an existing
+installation. Your conversations and settings stay in place. Setup includes
+the needed software; it waits if the existing installation is busy.
+
+To use Amplifier on another computer instead, choose Connect to another computer.
+Use its connection file and compare the code shown on both computers. Your Mac
+will ask before adding the secure connection. No second host is installed.
+
+If Amplifier was already stopped, choose Start Amplifier when you are ready.
+Later updates are managed in Amplifier's Updates settings.

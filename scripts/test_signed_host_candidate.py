@@ -1,0 +1,258 @@
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+spec = importlib.util.spec_from_file_location('signed_host_candidate', Path(__file__).with_name('signed-host-candidate.py'))
+producer = importlib.util.module_from_spec(spec); spec.loader.exec_module(producer)
+
+
+class SignedHostTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / 'archive').mkdir()
+        self.archive = self.root / 'archive/amplifier-unified-1.2.3-darwin-aarch64.zip'
+        self.archive.write_bytes(b'original canonical signed host zip')
+        self.digest = producer.sha256(self.archive)
+        (self.root / 'candidate.json').write_text(json.dumps({'version': '1.2.3', 'target': 'darwin-aarch64', 'sha256': self.digest}))
+
+    def test_notary_submission_preserves_original_archive_and_records_exact_request(self):
+        result = subprocess.CompletedProcess([], 0, b'{"id":"synthetic-request","status":"Accepted"}', b'')
+        with patch.dict(os.environ, AMPLIFIER_NOTARY_PROFILE='test-profile'), patch.object(producer.subprocess, 'run', return_value=result) as run:
+            producer.notarize(self.root)
+        self.assertEqual(producer.sha256(self.archive), self.digest)
+        recorded = json.loads((self.root / 'NOTARY-HOST.json').read_bytes())
+        self.assertEqual(recorded['request_id'], 'synthetic-request')
+        self.assertTrue(recorded['archiveUnchanged'])
+        self.assertEqual(run.call_args.args[0][:4], ['xcrun', 'notarytool', 'submit', str(self.archive)])
+        self.assertNotIn('staple', run.call_args.args[0])
+
+    def test_uncertain_notary_result_is_retained_and_not_retried(self):
+        result = subprocess.CompletedProcess([], 69, b'{"id":"synthetic-request","status":"In Progress"}', b'timed out')
+        with patch.dict(os.environ, AMPLIFIER_NOTARY_PROFILE='test-profile'), patch.object(producer.subprocess, 'run', return_value=result) as run:
+            with self.assertRaisesRegex(ValueError, 'saved submission'):
+                producer.notarize(self.root)
+        recorded = json.loads((self.root / 'NOTARY-HOST.json').read_bytes())
+        self.assertEqual(recorded['status'], 'In Progress')
+        self.assertEqual(recorded['exit_code'], 69)
+        self.assertEqual(run.call_count, 1)
+
+    def test_changed_archive_is_rejected_before_submission(self):
+        self.archive.write_bytes(b'changed')
+        with patch.object(producer.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'changed before'):
+                producer.notarize(self.root)
+        run.assert_not_called()
+
+
+class SourceBindingTests(unittest.TestCase):
+    APPLICATION = 'a' * 40
+    PRODUCER = 'b' * 40
+    SIGNER = 'c' * 40
+    TARGET = 'darwin-aarch64'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.tools, self.app = self.root / 'tools', self.root / 'application'
+        self.heads = {str(self.tools): self.PRODUCER, str(self.app): self.APPLICATION}
+        self.dirty = {}
+        self.host = {'id': 34, 'run_attempt': 3, 'head_sha': self.PRODUCER,
+                     'path': '.github/workflows/consumer-host-candidates.yml'}
+        self.application = {'id': 12, 'run_attempt': 2, 'head_sha': self.APPLICATION}
+        self.jobs = {'total_count': 2, 'jobs': [
+            {'name': 'freeze', 'status': 'completed', 'conclusion': 'success'},
+            {'name': 'native (darwin-aarch64, macos-15)', 'status': 'completed', 'conclusion': 'success'}]}
+        self.canonical = SimpleNamespace(validate_host_run=Mock(), validate_application_run=Mock())
+        self.commands = []
+        self.options = dict(producer_source=self.PRODUCER, original_attempt=3,
+                            application_checkout=self.app, application_run='12', application_attempt=2)
+        self.inputs = self.root / 'inputs'
+        (self.inputs / 'frozen').mkdir(parents=True)
+        self.saved_application = {
+            'repository': 'microsoft/amplifier-unified', 'revision': self.APPLICATION,
+            'run_id': '12', 'run_attempt': '2', 'workflow': '.github/workflows/release.yml',
+            'status': 'completed', 'conclusion': 'success'}
+        self.save_application()
+
+    def save_application(self):
+        (self.inputs / 'frozen/application-run.json').write_text(json.dumps(self.saved_application))
+
+    def command(self, args, **kwargs):
+        self.commands.append(args)
+        if args[0] == 'git':
+            return self.heads[args[2]] if args[3] == 'rev-parse' else self.dirty.get(args[2], '')
+        paths = {'repos/microsoft/amplifier-unified/actions/runs/34': self.host,
+                 'repos/microsoft/amplifier-unified/actions/runs/34/attempts/3/jobs?per_page=100': self.jobs,
+                 'repos/microsoft/amplifier-unified/actions/runs/12': self.application}
+        return json.dumps(paths[args[2]])
+
+    @contextmanager
+    def controlled(self):
+        with patch.object(producer.subprocess, 'check_output', side_effect=self.command), \
+                patch.object(producer, 'canonical_inputs', return_value=self.canonical):
+            yield
+
+    def validate(self):
+        return producer.validate_original(self.tools, self.APPLICATION, '34', self.TARGET, **self.options)
+
+    def test_separate_application_does_not_require_native_run_to_prepare_its_own_wheel(self):
+        with self.controlled():
+            self.validate()
+        self.canonical.validate_host_run.assert_called_once_with(
+            self.host, self.jobs['jobs'], source=self.PRODUCER, target=self.TARGET)
+        self.canonical.validate_application_run.assert_called_once_with(
+            self.application, source=self.APPLICATION, attempt=2)
+        self.assertIn(['gh', 'api', 'repos/microsoft/amplifier-unified/actions/runs/34/attempts/3/jobs?per_page=100'], self.commands)
+
+    def test_changed_or_dirty_checkouts_are_rejected_before_run_selection(self):
+        for path in (self.tools, self.app):
+            with self.subTest(path=path.name):
+                old = self.heads[str(path)]
+                self.heads[str(path)] = 'd' * 40
+                with self.controlled(), self.assertRaisesRegex(ValueError, 'checkout must be clean'):
+                    self.validate()
+                self.heads[str(path)] = old
+                self.dirty[str(path)] = ' M source.py'
+                with self.controlled(), self.assertRaisesRegex(ValueError, 'checkout must be clean'):
+                    self.validate()
+                self.dirty.clear()
+        self.assertFalse(any(command[0] == 'gh' for command in self.commands))
+
+    def test_wrong_native_run_attempt_or_workflow_is_not_reused(self):
+        for key, value in [('id', 35), ('run_attempt', 4), ('path', '.github/workflows/release.yml')]:
+            with self.subTest(key=key), patch.dict(self.host, {key: value}), self.controlled():
+                with self.assertRaisesRegex(ValueError, 'exact native producer'):
+                    self.validate()
+        self.canonical.validate_host_run.assert_not_called()
+
+    def test_invalid_original_selection_is_rejected_before_git_or_github(self):
+        for run_id, attempt in [('0', 1), ('34/attempts/1', 1), ('34', 0), ('34', True)]:
+            with self.subTest(run_id=run_id, attempt=attempt), self.controlled():
+                with self.assertRaisesRegex(ValueError, 'positive run ID and attempt'):
+                    producer.validate_original(self.tools, self.PRODUCER, run_id, self.TARGET,
+                                               original_attempt=attempt)
+        self.assertEqual(self.commands, [])
+
+    def test_partial_job_evidence_and_changed_application_identity_are_rejected(self):
+        self.jobs['total_count'] = 3
+        with self.controlled(), self.assertRaisesRegex(ValueError, 'full original job'):
+            self.validate()
+        self.jobs['total_count'] = 2
+        self.application['id'] = 99
+        with self.controlled(), self.assertRaisesRegex(ValueError, 'application run identity'):
+            self.validate()
+        self.canonical.validate_application_run.assert_not_called()
+
+    def test_canonical_application_refusal_is_not_reinterpreted(self):
+        self.canonical.validate_application_run.side_effect = ValueError('not a successful release preparation')
+        with self.controlled(), self.assertRaisesRegex(ValueError, 'successful release preparation'):
+            self.validate()
+
+    def test_legacy_run_requires_its_own_successful_prepare_and_one_source(self):
+        with self.controlled(), self.assertRaisesRegex(ValueError, 'original application run'):
+            producer.validate_original(self.tools, self.APPLICATION, '34', self.TARGET,
+                                       producer_source=self.PRODUCER)
+        with self.controlled(), self.assertRaisesRegex(ValueError, 'own exact wheel'):
+            producer.validate_original(self.tools, self.PRODUCER, '34', self.TARGET, original_attempt=3)
+        self.jobs['jobs'].append({'name': 'prepare-candidate', 'status': 'completed', 'conclusion': 'success'})
+        self.jobs['total_count'] = 3
+        with self.controlled():
+            producer.validate_original(self.tools, self.PRODUCER, '34', self.TARGET, original_attempt=3)
+        self.canonical.validate_application_run.assert_not_called()
+
+    def test_frozen_application_receipt_binds_the_run_attempt_and_source(self):
+        args = dict(source=self.APPLICATION, application_run='12', application_attempt=2)
+        producer.validate_frozen_application(self.inputs, **args)
+        for key, value in [('revision', self.PRODUCER), ('run_id', '13'), ('run_attempt', '3'),
+                           ('repository', 'example/another'), ('workflow', '.github/workflows/other.yml'),
+                           ('status', 'in_progress'), ('conclusion', 'failure')]:
+            with self.subTest(key=key), patch.dict(self.saved_application, {key: value}):
+                self.save_application()
+                with self.assertRaisesRegex(ValueError, 'different original application'):
+                    producer.validate_frozen_application(self.inputs, **args)
+
+    def prepare_receipt(self):
+        output = self.root / 'native'; payload = output / 'host'
+        payload.mkdir(parents=True); (output / 'archive').mkdir(); (output / 'first-chat').mkdir()
+        bundle = {'product': 'amplifier-unified', 'version': '1.2.3', 'source': self.APPLICATION,
+                  'target': self.TARGET, 'build_inputs': {'signing': {
+                      'adHoc': False, 'kind': 'macos-codesign', 'files': ['python'],
+                      'identity': 'Developer ID Application: Synthetic Fixture'}}}
+        bundle_bytes = json.dumps(bundle).encode(); manifest_sha = hashlib.sha256(bundle_bytes).hexdigest()
+        (payload / 'bundle.json').write_bytes(bundle_bytes)
+        stem = 'amplifier-unified-1.2.3-' + self.TARGET
+        archive = output / 'archive' / (stem + '.zip'); archive.write_bytes(b'sealed fixture')
+        (output / 'archive' / (stem + '.manifest.json')).write_bytes(bundle_bytes)
+        (output / 'candidate.json').write_text(json.dumps({'sha256': producer.sha256(archive),
+            'manifestSha256': manifest_sha, 'revision': self.APPLICATION, 'target': self.TARGET}))
+        (output / 'first-chat/first-chat-result.json').write_text(json.dumps({
+            'ok': True, 'externalNetworkBlocked': True, 'workersExited': True, 'payloadUnchanged': True,
+            'isolation': 'macos-seatbelt-loopback-only', 'source': self.APPLICATION}))
+        (output / 'NOTARY-HOST.json').write_text(json.dumps({'status': 'Accepted',
+            'archive_sha256': producer.sha256(archive), 'request_id': 'synthetic-request'}))
+        prepared = {'source': self.APPLICATION, 'applicationSource': self.APPLICATION,
+                    'producerSource': self.PRODUCER}
+        (output / 'producer-inputs.json').write_text(json.dumps(prepared))
+        return payload, output, prepared
+
+    def make_receipt(self, payload, output):
+        return producer.receipt(payload, output, self.inputs, source=self.APPLICATION, target=self.TARGET,
+            original_run='34', producer_source=self.SIGNER, producer_run='56', producer_attempt=4,
+            unified_producer_source=self.PRODUCER, original_attempt=3,
+            application_run='12', application_attempt=2)
+
+    def test_receipt_keeps_legacy_signer_shape_and_distinguishes_all_three_sources(self):
+        payload, output, _ = self.prepare_receipt()
+        value = self.make_receipt(payload, output)
+        self.assertEqual(value['producer'], {'repository': 'microsoft/amplifier-client-macos',
+                         'revision': self.SIGNER, 'run_id': '56'})
+        self.assertEqual(value['producer_run_attempt'], '4')
+        self.assertEqual(value['source'], self.APPLICATION)
+        self.assertEqual(value['original_inputs']['source'], self.APPLICATION)
+        self.assertEqual(value['original_inputs']['run_id'], '34')
+        self.assertEqual(value['application'], producer.run_identity(self.APPLICATION, '12', 2))
+        self.assertEqual(value['host_producer'], producer.run_identity(self.PRODUCER, '34', 3))
+        self.assertIn('frozen/application-run.json', value['original_inputs']['files'])
+
+    def test_receipt_refuses_a_build_from_different_producer_or_application_bytes(self):
+        payload, output, prepared = self.prepare_receipt()
+        for key in ('source', 'applicationSource', 'producerSource'):
+            with self.subTest(key=key), patch.dict(prepared, {key: 'd' * 40}):
+                (output / 'producer-inputs.json').write_text(json.dumps(prepared))
+                with self.assertRaisesRegex(ValueError, 'source binding'):
+                    self.make_receipt(payload, output)
+
+    def test_legacy_receipt_without_separate_build_fields_remains_usable(self):
+        payload, output, _ = self.prepare_receipt()
+        (output / 'producer-inputs.json').unlink()
+        value = producer.receipt(payload, output, self.inputs, source=self.APPLICATION, target=self.TARGET,
+            original_run='34', original_attempt=3, producer_source=self.SIGNER, producer_run='56')
+        self.assertEqual(value['application'], value['host_producer'])
+        self.assertEqual(value['application']['run_attempt'], '3')
+
+    def test_workflow_downloads_application_and_native_inputs_from_distinct_owners(self):
+        workflow = (Path(__file__).parents[1] / '.github/workflows/signed-host-candidate.yml').read_text()
+        downloads = workflow.split('      - uses: actions/download-artifact@')[1:]
+        self.assertEqual(len(downloads), 3)
+        for block, name in zip(downloads, ['release-distributions', 'host-source-resolution', 'consumer-frozen-sources']):
+            self.assertIn('          name: ' + name + '\n', block)
+            expected = 'inputs.original_run' if name == 'consumer-frozen-sources' else 'inputs.application_run || inputs.original_run'
+            self.assertIn('          run-id: ${{ ' + expected + ' }}\n', block)
+        self.assertLess(workflow.index(' validate-inputs '), workflow.index('Prepare existing Developer ID'))
+        self.assertIn('application_args=(--application-checkout "$GITHUB_WORKSPACE/application-unified")', workflow)
+        self.assertIn('ref: ${{ inputs.producer_source || inputs.source }}', workflow)
+        for path in ('candidate.json', 'inputs/materialization.json', 'inputs/wheel-receipts.json', 'inputs/uv.lock'):
+            self.assertIn('${{ runner.temp }}/signed-host/' + path, workflow)
+
+
+if __name__ == '__main__':
+    unittest.main()

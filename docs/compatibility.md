@@ -1,5 +1,56 @@
 # Contract and host compatibility record
 
+## Consumer migration candidate (2026-11-30)
+
+Standalone Setup now uses Unified's structured discovery and durable operations
+from `efac24a06` for recognized script installations and fresh installs. It keeps
+the installation's data roots and identity, follows the backend's explicit
+Continue/Start permissions, and treats an uncertain operation as observation-only.
+An explicit Update can pause an unchanged idle installation through its normal
+service owner; discovery never stops or starts it.
+
+The native adapter at `f1668cc56b86c2c8b4cb824d48e8ce38fea318aa` passed 46 focused
+Mac tests, including all 11 actual backend replies. Existing custom installation
+locations and saved HTTPS addresses retain their certificate checks. These are
+source interoperability results. Signed Setup, actual fresh installation,
+install-over migration and real-model qualification remain separate requirements
+before the corresponding platform download is advertised as ready.
+
+## Complete-download candidate (2026-11-28)
+
+The local setup adapter targets Unified's structured setup at
+`2fdba567bf48adc8dced8f3c8e22d9342d0a0e0b` (draft Unified #2550), including
+the stable installed launcher and authenticated readiness result. The full
+package uses Unified's desktop composer with `CLIENT-INFO.json`; its original
+host archive and manifest digests are embedded before final signing. The normal
+client build still contains no host payload. Client update authority remains
+Sparkle and host update authority remains Unified.
+
+This is an integration record, not released compatibility. Exact candidate
+signed-host and full-app update results are recorded in the
+[assessment](contract-assessment.md#complete-download-update-channel-candidate-2026-11-29),
+separately from source tests. Interactive browser trust, nearby-host selection
+and real network transitions remain unqualified; the candidate results do not
+establish a complete fresh consumer-machine journey.
+
+The browser-trust repair targets Unified candidate
+`b7f1483d4fe1c3332b07b738d805763917967134`: its canonical validator requires a
+critical constrained CA, and its Mac importer writes SSL-only user trust without
+the hostname policy string ignored by Chromium. The native adapter applies the
+same compatible-rule check before reusing trust and uses that validator for
+local setup too. Existing pending trust operations retain their recovery guard.
+Source checks and a rebuilt package are distinct from real Edge acceptance;
+no published compatibility is inferred from this candidate selection.
+
+The nearby acquisition candidate uses Unified's existing `/setup/connection`
+route as a public, credential-free offer; the authenticated API alias remains
+protected. Older hosts which require sign-in on that route retain the explicit
+file-import fallback. Discovery does not authorize trust: source validation,
+exact selected identity and observed TLS leaf, and independent code comparison
+remain mandatory before the existing OS approval flow. This source pairing is
+separate from the retained signed `91ba8ab` host and `e8abfb1` native artifacts;
+those bytes do not contain automatic nearby acquisition.
+
 This is a reviewed-input and qualification record, not a compatibility claim
 about every newer host. [MR6](../contracts/mac-connection-release.v1.md) and
 Unified CD3/5/6 govern how it changes.

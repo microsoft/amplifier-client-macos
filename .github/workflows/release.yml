@@ -14,6 +14,10 @@ on:
         description: Also prepare the signed 0.0.0 test baseline and loopback feed for the first release
         default: false
         type: boolean
+      full_host_tag:
+        description: Optional published Unified host tag for both complete Mac downloads; blank preserves existing complete-download selections
+        default: ''
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -25,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.check.outputs.revision }}
+      full_hosts: ${{ steps.full.outputs.full_hosts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,6 +53,12 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('revision=' + revision + '\n')
           PY
+      - name: Keep complete-download update channels on exact published host inputs
+        id: full
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULL_HOST_TAG: ${{ inputs.full_host_tag }}
+        run: python3 scripts/select-full-hosts.py --host-tag "$FULL_HOST_TAG" --output full-hosts.json
   build:
     needs: source
     runs-on: macos-15
@@ -84,6 +95,22 @@ jobs:
           AMPLIFIER_UPDATE_DOWNLOAD_PREFIX: https://github.com/microsoft/amplifier-client-macos/releases/download/${{ inputs.tag }}/
           AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
         run: bash scripts/generate-appcast.sh
+      - name: Compose, sign and notarize complete-download update channels
+        if: needs.source.outputs.full_hosts != '[]'
+        env:
+          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
+          GH_TOKEN: ${{ github.token }}
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
+          AMPLIFIER_UPDATE_DOWNLOAD_PREFIX: https://github.com/microsoft/amplifier-client-macos/releases/download/${{ inputs.tag }}/
+          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          Path('full-hosts.json').write_text(os.environ['FULL_HOSTS'])
+          PY
+          python3 scripts/package-full-release.py --selections full-hosts.json
       - name: Prepare initial signed upgrade qualification
         if: inputs.qualify_initial_upgrade
         env:
@@ -103,6 +130,10 @@ jobs:
             dist/SHA256SUMS
             dist/BUILD-INFO.json
             dist/appcast.xml
+            dist/Amplifier-macOS-full-*.zip
+            dist/Amplifier-macOS-full-*.dmg
+            dist/BUILD-INFO-full-*.json
+            dist/appcast-full-*.xml
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.qualify_initial_upgrade
