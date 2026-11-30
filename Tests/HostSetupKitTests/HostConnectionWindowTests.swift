@@ -60,24 +60,78 @@ final class HostConnectionWindowTests: XCTestCase {
         }
     }
 
-    @MainActor func testNearbyChoiceExplainsNextStepBeforeOpeningPicker() throws {
+    @MainActor func testNearbyChoiceFetchesThenRequiresIndependentComparisonWithoutFilePicker() async throws {
+        _ = NSApplication.shared
+        var panels = 0, confirmations = 0
+        let hint = try nearby("a", name: "Office computer")
+        let data = Data("public-offer".utf8)
+        let preview = HostSetupRunner.Connection(ok: true, origin: hint.origin,
+            digest: String(repeating: "a", count: 64), comparisonCode: "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF", trust: "not_requested", message: nil)
+        let confirmed = expectation(description: "explicit comparison reaches existing trust owner")
+        let controller = HostConnectionWindow(chooseFile: { _ in panels += 1; return nil }, fetchNearby: { selected in
+            XCTAssertEqual(selected, hint); return NearbyOffer(data: data, preview: preview)
+        }, connection: { bytes, digest, retry in
+            confirmations += 1; XCTAssertEqual(bytes, data); XCTAssertEqual(digest, preview.digest); XCTAssertFalse(retry)
+            confirmed.fulfill(); return preview
+        }, connect: { _ in XCTFail("Comparison alone must not open the browser") })
+        defer { controller.close() }
+        controller.updateChoices([hint], message: nil)
+        try button("Use selected computer", in: controller).performClick(nil)
+        let selection = try XCTUnwrap(controller.selectionTask); await selection.value
+        XCTAssertEqual(panels, 0); XCTAssertEqual(confirmations, 0)
+        XCTAssertTrue(try visibleText(controller).contains("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF"))
+        XCTAssertFalse(try visibleText(controller).contains("Download the connection file"))
+        let action = try button("The codes match — connect", in: controller)
+        XCTAssertEqual(action.keyEquivalent, "")
+        // Later discovery does not replace the clicked identity or the offer.
+        controller.updateChoices([try nearby("b", name: "Other computer")], message: nil)
+        XCTAssertTrue(try visibleText(controller).contains("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF"))
+        action.performClick(nil)
+        await fulfillment(of: [confirmed], timeout: 2)
+        XCTAssertEqual(confirmations, 1); XCTAssertEqual(panels, 0)
+    }
+
+    @MainActor func testNearbyFailureKeepsSelectionAndOptionalFileFallback() async throws {
         _ = NSApplication.shared
         var panels = 0
-        let controller = HostConnectionWindow(chooseFile: { _ in panels += 1; return nil }, connect: { _ in XCTFail("Unverified discovery must not connect") })
+        let controller = HostConnectionWindow(chooseFile: { _ in panels += 1; return nil },
+            fetchNearby: { _ in throw NearbyOfferError.unavailable }, connect: { _ in XCTFail("Failed fetch must not connect") })
         defer { controller.close() }
-        let hint = try nearby("a", name: "Office computer")
-        controller.updateChoices([hint], message: nil)
-        let picker = try XCTUnwrap(try views(controller).compactMap { $0 as? NSPopUpButton }.first)
-        XCTAssertFalse(picker.isHidden)
-        XCTAssertFalse(try visibleText(controller).contains("Download the connection file"))
+        controller.updateChoices([try nearby("a", name: "Office")], message: nil)
         try button("Use selected computer", in: controller).performClick(nil)
+        let selection = try XCTUnwrap(controller.selectionTask); await selection.value
+        XCTAssertTrue(try visibleText(controller).contains("Could not get this computer"))
         XCTAssertEqual(panels, 0)
-        XCTAssertTrue(try visibleText(controller).contains("Office computer"))
-        XCTAssertTrue(try visibleText(controller).contains("Download the connection file"))
-        // Repeated discovery must not steal the selected connection journey.
-        controller.updateChoices([hint], message: nil)
+        try button("Use a connection file…", in: controller).performClick(nil)
         try button("Choose connection file…", in: controller).performClick(nil)
         XCTAssertEqual(panels, 1)
+    }
+
+    @MainActor func testNearbyDifferentOfferNeverPresentsComparisonAndClosingCancelsLateResult() async throws {
+        _ = NSApplication.shared
+        let hint = try nearby("a", name: "Office"), other = try nearby("b", name: "Other")
+        let bad = HostSetupRunner.Connection(ok: true, origin: other.origin, digest: "bad", comparisonCode: "UNEXPECTED", trust: "not_requested", message: nil)
+        let mismatch = HostConnectionWindow(chooseFile: { _ in nil }, fetchNearby: { _ in .init(data: Data(), preview: bad) }, connect: { _ in XCTFail() })
+        defer { mismatch.close() }
+        mismatch.updateChoices([hint], message: nil)
+        try button("Use selected computer", in: mismatch).performClick(nil)
+        let rejected = try XCTUnwrap(mismatch.selectionTask); await rejected.value
+        XCTAssertFalse(try visibleText(mismatch).contains("UNEXPECTED"))
+        XCTAssertTrue(try visibleText(mismatch).contains("did not match"))
+        let started = expectation(description: "fetch starts")
+        var release: CheckedContinuation<NearbyOffer, Never>?
+        let closing = HostConnectionWindow(chooseFile: { _ in nil }, fetchNearby: { _ in
+            await withCheckedContinuation { release = $0; started.fulfill() }
+        }, connect: { _ in XCTFail() })
+        closing.updateChoices([hint], message: nil)
+        try button("Use selected computer", in: closing).performClick(nil)
+        let pending = try XCTUnwrap(closing.selectionTask)
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertTrue(try button("Cancel", in: closing).isEnabled)
+        try button("Cancel", in: closing).performClick(nil)
+        XCTAssertTrue(pending.isCancelled)
+        release?.resume(returning: .init(data: Data(), preview: bad)); await pending.value
+        XCTAssertFalse(try visibleText(closing).contains("UNEXPECTED"))
     }
 
     @MainActor func testFileFallbackExplainsTransferBeforePickerWhenComputersAreListed() throws {

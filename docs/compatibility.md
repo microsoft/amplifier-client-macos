@@ -26,6 +26,15 @@ local setup too. Existing pending trust operations retain their recovery guard.
 Source checks and a rebuilt package are distinct from real Edge acceptance;
 no published compatibility is inferred from this candidate selection.
 
+The nearby acquisition candidate uses Unified's existing `/setup/connection`
+route as a public, credential-free offer; the authenticated API alias remains
+protected. Older hosts which require sign-in on that route retain the explicit
+file-import fallback. Discovery does not authorize trust: source validation,
+exact selected identity and observed TLS leaf, and independent code comparison
+remain mandatory before the existing OS approval flow. This source pairing is
+separate from the retained signed `91ba8ab` host and `e8abfb1` native artifacts;
+those bytes do not contain automatic nearby acquisition.
+
 This is a reviewed-input and qualification record, not a compatibility claim
 about every newer host. [MR6](../contracts/mac-connection-release.v1.md) and
 Unified CD3/5/6 govern how it changes.

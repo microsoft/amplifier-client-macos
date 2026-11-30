@@ -61,8 +61,19 @@ validates the installation-name/HTTPS contract, coalesces duplicate hints and
 rejects conflicting origins. Saved registrations match only their original
 origin; Bonjour's installation ID is not the companion's authenticated host
 identity. Selecting a saved row performs a fresh authenticated identity check.
-Unknown rows enter the existing connection-file confirmation path. No advertised
-address changes a saved credential, registry entry or captured pending action.
+Choosing a new nearby row downloads only its fixed `/setup/connection` public
+offer. A dedicated ephemeral transport sends no credentials or cookies, follows
+no redirects, bounds time and bytes, and accepts a bootstrap TLS challenge only
+for that exact selected HTTPS origin and GET. Its peer certificate and downloaded
+material remain untrusted: the included Unified validator checks the constrained
+chain, then the native adapter requires the exact selected installation/origin
+and the observed peer leaf to match. Only the existing independent comparison
+code confirmation can enter `TrustOperation` and the ordinary OS trust prompt.
+This bootstrap never changes the normal authenticated transports or system TLS
+policy. Explicit connection-file import remains the fallback for an unreachable
+or older host. No advertised address changes a saved credential, registry entry
+or captured pending action. Cancellation retires the original fetch; a late
+result cannot reopen a closed window or grant trust.
 Local-network denial leaves the saved/file paths available. Tailscale alternate
 origins are not silently substituted; that needs an authenticated association
 contract, independent of local discovery.

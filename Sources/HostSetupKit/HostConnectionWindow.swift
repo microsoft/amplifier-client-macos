@@ -19,9 +19,11 @@ import UniformTypeIdentifiers
     private let openSaved: ((RegisteredService) -> Void)?
     private var choices: [NearbyHostChoice] = []
     private var selectedHint: NearbyHostHint?
-    private var selectionTask: Task<Void, Never>?
+    private(set) var selectionTask: Task<Void, Never>?
     private let connect: (String) -> Void
     private let chooseFile: (NSOpenPanel) -> URL?
+    private let fetchNearby: (NearbyHostHint) async throws -> NearbyOffer
+    private let connection: (Data, String?, Bool) async throws -> HostSetupRunner.Connection
     private var showingFileInstructions = false
     private var offer: Data?
     private var preview: HostSetupRunner.Connection?
@@ -40,8 +42,12 @@ import UniformTypeIdentifiers
          verifySaved: ((RegisteredService) async throws -> Void)? = nil,
          openSaved: ((RegisteredService) -> Void)? = nil,
          manual: (() -> Void)? = nil, chooseFile: @escaping (NSOpenPanel) -> URL?,
-         connect: @escaping (String) -> Void) {
+         fetchNearby: @escaping (NearbyHostHint) async throws -> NearbyOffer = NearbyOffer.fetch,
+         connection: @escaping (Data, String?, Bool) async throws -> HostSetupRunner.Connection = { data, digest, retry in
+             try await Task.detached { try HostSetupRunner.connection(data, confirmedDigest: digest, retrySettled: retry) }.value
+         }, connect: @escaping (String) -> Void) {
         self.connect = connect; self.chooseFile = chooseFile
+        self.fetchNearby = fetchNearby; self.connection = connection
         // Only the client that owns these registrations can verify and open
         // them. Standalone setup must not offer a saved row that cannot work.
         self.savedServices = verifySaved != nil && openSaved != nil ? savedServices : []
@@ -95,7 +101,7 @@ import UniformTypeIdentifiers
         updatePresentation()
         discovery.stringValue = message ?? (choices.isEmpty
             ? "No saved or nearby computers found yet. Keep Amplifier running on the other computer. Nearby discovery works on the same local network."
-            : "Saved connections are checked before opening. A new nearby computer needs a connection file first.")
+            : "Choose a nearby computer, then compare a code on both computers.")
     }
     private func updatePresentation() {
         picker.isHidden = choices.isEmpty; choose.isHidden = choices.isEmpty
@@ -129,28 +135,44 @@ import UniformTypeIdentifiers
             }
         } else if let hint = choice.hint {
             selectedHint = hint; offer = nil; preview = nil; confirmedOrigin = nil; retryTrust = false; code.stringValue = ""
-            code.isHidden = true; showingFileInstructions = true
-            detail.stringValue = "Connect to “" + hint.name + "”. Get its connection file first, then come back here."
-            updatePresentation()
+            code.isHidden = true; showingFileInstructions = false
+            detail.stringValue = "Getting connection details from “" + hint.name + "”…"
+            working(true, cancellable: true)
+            let fetch = fetchNearby
+            selectionTask = Task { [weak self] in
+                do {
+                    let result = try await fetch(hint); try Task.checkCancellation()
+                    guard let self else { return }
+                    self.selectionTask = nil; self.working(false)
+                    // Bind the original clicked row, not a later discovery result.
+                    guard result.preview.origin == hint.origin else { throw NearbyOfferError.invalid }
+                    self.showPreview(result.data, result.preview)
+                } catch {
+                    guard !Task.isCancelled, let self else { return }
+                    self.selectionTask = nil; self.working(false)
+                    self.detail.stringValue = error.localizedDescription
+                }
+            }
         }
     }
-    private func working(_ value: Bool) {
-        busy = value; action.isEnabled = !value; cancel.isEnabled = !value
+    private func working(_ value: Bool, cancellable: Bool = false) {
+        busy = value; action.isEnabled = !value; cancel.isEnabled = !value || cancellable
         picker.isEnabled = !value && !choices.isEmpty; choose.isEnabled = picker.isEnabled
-        window?.standardWindowButton(.closeButton)?.isEnabled = !value
+        window?.standardWindowButton(.closeButton)?.isEnabled = !value || cancellable
         progress.isHidden = !value
         if value { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
     }
-    @objc private func cancelConnection() { guard !busy else { return }; close() }
+    @objc private func cancelConnection() { guard !busy || selectionTask != nil else { return }; selectionTask?.cancel(); close() }
     @objc private func proceed() {
         guard !busy else { return }
         if let confirmedOrigin { close(); connect(confirmedOrigin); return }
         if let offer, let digest = preview?.digest {
             let retry = retryTrust; retryTrust = false
             working(true); detail.stringValue = "Allow this secure connection when macOS asks."
+            let confirm = connection
             Task { [weak self] in
                 do {
-                    let result = try await Task.detached { try HostSetupRunner.connection(offer, confirmedDigest: digest, retrySettled: retry) }.value
+                    let result = try await confirm(offer, digest, retry)
                     guard let self else { return }; self.working(false)
                     self.confirmedOrigin = result.origin
                     self.detail.stringValue = "This Mac now recognizes the secure connection. Continue to open Amplifier and sign in."
@@ -183,22 +205,26 @@ import UniformTypeIdentifiers
             let data = try input.read(upToCount: 32_769) ?? Data()
             guard data.count <= 32_768 else { throw HostSetupError.invalidPackage }
             working(true); detail.stringValue = "Checking this connection file."
+            let inspect = connection
             Task { [weak self] in
                 do {
-                    let result = try await Task.detached { try HostSetupRunner.connection(data) }.value
+                    let result = try await inspect(data, nil, false)
                     guard let self else { return }; self.working(false)
                     guard self.selectedHint == nil || self.selectedHint!.matchesConnection(origin: result.origin ?? "") else {
                         throw HostSetupError.incomplete("This file belongs to a different computer. Select that computer or choose the matching connection file.")
                     }
-                    self.offer = data; self.preview = result; self.retryTrust = false; self.code.stringValue = result.comparisonCode ?? ""
-                    self.code.isHidden = false; self.fileHelp.isHidden = true
-                    self.detail.stringValue = "Compare this code with secure setup on the original computer. Continue only when every group matches."
-                    self.action.title = "The codes match — connect"
-                    // Comparison is deliberate; Return must not accept it by accident.
-                    self.action.keyEquivalent = ""
+                    self.showPreview(data, result)
                 } catch { guard let self else { return }; self.working(false); self.detail.stringValue = error.localizedDescription }
             }
         } catch { detail.stringValue = error.localizedDescription }
+    }
+    private func showPreview(_ data: Data, _ result: HostSetupRunner.Connection) {
+        offer = data; preview = result; retryTrust = false; code.stringValue = result.comparisonCode ?? ""
+        code.isHidden = false; fileHelp.isHidden = true
+        detail.stringValue = "Compare this code with Connect another computer on the original computer. Continue only when every group matches."
+        action.title = "The codes match — connect"
+        // Comparison is deliberate; Return must not accept it by accident.
+        action.keyEquivalent = ""
     }
     private static func isConnectionFile(_ url: URL) -> Bool {
         let name = url.lastPathComponent.lowercased()
