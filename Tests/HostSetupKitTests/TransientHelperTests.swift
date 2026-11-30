@@ -32,7 +32,8 @@ final class TransientHelperTests: XCTestCase {
                 directory: root, log: log, pidFile: pid, timeout: 0.3)
             XCTFail("Expected a bounded unknown result")
         } catch let error as TransientHelper.Unconfirmed {
-            XCTAssertTrue(error.timedOut); XCTAssertTrue(error.settled)
+            XCTAssertTrue(error.timedOut, "Original helper outcome: timedOut=\(error.timedOut), settled=\(error.settled)")
+            XCTAssertTrue(error.settled, "Original helper outcome: timedOut=\(error.timedOut), settled=\(error.settled)")
         }
         XCTAssertTrue(unrelated.isRunning)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.path))

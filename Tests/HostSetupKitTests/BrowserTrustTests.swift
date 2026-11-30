@@ -73,7 +73,7 @@ nwXbwqMJqs/neQHc
         }))
         XCTAssertEqual(checks, 1)
     }
-    func testPendingAttemptCannotInspectOrRepairTrust() throws {
+    func testPendingAttemptReadsTrustWithoutRepeatingUnverifiedImport() throws {
         let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
         do {
             let operation = try TrustOperation(key: "host", hostname: "host.local", certificate: Data("leaf".utf8), base: base)
@@ -82,9 +82,11 @@ nwXbwqMJqs/neQHc
             }
         } catch HostSetupError.trustCheckRequired { }
         let operation = try TrustOperation(key: "host", hostname: "host.local", certificate: Data("leaf".utf8), base: base)
+        var reads = 0
         XCTAssertThrowsError(try operation.perform(retrySettled: true, verify: { leaf, name in
-            try BrowserTrust.ready(root: self.rootPEM, leaf: leaf, hostname: name, settings: { _ in XCTFail("Pending operation must be checked first"); return nil }, verifyLeaf: { _, _ in XCTFail("No trust verification yet"); return false })
+            try BrowserTrust.ready(root: self.rootPEM, leaf: leaf, hostname: name, settings: { _ in reads += 1; return nil }, verifyLeaf: { _, _ in XCTFail("Missing trust must not report verification"); return false })
         }) { _ in XCTFail("Unknown operation was repeated") })
+        XCTAssertEqual(reads, 1, "OS approval may complete independently of the helper")
     }
     func testTrustReadFailureIsNotPermissionToRetry() throws {
         let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
