@@ -6,6 +6,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -82,6 +83,11 @@ class CandidateTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.check(dict(self.run, **change))
 
+    def test_corrected_gui_driver_reuses_the_original_signed_setup(self):
+        with patch.dict(os.environ, {'GITHUB_SHA': 'b' * 40}):
+            metadata, _ = self.check()
+        self.assertEqual(metadata['native']['source'], self.run['head_sha'])
+
     def test_recovery_unsigned_and_modified_archives_are_not_setup_proof(self):
         for section, key, value in [(None, 'recoveryOnly', True), (None, 'product', 'amplifier-host-recovery'),
                                     ('signing', 'notarized', False), ('signing', 'diskImageNotarized', False)]:
@@ -95,11 +101,68 @@ class CandidateTests(unittest.TestCase):
             self.check()
 
 
+class PrivateOutputTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        previous = os.umask(0); self.addCleanup(os.umask, previous)
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.journey = fixture.Journey.__new__(fixture.Journey)
+        self.journey.private = self.root
+        self.journey.sequence = 0
+        self.journey.connection = self.root / 'connection.json'
+        self.journey.args = SimpleNamespace(qualification_source='a' * 40, legacy_source='b' * 40,
+                                           legacy_version='1.2.3', state_owner=self.root, run=42)
+
+    def test_real_subprocess_output_is_exclusive_and_owner_only(self):
+        result = self.journey.run([sys.executable, '-c',
+            'import sys; print(sys.stdin.read()); print("owned stderr", file=sys.stderr)'], input='owned stdout')
+        self.assertEqual(result.returncode, 0)
+        for suffix, expected in [('stdout', 'owned stdout\n'), ('stderr', 'owned stderr\n')]:
+            path = self.root / ('001.' + suffix)
+            self.assertEqual(path.read_text(), expected)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_existing_operation_output_is_never_replaced(self):
+        path = self.root / '001.stdout'; path.write_text('keep original')
+        with self.assertRaises(FileExistsError):
+            self.journey.run([sys.executable, '-c', 'print("replacement")'])
+        self.assertEqual(path.read_text(), 'keep original')
+        self.assertFalse((self.root / '001.stderr').exists())
+
+    def execute_until_connection(self):
+        environment = {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': 'private-test-key',
+                       'QUALIFICATION_MODEL': 'gpt-6.2-sol',
+                       'QUALIFICATION_ENDPOINT': 'https://api.openai.com/v1'}
+        with patch.dict(os.environ, environment), patch.object(fixture, 'preflight_state_owner'), \
+             patch.object(self.journey, 'run', side_effect=RuntimeError('After connection write')):
+            self.journey.execute()
+
+    def test_connection_is_created_privately_before_candidate_access(self):
+        with self.assertRaisesRegex(RuntimeError, 'After connection write'):
+            self.execute_until_connection()
+        self.assertEqual(json.loads(self.journey.connection.read_text()), {
+            'apiKey': 'private-test-key', 'model': 'gpt-6.2-sol', 'baseUrl': 'https://api.openai.com/v1'})
+        self.assertEqual(self.journey.connection.stat().st_mode & 0o777, 0o600)
+
+    def test_existing_connection_is_never_replaced(self):
+        self.journey.connection.write_text('keep original')
+        with self.assertRaises(FileExistsError):
+            self.execute_until_connection()
+        self.assertEqual(self.journey.connection.read_text(), 'keep original')
+
+
 class EvidenceTests(unittest.TestCase):
+    def baseline(self, *, http=False):
+        return {'dataIdentity': 'owned-identity', 'tlsFingerprint': None if http else 'a' * 64,
+                'tlsFiles': {'exists': False, 'files': {}} if http else
+                    {'exists': True, 'files': {'ca.crt': 'a' * 64, 'leaf.crt': 'b' * 64}},
+                'serverSettingsSha256': 'c' * 64, 'chatIds': ['chat'], 'inputIds': ['held-input'],
+                'modelSelections': {'chat': {'instance': 'owned-provider', 'model': 'gpt-6.2-sol'}},
+                'stopStates': {'chat': 2}, 'historyDigest': 'd' * 64}
+
     def test_empty_or_changed_legacy_state_is_not_continuity(self):
-        baseline = {'dataIdentity': 'identity', 'tlsFingerprint': 'tls', 'chatIds': ['chat'],
-                    'inputIds': ['held-input'], 'modelSelections': {'chat': 'model'},
-                    'stopStates': {'chat': True}, 'historyDigest': 'history'}
+        baseline = self.baseline()
         fixture.check_continuity(baseline, copy.deepcopy(baseline))
         for key in fixture.CONTINUITY:
             changed = copy.deepcopy(baseline); changed[key] = 'different'
@@ -107,6 +170,36 @@ class EvidenceTests(unittest.TestCase):
                 fixture.check_continuity(baseline, changed)
         with self.assertRaises(ValueError):
             fixture.check_continuity({}, {})
+
+    def test_default_http_preserves_explicit_tls_absence_and_all_saved_state(self):
+        baseline = self.baseline(http=True)
+        fixture.check_continuity(baseline, copy.deepcopy(baseline), mode='retained-loopback-http')
+        for key in fixture.CONTINUITY:
+            changed = copy.deepcopy(baseline); changed[key] = 'different'
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                fixture.check_continuity(baseline, changed, mode='retained-loopback-http')
+
+    def test_unknown_tls_or_connection_mode_never_counts_as_default_http(self):
+        baseline = self.baseline(http=True)
+        for mode in ('https', 'unknown'):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                fixture.check_continuity(baseline, copy.deepcopy(baseline), mode=mode)
+        for change in [{'tlsFingerprint': ''}, {'tlsFingerprint': 'a' * 64},
+                       {'tlsFiles': {'exists': True, 'files': {}}}, {'tlsFiles': None}]:
+            altered = dict(baseline, **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                fixture.check_continuity(altered, copy.deepcopy(altered), mode='retained-loopback-http')
+
+    def test_tls_appearance_disappearance_and_server_changes_are_rejected(self):
+        for http in (False, True):
+            baseline = self.baseline(http=http)
+            for key, value in [('tlsFiles', self.baseline(http=not http)['tlsFiles']),
+                               ('tlsFingerprint', self.baseline(http=not http)['tlsFingerprint']),
+                               ('serverSettingsSha256', 'e' * 64)]:
+                after = dict(baseline, **{key: value})
+                with self.subTest(http=http, key=key), self.assertRaises(ValueError):
+                    fixture.check_continuity(baseline, after,
+                        mode='retained-loopback-http' if http else 'https')
 
     def test_synthetic_inference_and_incomplete_generations_do_not_pass(self):
         proof = {'inference': 'live OpenAI API', 'endpoint': 'https://api.openai.com/v1', 'terminal': 'completed',
