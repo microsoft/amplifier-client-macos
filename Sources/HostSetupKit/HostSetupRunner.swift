@@ -19,6 +19,15 @@ public enum HostSetupRunner {
         public let trust: String?
         public let message: String?
     }
+    private struct LocalBrowserPreview: Decodable {
+        let schemaVersion: Int
+        let action: String
+        let ok: Bool
+        let trust: String
+        let root, home, origin, installationId, stableName, caFingerprint, leafFingerprint: String?
+        let port: Int?
+        let message: String?
+    }
     static var target: String {
         #if arch(arm64)
         return "darwin-aarch64"
@@ -266,6 +275,11 @@ public enum HostSetupRunner {
         public func start(_ operation: HostSetupOperation) throws -> HostSetupResult {
             try operationCall(.start, operation: operation)
         }
+        func localBrowserTrust(_ request: Data) throws -> (Int32, Data) {
+            lock.lock(); defer { lock.unlock() }
+            let (_, stage) = try preparePayload()
+            return try call(request, stage: stage)
+        }
         private func operationCall(_ action: HostSetupOperation.Action, operation: HostSetupOperation) throws -> HostSetupResult {
             lock.lock(); defer { lock.unlock() }
             guard operation.valid, operation.root == root.path else { throw HostSetupError.invalidPackage }
@@ -310,17 +324,14 @@ public enum HostSetupRunner {
         let root = home.appendingPathComponent("config/tls", isDirectory: true)
         let ca = try read(root.appendingPathComponent("ca.crt"), limit: 32_768)
         let leaf = try read(root.appendingPathComponent("leaf.crt"), limit: 32_768)
-        guard let pem = String(data: ca, encoding: .ascii),
-              let der = Data(base64Encoded: pem.split(separator: "\n").filter { !$0.hasPrefix("-----") }.joined()),
-              SHA256.hash(data: der).map({ String(format: "%02X", $0) }).joined(separator: ":") == fingerprint
-        else { throw HostSetupError.invalidPackage }
+        guard try certificateFingerprint(ca) == fingerprint else { throw HostSetupError.invalidPackage }
         return LocalBrowserMaterial(installationRoot: savedRoot, home: home, ca: ca, leaf: leaf,
                                     origin: network.origin, hostname: hostname)
     }
     static func localBrowserOperation(_ material: LocalBrowserMaterial, retrySettled: Bool,
                                       base: URL = TrustOperation.base,
                                       verify: (URL, String) throws -> Bool,
-                                      validate: (Data) throws -> Connection = { try connection($0) },
+                                      validate: ((Data) throws -> (Int32, Data))? = nil,
                                       attempt: (URL) throws -> Void) throws {
         let operation = try TrustOperation(key: "local:" + material.installationRoot,
                                            hostname: material.hostname, certificate: material.leaf, base: base)
@@ -337,31 +348,53 @@ public enum HostSetupRunner {
                 // this freshly installed host were already usable.
                 throw HostSetupError.existingBrowserSetup
             }
-            try validateLocalBrowserMaterial(ca: material.ca, leaf: material.leaf,
-                identity: identity, localOrigin: material.origin, validate: validate)
+            try validateLocalBrowserMaterial(material, identity: identity) { request in
+                if let validate { return try validate(request) }
+                return try SetupSession(destination: URL(fileURLWithPath: material.installationRoot),
+                    support: support).localBrowserTrust(request)
+            }
         }, attempt: attempt)
     }
     static func browserTrustArguments(certificate: URL) -> [String] {
         let keychain = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
         return ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain.path, certificate.path]
     }
-    static func validateLocalBrowserMaterial(ca: Data, leaf: Data, identity: Data, localOrigin: String,
-                                            validate: (Data) throws -> Connection = { try connection($0) }) throws {
+    private static func certificateFingerprint(_ data: Data) throws -> String {
+        guard let pem = String(data: data, encoding: .ascii),
+              let der = Data(base64Encoded: pem.split(separator: "\n").filter { !$0.hasPrefix("-----") }.joined())
+        else { throw HostSetupError.invalidPackage }
+        return SHA256.hash(data: der).map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+    static func validateLocalBrowserMaterial(_ material: LocalBrowserMaterial, identity: Data,
+                                            validate: (Data) throws -> (Int32, Data)) throws {
         guard let saved = try JSONSerialization.jsonObject(with: identity) as? [String: Any],
               let installationID = saved["installationId"] as? String,
+              installationID.range(of: #"^[a-f0-9]{32}$"#, options: .regularExpression) != nil,
               let name = saved["stableName"] as? String,
               name == "amplifier-" + installationID + ".local",
               let port = saved["port"] as? Int, (1...65535).contains(port),
-              ["https://localhost:\(port)", "https://\(name):\(port)"].contains(localOrigin),
-              let rootPEM = String(data: ca, encoding: .ascii), let leafPEM = String(data: leaf, encoding: .ascii)
+              ["https://localhost:\(port)", "https://\(name):\(port)"].contains(material.origin)
         else { throw HostSetupError.invalidPackage }
-        let origin = "https://\(name):\(port)"
-        let offer = try JSONSerialization.data(withJSONObject: [
-            "schemaVersion": 1, "installationId": installationID, "origin": origin,
-            "rootCertificate": rootPEM, "serverCertificate": leafPEM
+        let caFingerprint = try certificateFingerprint(material.ca)
+        let leafFingerprint = try certificateFingerprint(material.leaf)
+        let request = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1, "action": "local-browser-trust", "root": material.installationRoot,
+            "home": material.home.path, "origin": material.origin,
+            "caFingerprint": caFingerprint, "leafFingerprint": leafFingerprint
         ], options: [.sortedKeys])
-        let preview = try validate(offer)
-        guard preview.ok, preview.origin == origin, preview.trust == "not_requested" else { throw HostSetupError.invalidPackage }
+        let output = try validate(request)
+        guard let last = String(data: output.1, encoding: .utf8)?.split(separator: "\n").last,
+              let preview = try? JSONDecoder().decode(LocalBrowserPreview.self, from: Data(last.utf8)),
+              preview.schemaVersion == 1, preview.action == "local-browser-trust", preview.trust == "not_requested"
+        else { throw HostSetupError.invalidPackage }
+        guard output.0 == 0, preview.ok else {
+            throw HostSetupError.incomplete(preview.message ?? "This Mac’s secure connection could not be verified. Check the connection again.")
+        }
+        guard preview.root == material.installationRoot, preview.home == material.home.path,
+              preview.origin == material.origin, preview.installationId == installationID,
+              preview.stableName == name, preview.port == port,
+              preview.caFingerprint == caFingerprint, preview.leafFingerprint == leafFingerprint
+        else { throw HostSetupError.invalidPackage }
     }
     public static func open(_ result: HostSetupResult) throws {
         let process = Process(); process.executableURL = try launcherForOpen(result)
