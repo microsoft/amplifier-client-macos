@@ -33,6 +33,22 @@ completed trust can continue, and a known-settled unverified request offers an
 explicit retry. An unknown process/effect remains unresolved. No timeout implies
 rollback, and recovery never signals a process ID read from disk.
 
+Browser-trust reuse requires both native leaf/hostname verification and a
+compatible SSL user-trust rule for the exact confirmed root. A macOS hostname
+`PolicyString` can pass native verification while Chromium ignores it, so that
+older rule enters the ordinary confirmed repair flow instead of reporting
+browser readiness. The unresolved-operation guard still runs before trust
+inspection or repair. Correct SSL-only trust is reused without another prompt.
+Both local and remote setup first use the included Unified offer validator to
+require critical installation-name constraints and a CA path length of zero;
+matching a local fingerprint alone never authorizes an unconstrained legacy CA.
+Trust is written only to the person's login keychain, for SSL, without a
+hostname policy string. This uses all names already permitted by the constrained
+certificate, including localhost/loopback, rather than the former additional
+remote-host-only OS restriction. Actual leaf/hostname verification remains
+required. Native TLS success still does not establish an installed browser's
+acceptance or sign-in.
+
 This adapter is a draft integration. Exact signed full-package assembly and an
 ARM64 and Intel Sparkle updates are qualified in the [assessment](contract-assessment.md).
 Native certificate interaction, physical nearby-host selection and real network

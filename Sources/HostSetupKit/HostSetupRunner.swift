@@ -180,19 +180,48 @@ public enum HostSetupRunner {
               let der = Data(base64Encoded: pem.split(separator: "\n").filter { !$0.hasPrefix("-----") }.joined()),
               SHA256.hash(data: der).map({ String(format: "%02X", $0) }).joined(separator: ":") == network.caFingerprint
         else { throw HostSetupError.invalidPackage }
-        let files = FileManager.default
+        // Fingerprint equality alone is not permission to trust a legacy,
+        // unconstrained CA. Reuse Unified's canonical offer validator, including
+        // critical name constraints and CA path length, before any OS action.
+        try validateLocalBrowserMaterial(ca: ca, leaf: leaf,
+            identity: read(root.deletingLastPathComponent().appendingPathComponent("consumer-network.json"), limit: 8192),
+            localOrigin: network.origin)
         let operation = try TrustOperation(key: "local:" + savedRoot, hostname: "localhost", certificate: leaf)
-        try operation.perform(retrySettled: retrySettled, verify: verifyBrowserCertificate) { stage in
+        let verify: (URL, String) throws -> Bool = { file, hostname in
+            try BrowserTrust.ready(root: ca, leaf: file, hostname: hostname, verifyLeaf: verifyBrowserCertificate)
+        }
+        try operation.perform(retrySettled: retrySettled, verify: verify) { stage in
             let publicRoot = stage.appendingPathComponent("root.pem")
             try privateWrite(ca, to: publicRoot)
-            let keychain = files.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
             guard try runTransient(URL(fileURLWithPath: "/usr/bin/security"),
-                ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-s", "localhost", "-k", keychain.path, publicRoot.path],
+                browserTrustArguments(certificate: publicRoot),
                 directory: stage, pidFile: stage.appendingPathComponent("active.pid")).0 == 0,
-                  try verifyBrowserCertificate(stage.appendingPathComponent("server.pem"), hostname: "localhost") else {
+                  try verify(stage.appendingPathComponent("server.pem"), "localhost") else {
                 throw HostSetupError.incomplete("Browser access was not confirmed.")
             }
         }
+    }
+    static func browserTrustArguments(certificate: URL) -> [String] {
+        let keychain = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
+        return ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain.path, certificate.path]
+    }
+    static func validateLocalBrowserMaterial(ca: Data, leaf: Data, identity: Data, localOrigin: String,
+                                            validate: (Data) throws -> Connection = { try connection($0) }) throws {
+        guard let saved = try JSONSerialization.jsonObject(with: identity) as? [String: Any],
+              let installationID = saved["installationId"] as? String,
+              let name = saved["stableName"] as? String,
+              name == "amplifier-" + installationID + ".local",
+              let port = saved["port"] as? Int, (1...65535).contains(port),
+              localOrigin == "https://localhost:\(port)",
+              let rootPEM = String(data: ca, encoding: .ascii), let leafPEM = String(data: leaf, encoding: .ascii)
+        else { throw HostSetupError.invalidPackage }
+        let origin = "https://\(name):\(port)"
+        let offer = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1, "installationId": installationID, "origin": origin,
+            "rootCertificate": rootPEM, "serverCertificate": leafPEM
+        ], options: [.sortedKeys])
+        let preview = try validate(offer)
+        guard preview.ok, preview.origin == origin, preview.trust == "not_requested" else { throw HostSetupError.invalidPackage }
     }
     public static func open(_ result: HostSetupResult) throws {
         guard result.ready, let launcher = result.launcher,
@@ -235,10 +264,13 @@ public enum HostSetupRunner {
         // fields to enter the persistent operation/recovery owner.
         guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let leaf = parsed["serverCertificate"] as? String, let certificate = leaf.data(using: .ascii),
+              let rootPEM = parsed["rootCertificate"] as? String, let rootCertificate = rootPEM.data(using: .ascii),
               let hostname = url.host else { throw HostSetupError.invalidPackage }
         let operation = try TrustOperation(key: "remote:" + hostname, hostname: hostname, certificate: certificate)
         var confirmed: Connection?
-        try operation.perform(retrySettled: retrySettled, verify: verifyBrowserCertificate) { retained in
+        try operation.perform(retrySettled: retrySettled, verify: { file, name in
+            try BrowserTrust.ready(root: rootCertificate, leaf: file, hostname: name, verifyLeaf: verifyBrowserCertificate)
+        }) { retained in
             let payload = retained.appendingPathComponent("payload", isDirectory: true)
             try files.moveItem(at: extracted, to: payload)
             let selectedOffer = retained.appendingPathComponent("connection.json")

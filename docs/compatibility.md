@@ -17,6 +17,15 @@ separately from source tests. Interactive browser trust, nearby-host selection
 and real network transitions remain unqualified; the candidate results do not
 establish a complete fresh consumer-machine journey.
 
+The browser-trust repair targets Unified candidate
+`b7f1483d4fe1c3332b07b738d805763917967134`: its canonical validator requires a
+critical constrained CA, and its Mac importer writes SSL-only user trust without
+the hostname policy string ignored by Chromium. The native adapter applies the
+same compatible-rule check before reusing trust and uses that validator for
+local setup too. Existing pending trust operations retain their recovery guard.
+Source checks and a rebuilt package are distinct from real Edge acceptance;
+no published compatibility is inferred from this candidate selection.
+
 This is a reviewed-input and qualification record, not a compatibility claim
 about every newer host. [MR6](../contracts/mac-connection-release.v1.md) and
 Unified CD3/5/6 govern how it changes.

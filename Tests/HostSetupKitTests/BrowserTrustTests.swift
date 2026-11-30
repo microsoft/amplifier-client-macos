@@ -1,0 +1,126 @@
+#if os(macOS)
+import XCTest
+import Foundation
+import Security
+import ClientCore
+@testable import HostSetupKit
+
+final class BrowserTrustTests: XCTestCase {
+    private let rootPEM = Data("""
+-----BEGIN CERTIFICATE-----
+MIIBuDCCAV6gAwIBAgIBATAKBggqhkjOPQQDAjAxMS8wLQYDVQQDDCZBbXBsaWZp
+ZXIgU3ludGhldGljIEJyb3dzZXIgVHJ1c3QgVGVzdDAeFw0yMDAxMDEwMDAwMDBa
+Fw00MDAxMDEwMDAwMDBaMDExLzAtBgNVBAMMJkFtcGxpZmllciBTeW50aGV0aWMg
+QnJvd3NlciBUcnVzdCBUZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAER1u5
+kobfpJQoxtfqN1OGvlkUmrwWawBxIbL9BDcB8LebkKPvPACqWaJDS5WsVxQtyWEX
+T2oZHUQ/B1EHav1TuqNnMGUwEgYDVR0TAQH/BAgwBgEB/wIBADBPBgNVHR4BAf8E
+RTBDoEEwMoIwYW1wbGlmaWVyLWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh
+YWFhLmxvY2FsMAuCCWxvY2FsaG9zdDAKBggqhkjOPQQDAgNIADBFAiEA/dTIluKG
+msRm4Ma09CtkOOo37PrdVu0UVop+5zYHwmECIH70bzKa7DEUSGQUGWqlDNSkdksd
+nwXbwqMJqs/neQHc
+-----END CERTIFICATE-----
+""".utf8)
+    private var sslRule: [String: Any] { [kSecTrustSettingsPolicy as String: SecPolicyCreateSSL(true, nil)] }
+    private func directory() throws -> URL {
+        let value = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-browser-trust-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: value, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        return value
+    }
+    func testOnlyCompatibleSSLRulesPermitReuse() {
+        XCTAssertTrue(BrowserTrust.compatibleSSLRule(sslRule))
+        XCTAssertTrue(BrowserTrust.compatibleSSLRule(sslRule.merging([kSecTrustSettingsResult as String: 1]) { _, new in new }))
+        for (key, value) in [
+            (kSecTrustSettingsPolicyString as String, "host.local" as Any),
+            (kSecTrustSettingsApplication as String, "restricted application" as Any),
+            (kSecTrustSettingsKeyUsage as String, 1 as Any),
+            (kSecTrustSettingsAllowedError as String, -1 as Any),
+            (kSecTrustSettingsResult as String, 3 as Any),
+            (kSecTrustSettingsResult as String, true as Any),
+            (kSecTrustSettingsPolicy as String, SecPolicyCreateBasicX509() as Any)
+        ] {
+            XCTAssertFalse(BrowserTrust.compatibleSSLRule(sslRule.merging([key: value]) { _, new in new }), key)
+        }
+        XCTAssertFalse(BrowserTrust.compatibleSSLRule([:]))
+    }
+    func testOldHostnameRuleReachesConfirmedRepairButCompatibleRuleDoesNotPrompt() throws {
+        for oldRule in [true, false] {
+            let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
+            let operation = try TrustOperation(key: "host", hostname: "host.local", certificate: Data("leaf".utf8), base: base)
+            var attempts = 0, leafChecks = 0, rootChecks = 0
+            var rule = sslRule
+            if oldRule { rule[kSecTrustSettingsPolicyString as String] = "host.local" }
+            try operation.perform(retrySettled: false, verify: { leaf, hostname in
+                try BrowserTrust.ready(root: self.rootPEM, leaf: leaf, hostname: hostname, settings: { certificate in
+                    rootChecks += 1
+                    XCTAssertEqual(SecCertificateCopyData(certificate) as Data,
+                                   SecCertificateCopyData(try BrowserTrust.certificate(self.rootPEM)) as Data)
+                    return [rule]
+                }, verifyLeaf: { file, name in
+                    leafChecks += 1; XCTAssertEqual(name, "host.local")
+                    XCTAssertEqual(try Data(contentsOf: file), Data("leaf".utf8)); return true
+                })
+            }) { _ in attempts += 1 }
+            XCTAssertEqual(rootChecks, 1)
+            XCTAssertEqual(attempts, oldRule ? 1 : 0)
+            XCTAssertEqual(leafChecks, oldRule ? 0 : 1)
+        }
+    }
+    func testCompatibleRootStillRequiresActualLeafHostnameVerification() throws {
+        let leaf = URL(fileURLWithPath: "/unused-test-leaf")
+        var checks = 0
+        XCTAssertFalse(try BrowserTrust.ready(root: rootPEM, leaf: leaf, hostname: "host.local", settings: { _ in [self.sslRule] }, verifyLeaf: { file, name in
+            checks += 1; XCTAssertEqual(file, leaf); XCTAssertEqual(name, "host.local"); return false
+        }))
+        XCTAssertEqual(checks, 1)
+    }
+    func testPendingAttemptCannotInspectOrRepairTrust() throws {
+        let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
+        do {
+            let operation = try TrustOperation(key: "host", hostname: "host.local", certificate: Data("leaf".utf8), base: base)
+            try operation.perform(retrySettled: false, verify: { _, _ in false }) { _ in
+                throw TransientHelper.Unconfirmed(settled: false, timedOut: true)
+            }
+        } catch HostSetupError.trustCheckRequired { }
+        let operation = try TrustOperation(key: "host", hostname: "host.local", certificate: Data("leaf".utf8), base: base)
+        XCTAssertThrowsError(try operation.perform(retrySettled: true, verify: { leaf, name in
+            try BrowserTrust.ready(root: self.rootPEM, leaf: leaf, hostname: name, settings: { _ in XCTFail("Pending operation must be checked first"); return nil }, verifyLeaf: { _, _ in XCTFail("No trust verification yet"); return false })
+        }) { _ in XCTFail("Unknown operation was repeated") })
+    }
+    func testTrustReadFailureIsNotPermissionToRetry() throws {
+        let base = try directory(); defer { try? FileManager.default.removeItem(at: base) }
+        let operation = try TrustOperation(key: "host", hostname: "host.local", certificate: Data("leaf".utf8), base: base)
+        XCTAssertThrowsError(try operation.perform(retrySettled: false, verify: { leaf, name in
+            try BrowserTrust.ready(root: self.rootPEM, leaf: leaf, hostname: name, settings: { _ in throw HostSetupError.trustCheckRequired("Unavailable") }, verifyLeaf: { _, _ in XCTFail("No success after unavailable trust"); return true })
+        }) { _ in XCTFail("A read error repeated a trust mutation") })
+    }
+    func testLocalMaterialUsesCanonicalValidatorBeforeTrustAndDoesNotAcceptItsRefusal() throws {
+        let id = String(repeating: "a", count: 32), leaf = Data("public leaf".utf8)
+        let identity = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "installationId": id, "stableName": "amplifier-\(id).local", "port": 8941])
+        var validations = 0
+        try HostSetupRunner.validateLocalBrowserMaterial(ca: rootPEM, leaf: leaf, identity: identity, localOrigin: "https://localhost:8941") { data in
+            validations += 1
+            let offer = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(Set(offer.keys), ["schemaVersion", "installationId", "origin", "rootCertificate", "serverCertificate"])
+            XCTAssertEqual(offer["rootCertificate"] as? String, String(data: self.rootPEM, encoding: .ascii))
+            XCTAssertEqual(offer["serverCertificate"] as? String, "public leaf")
+            return HostSetupRunner.Connection(ok: true, origin: "https://amplifier-\(id).local:8941", digest: nil, comparisonCode: nil, trust: "not_requested", message: nil)
+        }
+        XCTAssertEqual(validations, 1)
+        // Unified's validator owns real X.509 checks (including re-signed broad
+        // roots). Neither a thrown rejection nor an unsuccessful preview can
+        // become permission to reach the local OS trust operation.
+        XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(ca: rootPEM, leaf: leaf, identity: identity, localOrigin: "https://localhost:8941") { _ in
+            throw HostSetupError.incomplete("The root is not constrained to this installation.")
+        })
+        XCTAssertThrowsError(try HostSetupRunner.validateLocalBrowserMaterial(ca: rootPEM, leaf: leaf, identity: identity, localOrigin: "https://localhost:8941") { _ in
+            HostSetupRunner.Connection(ok: false, origin: nil, digest: nil, comparisonCode: nil, trust: nil, message: nil)
+        })
+    }
+    func testLocalImportUsesSSLUserTrustWithoutHostnamePolicyString() {
+        let certificate = URL(fileURLWithPath: "/public-test-root.pem")
+        let keychain = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db")
+        XCTAssertEqual(HostSetupRunner.browserTrustArguments(certificate: certificate),
+                       ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain.path, certificate.path])
+    }
+}
+#endif
