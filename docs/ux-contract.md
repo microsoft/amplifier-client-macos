@@ -232,6 +232,20 @@ An unknown selection requires a matching connection file, independent code
 comparison, OS certificate confirmation and normal browser sign-in/pairing.
 Seeing a computer nearby never grants trust or proves it is reachable.
 
+Show computer selection before the file chooser. Hide the empty selector when
+no usable saved or nearby computers are available. Selecting an unknown nearby
+computer explains how to obtain its connection file; it must not immediately
+open an unexplained file dialog. The fallback names the host’s **Connect another
+computer** page and **Download the connection file** action, explains transfer
+to this Mac and code comparison, and accepts `.amplifier-connection` files plus
+older `.connection.json` files. File names are a chooser aid, never trust evidence;
+the canonical validator and deliberate comparison still own admission.
+
+If local setup finds a different existing Amplifier installation, preserve it
+and explain how to continue with the existing app or another computer. Do not
+offer an unchanged setup retry or claim the existing service is running merely
+because its registration exists.
+
 The composer offers a new-chat destination and chats for each connected service.
 The chosen destination stays attached to unfinished input even when that service
 goes offline. An unavailable destination keeps the draft editable and sends nothing;

@@ -73,6 +73,20 @@ final class HostSetupAdmissionTests: XCTestCase {
         button.performClick(nil)
         await fulfillment(of: [invoked], timeout: 2)
         XCTAssertEqual(probe.calls, 1)
+        // The detached install can finish after the invocation expectation.
+        // Observe its actual settled presentation, bounded to this test.
+        let deadline = Date().addingTimeInterval(2)
+        while !button.isHidden && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(button.isHidden, "Known competing installation must not offer Check setup again")
+        let text = stack.arrangedSubviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
+        XCTAssertTrue(text.contains("Amplifier is already installed"))
+        XCTAssertTrue(text.contains("Open your existing Amplifier app to continue"))
+        let remote = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0 !== button })
+        XCTAssertTrue(remote.isEnabled); XCTAssertFalse(remote.isHidden)
+        XCTAssertEqual(remote.title, "Connect to another computer…")
+        button.performClick(nil)
+        await Task.yield()
+        XCTAssertEqual(probe.calls, 1, "A hidden retry must not redispatch installation")
     }
 }
 

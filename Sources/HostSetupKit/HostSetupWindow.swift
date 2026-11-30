@@ -81,7 +81,7 @@ import ClientCore
         remoteConnection?.showWindow(nil)
     }
     @objc private func continueSetup() {
-        guard !busy else { return }
+        guard !busy, !primary.isHidden else { return }
         if let result, trusted {
             if browserOnly {
                 do { try HostSetupRunner.open(result); close(); connect(result.network?.origin) }
@@ -123,11 +123,20 @@ import ClientCore
                 self.primary.title = "Enable secure connection"
             } catch {
                 guard let self else { return }; self.settled()
-                self.heading.stringValue = "Setup needs attention"
-                self.detail.stringValue = error.localizedDescription
-                // The installed owner observes/reuses completed setup; an
-                // interrupted first setup resumes only its identical payload.
-                self.primary.title = "Check setup again"
+                if case HostSetupError.existingInstallation = error {
+                    self.heading.stringValue = "Amplifier is already installed"
+                    self.detail.stringValue = "Open your existing Amplifier app to continue, or connect to another computer."
+                    // A different registration is not a transient setup error.
+                    // Keep it intact; do not offer an unchanged install retry
+                    // or infer that its service is currently healthy.
+                    self.primary.isHidden = true
+                } else {
+                    self.heading.stringValue = "Setup needs attention"
+                    self.detail.stringValue = error.localizedDescription
+                    // The installed owner observes/reuses completed setup; an
+                    // interrupted first setup resumes only its identical payload.
+                    self.primary.title = "Check setup again"
+                }
                 self.other.title = "Connect to another computer…"
             }
         }

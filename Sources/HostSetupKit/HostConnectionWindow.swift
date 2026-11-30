@@ -1,11 +1,13 @@
 #if os(macOS)
 import AppKit
 import ClientCore
+import UniformTypeIdentifiers
 
-@MainActor public final class HostConnectionWindow: NSWindowController, NSWindowDelegate {
-    private let detail = NSTextField(wrappingLabelWithString: "On the computer running Amplifier, open secure setup, download its connection file and send it to this Mac. No second host is needed.")
+@MainActor public final class HostConnectionWindow: NSWindowController, NSWindowDelegate, NSOpenSavePanelDelegate {
+    private let detail = NSTextField(wrappingLabelWithString: "Choose the computer where Amplifier is already running. Your chats and work stay there.")
+    private let fileHelp = NSTextField(wrappingLabelWithString: "On that computer, open Amplifier’s “Connect another computer” page and choose “Download the connection file”. Send the file to this Mac, for example with AirDrop.\n\nChoose that file below. You’ll compare a code on both computers before macOS asks to allow the secure connection. The file contains no password or sign-in token.")
     private let code = NSTextField(wrappingLabelWithString: "")
-    private let action = NSButton(title: "Choose connection file…", target: nil, action: nil)
+    private let action = NSButton(title: "Use a connection file…", target: nil, action: nil)
     private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
     private let progress = NSProgressIndicator()
     private let picker = NSPopUpButton()
@@ -19,33 +21,47 @@ import ClientCore
     private var selectedHint: NearbyHostHint?
     private var selectionTask: Task<Void, Never>?
     private let connect: (String) -> Void
+    private let chooseFile: (NSOpenPanel) -> URL?
+    private var showingFileInstructions = false
     private var offer: Data?
     private var preview: HostSetupRunner.Connection?
     private var busy = false
     private var confirmedOrigin: String?
     private var retryTrust = false
 
-    public init(savedServices: [RegisteredService] = [],
+    public convenience init(savedServices: [RegisteredService] = [],
                 verifySaved: ((RegisteredService) async throws -> Void)? = nil,
                 openSaved: ((RegisteredService) -> Void)? = nil,
                 manual: (() -> Void)? = nil, connect: @escaping (String) -> Void) {
-        self.connect = connect
-        self.savedServices = savedServices; self.verifySaved = verifySaved; self.openSaved = openSaved
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 530, height: 520), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        self.init(savedServices: savedServices, verifySaved: verifySaved, openSaved: openSaved,
+                  manual: manual, chooseFile: { panel in panel.runModal() == .OK ? panel.url : nil }, connect: connect)
+    }
+    init(savedServices: [RegisteredService] = [],
+         verifySaved: ((RegisteredService) async throws -> Void)? = nil,
+         openSaved: ((RegisteredService) -> Void)? = nil,
+         manual: (() -> Void)? = nil, chooseFile: @escaping (NSOpenPanel) -> URL?,
+         connect: @escaping (String) -> Void) {
+        self.connect = connect; self.chooseFile = chooseFile
+        // Only the client that owns these registrations can verify and open
+        // them. Standalone setup must not offer a saved row that cannot work.
+        self.savedServices = verifySaved != nil && openSaved != nil ? savedServices : []
+        self.verifySaved = verifySaved; self.openSaved = openSaved
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 530, height: 600), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Connect to another computer"; window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
-        let heading = NSTextField(labelWithString: "Use Amplifier from this Mac")
+        let heading = NSTextField(labelWithString: "Choose your Amplifier computer")
         heading.font = .systemFont(ofSize: 23, weight: .semibold)
         code.font = .monospacedSystemFont(ofSize: 17, weight: .medium)
-        code.isSelectable = true; code.setAccessibilityLabel("Connection comparison code")
+        code.isSelectable = true; code.isHidden = true; code.setAccessibilityLabel("Connection comparison code")
         action.bezelStyle = .rounded; action.target = self; action.action = #selector(proceed)
         cancel.bezelStyle = .rounded; cancel.target = self; cancel.action = #selector(cancelConnection)
         progress.style = .spinning; progress.controlSize = .small; progress.isHidden = true
         picker.setAccessibilityLabel("Saved and nearby Amplifier computers")
+        picker.target = self; picker.action = #selector(selectionChanged)
         choose.bezelStyle = .rounded; choose.target = self; choose.action = #selector(chooseComputer)
         discovery.textColor = .secondaryLabelColor
-        let stack = NSStackView(views: [heading, picker, choose, discovery, detail, code, progress, action, cancel])
+        let stack = NSStackView(views: [heading, detail, picker, choose, discovery, fileHelp, code, progress, action, cancel])
         if let manual {
             self.manual = manual
             let button = NSButton(title: "Enter an address…", target: self, action: #selector(enterAddress))
@@ -58,7 +74,8 @@ import ClientCore
             stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -28),
             stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 24),
             stack.bottomAnchor.constraint(lessThanOrEqualTo: window.contentView!.bottomAnchor, constant: -24),
-            detail.widthAnchor.constraint(equalTo: stack.widthAnchor), code.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            detail.widthAnchor.constraint(equalTo: stack.widthAnchor), fileHelp.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            code.widthAnchor.constraint(equalTo: stack.widthAnchor),
             discovery.widthAnchor.constraint(equalTo: stack.widthAnchor), picker.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
         browser.changed = { [weak self] hints, message in self?.updateChoices(hints, message: message) }
@@ -70,13 +87,31 @@ import ClientCore
     public override func showWindow(_ sender: Any?) { super.showWindow(sender); browser.start() }
     public func windowWillClose(_ notification: Notification) { browser.stop(); selectionTask?.cancel(); selectionTask = nil }
     @objc private func enterAddress() { guard !busy else { return }; close(); manual?() }
-    private func updateChoices(_ hints: [NearbyHostHint], message: String?) {
+    func updateChoices(_ hints: [NearbyHostHint], message: String?) {
         let selectedID = choices.indices.contains(picker.indexOfSelectedItem) ? choices[picker.indexOfSelectedItem].id : nil
         choices = NearbyHosts.choices(saved: savedServices, hints: hints)
         picker.removeAllItems(); picker.addItems(withTitles: choices.map(\.title))
         if let index = choices.firstIndex(where: { $0.id == selectedID }) { picker.selectItem(at: index) }
+        updatePresentation()
+        discovery.stringValue = message ?? (choices.isEmpty
+            ? "No saved or nearby computers found yet. Keep Amplifier running on the other computer. Nearby discovery works on the same local network."
+            : "Saved connections are checked before opening. A new nearby computer needs a connection file first.")
+    }
+    private func updatePresentation() {
+        picker.isHidden = choices.isEmpty; choose.isHidden = choices.isEmpty
         picker.isEnabled = !busy && !choices.isEmpty; choose.isEnabled = picker.isEnabled
-        discovery.stringValue = message ?? (hints.isEmpty ? "Looking for nearby computers. A connection file also works when discovery is unavailable." : "Nearby names are suggestions. Saved connections are verified before opening.")
+        fileHelp.isHidden = preview != nil || confirmedOrigin != nil || (!choices.isEmpty && !showingFileInstructions)
+        if preview == nil && confirmedOrigin == nil {
+            action.title = choices.isEmpty || showingFileInstructions ? "Choose connection file…" : "Use a connection file…"
+            action.keyEquivalent = ""
+        }
+    }
+    @objc private func selectionChanged() {
+        guard !busy else { return }
+        selectedHint = nil; offer = nil; preview = nil; confirmedOrigin = nil; retryTrust = false
+        code.stringValue = ""; code.isHidden = true; showingFileInstructions = false
+        detail.stringValue = "Choose the computer where Amplifier is already running. Your chats and work stay there."
+        updatePresentation()
     }
     @objc private func chooseComputer() {
         guard !busy, choices.indices.contains(picker.indexOfSelectedItem) else { return }
@@ -94,9 +129,9 @@ import ClientCore
             }
         } else if let hint = choice.hint {
             selectedHint = hint; offer = nil; preview = nil; confirmedOrigin = nil; retryTrust = false; code.stringValue = ""
-            detail.stringValue = "Choose the connection file from " + hint.name + ", then compare its code on both computers."
-            action.title = "Choose connection file…"; action.keyEquivalent = ""
-            proceed()
+            code.isHidden = true; showingFileInstructions = true
+            detail.stringValue = "Connect to “" + hint.name + "”. Get its connection file first, then come back here."
+            updatePresentation()
         }
     }
     private func working(_ value: Bool) {
@@ -130,10 +165,20 @@ import ClientCore
             }
             return
         }
+        if !choices.isEmpty && !showingFileInstructions {
+            showingFileInstructions = true
+            detail.stringValue = "Use a connection file from the computer you want to connect to."
+            updatePresentation(); return
+        }
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        panel.message = "Choose the connection file from your Amplifier computer."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        panel.title = "Choose an Amplifier connection file"; panel.prompt = "Choose connection"
+        panel.message = "Select Amplifier.amplifier-connection from the other computer. Earlier files ending in .connection.json also work."
+        panel.allowedContentTypes = [.json]
+        if let type = UTType(filenameExtension: "amplifier-connection", conformingTo: .json) { panel.allowedContentTypes.append(type) }
+        panel.allowsOtherFileTypes = false; panel.delegate = self
+        guard let url = chooseFile(panel) else { return }
         do {
+            try self.panel(panel, validate: url)
             let input = try FileHandle(forReadingFrom: url); defer { try? input.close() }
             let data = try input.read(upToCount: 32_769) ?? Data()
             guard data.count <= 32_768 else { throw HostSetupError.invalidPackage }
@@ -146,6 +191,7 @@ import ClientCore
                         throw HostSetupError.incomplete("This file belongs to a different computer. Select that computer or choose the matching connection file.")
                     }
                     self.offer = data; self.preview = result; self.retryTrust = false; self.code.stringValue = result.comparisonCode ?? ""
+                    self.code.isHidden = false; self.fileHelp.isHidden = true
                     self.detail.stringValue = "Compare this code with secure setup on the original computer. Continue only when every group matches."
                     self.action.title = "The codes match — connect"
                     // Comparison is deliberate; Return must not accept it by accident.
@@ -153,6 +199,21 @@ import ClientCore
                 } catch { guard let self else { return }; self.working(false); self.detail.stringValue = error.localizedDescription }
             }
         } catch { detail.stringValue = error.localizedDescription }
+    }
+    private static func isConnectionFile(_ url: URL) -> Bool {
+        let name = url.lastPathComponent.lowercased()
+        return name.hasSuffix(".amplifier-connection") || name.hasSuffix(".connection.json")
+    }
+    public func panel(_ sender: Any, shouldEnable url: URL) -> Bool {
+        // Keep folders navigable; the content is still validated by the host
+        // owner after selection. The name filter only avoids unrelated files.
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return true }
+        return Self.isConnectionFile(url)
+    }
+    public func panel(_ sender: Any, validate url: URL) throws {
+        guard Self.isConnectionFile(url) else {
+            throw HostSetupError.incomplete("Choose the Amplifier connection file downloaded from the other computer, ending in .amplifier-connection or .connection.json.")
+        }
     }
 }
 #endif
