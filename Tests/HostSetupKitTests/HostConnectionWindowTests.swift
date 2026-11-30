@@ -86,9 +86,40 @@ final class HostConnectionWindowTests: XCTestCase {
         // Later discovery does not replace the clicked identity or the offer.
         controller.updateChoices([try nearby("b", name: "Other computer")], message: nil)
         XCTAssertTrue(try visibleText(controller).contains("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF"))
+        XCTAssertTrue(try visibleText(controller).contains("Office computer"))
+        XCTAssertFalse(try visibleText(controller).contains("Other computer"))
+        XCTAssertTrue(try button("Use selected computer", in: controller).isHidden)
+        XCTAssertTrue(try XCTUnwrap(try views(controller).compactMap { $0 as? NSPopUpButton }.first).isHidden)
         action.performClick(nil)
         await fulfillment(of: [confirmed], timeout: 2)
         XCTAssertEqual(confirmations, 1); XCTAssertEqual(panels, 0)
+    }
+
+    @MainActor func testNewFetchClearsOldComparisonActionBeforeFailure() async throws {
+        _ = NSApplication.shared
+        let hint = try nearby("a", name: "Office")
+        let preview = HostSetupRunner.Connection(ok: true, origin: hint.origin, digest: "digest",
+            comparisonCode: "OLD-CODE", trust: "not_requested", message: nil)
+        var fetches = 0
+        let controller = HostConnectionWindow(chooseFile: { _ in nil }, fetchNearby: { _ in
+            fetches += 1
+            if fetches == 1 { return .init(data: Data(), preview: preview) }
+            throw NearbyOfferError.unavailable
+        }, connect: { _ in XCTFail() })
+        defer { controller.close() }
+        controller.updateChoices([hint], message: nil)
+        let choose = try button("Use selected computer", in: controller)
+        choose.performClick(nil)
+        let first = try XCTUnwrap(controller.selectionTask); await first.value
+        _ = try button("The codes match — connect", in: controller)
+        // Even a programmatic/repeated selector event must reset old consent UI.
+        NSApp.sendAction(try XCTUnwrap(choose.action), to: choose.target, from: choose)
+        let second = try XCTUnwrap(controller.selectionTask)
+        XCTAssertFalse(try visibleText(controller).contains("OLD-CODE"))
+        XCTAssertFalse(try button("Use a connection file…", in: controller).isEnabled)
+        await second.value
+        XCTAssertTrue(try button("Use a connection file…", in: controller).isEnabled)
+        XCTAssertTrue(try visibleText(controller).contains("Could not get this computer"))
     }
 
     @MainActor func testNearbyFailureKeepsSelectionAndOptionalFileFallback() async throws {

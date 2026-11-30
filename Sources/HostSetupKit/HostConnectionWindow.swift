@@ -104,7 +104,9 @@ import UniformTypeIdentifiers
             : "Choose a nearby computer, then compare a code on both computers.")
     }
     private func updatePresentation() {
-        picker.isHidden = choices.isEmpty; choose.isHidden = choices.isEmpty
+        let choosing = preview == nil && confirmedOrigin == nil
+        picker.isHidden = choices.isEmpty || !choosing; choose.isHidden = picker.isHidden
+        discovery.isHidden = !choosing
         picker.isEnabled = !busy && !choices.isEmpty; choose.isEnabled = picker.isEnabled
         fileHelp.isHidden = preview != nil || confirmedOrigin != nil || (!choices.isEmpty && !showingFileInstructions)
         if preview == nil && confirmedOrigin == nil {
@@ -136,6 +138,7 @@ import UniformTypeIdentifiers
         } else if let hint = choice.hint {
             selectedHint = hint; offer = nil; preview = nil; confirmedOrigin = nil; retryTrust = false; code.stringValue = ""
             code.isHidden = true; showingFileInstructions = false
+            updatePresentation()
             detail.stringValue = "Getting connection details from “" + hint.name + "”…"
             working(true, cancellable: true)
             let fetch = fetchNearby
@@ -221,7 +224,9 @@ import UniformTypeIdentifiers
     private func showPreview(_ data: Data, _ result: HostSetupRunner.Connection) {
         offer = data; preview = result; retryTrust = false; code.stringValue = result.comparisonCode ?? ""
         code.isHidden = false; fileHelp.isHidden = true
-        detail.stringValue = "Compare this code with Connect another computer on the original computer. Continue only when every group matches."
+        let computer = selectedHint.map { "“" + $0.name + "”" } ?? "the original computer"
+        detail.stringValue = "Compare this code with Connect another computer on " + computer + ". Continue only when every group matches."
+        updatePresentation()
         action.title = "The codes match — connect"
         // Comparison is deliberate; Return must not accept it by accident.
         action.keyEquivalent = ""
