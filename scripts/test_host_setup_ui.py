@@ -157,11 +157,12 @@ class PrivateOutputTests(unittest.TestCase):
 
     def test_failed_public_installer_retains_exit_and_redacts_private_stderr(self):
         script = self.root / 'install.sh'
-        script.write_text('echo "private-test-key"\necho "Install failed: private-test-key" >&2\n'
+        script.write_text('echo "uv failed while preparing runtime"\necho "private-test-key"\n'
+                          'echo "Session token: session-opaque"\necho "Install failed: private-test-key" >&2\n'
                           'echo "https://user:password@example.test/private?token=secret" >&2\nexit 7\n')
         self.journey.phase = 'legacy-script-install'
         with self.assertRaises(ValueError):
-            self.journey.run(['/bin/bash', script, '--version', '1.2.3', '--no-open', '--anonymous'])
+            self.journey.run(['/bin/bash', script, '--version', '1.2.3', '--no-open', '--anonymous', '--verbose'])
         failure = self.journey.report['failedOperation']
         self.assertEqual((failure['role'], failure['exitCode'], failure['operation']),
                          ('public-script-installer', 7, 1))
@@ -169,7 +170,8 @@ class PrivateOutputTests(unittest.TestCase):
         self.assertIn('https://example.test', failure['stderr'])
         self.assertNotIn('private-test-key', json.dumps(failure))
         self.assertNotIn('password', json.dumps(failure))
-        self.assertNotIn('stdout', failure)
+        self.assertNotIn('session-opaque', json.dumps(failure))
+        self.assertIn('uv failed while preparing runtime', failure['stdout'])
 
     def test_only_exact_jxa_or_public_installer_can_export_diagnostics(self):
         command = ['/usr/bin/osascript', '-l', 'JavaScript', '-', fixture.BUNDLE, 'inspect', '', '']
@@ -189,6 +191,7 @@ class PrivateOutputTests(unittest.TestCase):
             self.assertEqual(failure['role'], role)
             self.assertNotIn('private-test-key', json.dumps(failure))
             self.assertNotIn('private provider stdout', json.dumps(failure))
+            self.assertNotIn('stdout', failure)
             if role == 'private-operation':
                 self.assertNotIn('stderr', failure)
             else:
@@ -211,12 +214,14 @@ class PrivateOutputTests(unittest.TestCase):
 
     def test_public_diagnostic_is_bounded_and_drops_sensitive_lines_and_paths(self):
         text = '\n'.join(['old line'] * 20 + ['x' * 500, 'Authorization: bearer-private',
-            'cookie=secret', 'API_KEY=unknown', str(self.root / 'private-file'),
+            'cookie=secret', 'API_KEY=unknown', 'Server key: opaque-control', 'Secret: opaque-value',
+            'Pairing code: opaque-code', 'Token: opaque-token', str(self.root / 'private-file'),
             'https://[malformed', 'https://name:secret@example.test/token-path?q=key'])
         value = fixture.public_diagnostic(text, private=self.root)
         self.assertLessEqual(len(value.splitlines()), 12)
         self.assertLessEqual(max(map(len, value.splitlines())), 240)
-        for sensitive in ('bearer-private', 'cookie=secret', 'unknown', str(self.root), 'token-path', 'q=key'):
+        for sensitive in ('bearer-private', 'cookie=secret', 'unknown', str(self.root), 'token-path', 'q=key',
+                          'opaque-control', 'opaque-value', 'opaque-code', 'opaque-token'):
             self.assertNotIn(sensitive, value)
         self.assertIn('[redacted URL]', value)
 

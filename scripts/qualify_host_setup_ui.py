@@ -64,8 +64,9 @@ def public_diagnostic(text, *, secrets=(), private=None):
             text = text.replace(value, '<private>' if private and value == str(private) else '<home>')
     lines = []
     for line in text.splitlines()[-12:]:
-        if re.search(r'authorization|api.?key|access.?token|refresh.?token|client.?secret|'
-                     r'password|cookie|credential|private.?key|-----BEGIN', line, re.I):
+        if re.search(r'authorization|token|secret|password|cookie|credential|'
+                     r'(?:^|[^a-z])key(?:$|[^a-z])|(?:access|pairing|device|login|sign.in)[ -]?code|'
+                     r'-----BEGIN', line, re.I):
             line = '[redacted sensitive diagnostic line]'
         lines.append(line[:240])
     return '\n'.join(lines)
@@ -332,7 +333,7 @@ class Journey:
             result = subprocess.run(command, input=input, text=True,
                                     capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as error:
-            self.failed_operation(command, input, None, error.stderr, timed_out=True)
+            self.failed_operation(command, input, None, error.stderr, stdout=error.stdout, timed_out=True)
             raise
         # Never send helper output to Actions logs; it may contain credentials.
         for suffix, value in [('stdout', result.stdout), ('stderr', result.stderr)]:
@@ -340,16 +341,16 @@ class Journey:
             with open(path, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
                 stream.write(value)
         if check and result.returncode:
-            self.failed_operation(command, input, result.returncode, result.stderr)
+            self.failed_operation(command, input, result.returncode, result.stderr, stdout=result.stdout)
         require(not check or result.returncode == 0,
                 f'Operation {self.sequence} did not complete (exit {result.returncode}); inspect private evidence')
         return result
 
-    def failed_operation(self, command, input, exit_code, stderr, *, timed_out=False):
+    def failed_operation(self, command, input, exit_code, stderr, *, stdout=None, timed_out=False):
         role = 'private-operation'
         if (self.phase == 'legacy-script-install' and input is None
                 and command == ['/bin/bash', str(self.private / 'install.sh'), '--version',
-                                self.args.legacy_version, '--no-open', '--anonymous']):
+                                self.args.legacy_version, '--no-open', '--anonymous', '--verbose']):
             role = 'public-script-installer'
         elif (len(command) == 8 and command[:5] == ['/usr/bin/osascript', '-l', 'JavaScript', '-', BUNDLE]
               and command[5] in {'inspect', 'activate', 'click'} and input == JXA):
@@ -358,6 +359,9 @@ class Journey:
                  'exitCode': exit_code, 'timedOut': timed_out}
         if role != 'private-operation':
             value['stderr'] = public_diagnostic(stderr, secrets=self.redactions, private=self.private)
+        if role == 'public-script-installer':
+            # install.sh --verbose sends its merged command diagnostics here.
+            value['stdout'] = public_diagnostic(stdout, secrets=self.redactions, private=self.private)
         # Cleanup/snapshot failures must never replace the original failure.
         self.report.setdefault('failedOperation', value)
 
@@ -516,7 +520,8 @@ class Journey:
             legacy = self.private / 'install.sh'; legacy.write_text(script)
             self.report['baseline'] = {'source': a.legacy_source, 'version': a.legacy_version, 'scriptSha256': sha(legacy)}
             self.created_installation = True
-            self.run(['/bin/bash', legacy, '--version', a.legacy_version, '--no-open', '--anonymous'], timeout=900)
+            self.run(['/bin/bash', legacy, '--version', a.legacy_version,
+                      '--no-open', '--anonymous', '--verbose'], timeout=900)
             self.phase = 'legacy-http-observation'
             self.report['baselineObservation'] = self.observe_legacy_baseline()
             self.phase = 'legacy-state-seed'
