@@ -6,6 +6,8 @@ It never imports trust, changes authorization policy, or resets a keychain.
 The opt-in and identity checks prevent accidental use; the selected hosted
 workflow, not those environment variables alone, supplies the disposable VM.
 """
+import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +25,7 @@ PASSWORD_STAGES = frozenset({'private-input', 'local-account-identity',
                             'change-account-password', 'verify-account-password'})
 UI_STAGES = frozenset({'certificate-approval-ui'})
 TRANSPORT_STAGES = frozenset({'helper-exit', 'helper-output', 'helper-timeout', 'helper-start'})
-FAILURE_KINDS = frozenset({'api-refusal', 'bridge-exception', 'validation-refusal'})
+FAILURE_KINDS = frozenset({'api-refusal', 'validation-refusal'})
 ERROR_DOMAINS = frozenset({'com.apple.OpenDirectory'})
 PROGRESS = ('hosted-account-verified', 'security-agent-verified', 'submission-fenced',
             'owner-marker-created', 'password-file-created', 'password-set-started',
@@ -47,6 +49,8 @@ class ApprovalError(ValueError):
         # Only fixed source-owned words and a finite process status leave here.
         result = {'operation': self.operation, 'stage': self.stage, 'exitCode': self.exit_code,
                   'progress': [step for step in PROGRESS if step in progress]}
+        if self.stage in {'helper-exit', 'helper-timeout', 'helper-output'}:
+            result['outcome'] = 'unknown'
         if self.failure_kind:
             result['failureKind'] = self.failure_kind
         if self.failure_kind == 'api-refusal' and self.error_domain and self.error_code is not None:
@@ -81,68 +85,6 @@ def account(environment=None, *, system=None, entry=None, console_uid=None):
     return {'account': entry.pw_name, 'uid': entry.pw_uid, 'home': str(home),
             'fullName': entry.pw_gecos.split(',')[0],
             'runId': env['GITHUB_RUN_ID'], 'attempt': env['GITHUB_RUN_ATTEMPT']}
-
-
-# Apple documents nil oldPassword with proper permissions for this ObjC API:
-# https://developer.apple.com/documentation/opendirectory/odrecord/changepassword(_:topassword:)?language=objc
-# A separate non-elevated verifyPassword confirms ordinary account authentication.
-PASSWORD_JXA = r'''
-ObjC.import('Foundation'); ObjC.import('OpenDirectory');
-function run(argv) {
-  let stage = 'private-input';
-  const validationRefusal = {};
-  function refuse() { throw validationRefusal; }
-  function failure(kind, errorRef) {
-    const result = {ok:false, stage:stage, failureKind:kind};
-    if (errorRef) {
-      try {
-        const error = errorRef[0], domain = ObjC.unwrap(error.domain), code = Number(error.code);
-        if (domain === 'com.apple.OpenDirectory' && Number.isInteger(code) && code >= -2147483648 && code < 2147483648) {
-          result.errorDomain = domain; result.errorCode = code;
-        }
-      } catch (_) {} // No NSError descriptions, userInfo, or bridge messages.
-    }
-    return JSON.stringify(result);
-  }
-  try {
-    const operation = argv[0], path = argv[1], fm = $.NSFileManager.defaultManager;
-    if (!['set','verify'].includes(operation) || argv.length !== 2 ||
-        !/^\/Users\/runner\/Library\/Caches\/AmplifierSetupUI\/fresh-[a-f0-9]{32}\/os-approval-password.json$/.test(path) ||
-        ObjC.unwrap($(path).stringByResolvingSymlinksInPath) !== path) refuse();
-    const attributes = ObjC.deepUnwrap(fm.attributesOfItemAtPathError(path, Ref()));
-    if (attributes.NSFileType !== 'NSFileTypeRegular' || attributes.NSFileOwnerAccountID !== 501 ||
-        attributes.NSFilePosixPermissions !== 384 || attributes.NSFileReferenceCount !== 1 ||
-        attributes.NSFileSize > 4096) refuse();
-    const input = JSON.parse(ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, Ref())));
-    if (input.account !== 'runner' || input.uid !== 501 || input.home !== '/Users/runner' ||
-        !/^Aa1![a-f0-9]{56}$/.test(input.password)) refuse();
-    stage = 'local-account-identity';
-    const node = $.ODNode.nodeWithSessionNameError($.ODSession.defaultSession, '/Local/Default', Ref());
-    const record = node.recordWithRecordTypeNameAttributesError($.kODRecordTypeUsers, input.account, null, Ref());
-    const values = (key) => ObjC.deepUnwrap(record.valuesForAttributeError(key, Ref()));
-    if (ObjC.unwrap(record.recordName) !== input.account ||
-        JSON.stringify(values($.kODAttributeTypeUniqueID)) !== '["501"]' ||
-        JSON.stringify(values($.kODAttributeTypeNFSHomeDirectory)) !== '["/Users/runner"]' ||
-        !values($.kODAttributeTypeFullName).includes(input.fullName)) refuse();
-    if (operation === 'set') {
-      const env = $.NSProcessInfo.processInfo.environment;
-      if (ObjC.unwrap(env.objectForKey('SUDO_USER')) !== input.account ||
-          ObjC.unwrap(env.objectForKey('SUDO_UID')) !== '501') refuse();
-      stage = 'change-account-password';
-      const changeError = Ref();
-      // JXA documents $() as Objective-C nil for the old password argument.
-      if (!record.changePasswordToPasswordError($(), input.password, changeError)) return failure('api-refusal', changeError);
-    } else if (ObjC.unwrap($.NSUserName()) !== input.account) refuse();
-    stage = 'verify-account-password';
-    const verifyError = Ref();
-    if (!record.verifyPasswordError(input.password, verifyError)) return failure('api-refusal', verifyError);
-    return JSON.stringify({ok:true, operation:operation, uid:501, account:'runner'});
-  } catch (error) {
-    // Neither NSError descriptions nor record/credential values enter logs.
-    return failure(error === validationRefusal ? 'validation-refusal' : 'bridge-exception');
-  }
-}
-'''
 
 
 # Inspect only the exact certificate-consent prompt. Never read a secure field's
@@ -202,17 +144,12 @@ function run(argv) {
 '''
 
 
-def call(script, args, *, elevated=False, timeout=30):
-    operation = None
-    if script == PASSWORD_JXA and args and args[0] in {'set', 'verify'}:
-        operation = 'account-password-' + args[0]
-    elif script == PROMPT_JXA and args and args[0] in {'inspect', 'submit'}:
-        operation = 'certificate-prompt-' + args[0]
-    require(operation in OPERATIONS, 'Unknown OS approval helper operation')
-    command = (['/usr/bin/sudo', '-n'] if elevated else []) + [
-        '/usr/bin/osascript', '-l', 'JavaScript', '-', *map(str, args)]
+def helper_result(command, operation, *, script=None, timeout=30):
+    options = {'capture_output': True, 'text': True, 'timeout': timeout}
+    if script is not None:
+        options['input'] = script
     try:
-        completed = subprocess.run(command, input=script, capture_output=True, text=True, timeout=timeout)
+        completed = subprocess.run(command, **options)
     except subprocess.TimeoutExpired:
         raise ApprovalError('Owned OS approval result is unknown; do not replay it',
                             operation=operation, stage='helper-timeout') from None
@@ -220,7 +157,7 @@ def call(script, args, *, elevated=False, timeout=30):
         raise ApprovalError('Owned OS approval helper did not start',
                             operation=operation, stage='helper-start') from None
     if completed.returncode != 0:
-        raise ApprovalError('Owned OS approval helper did not complete',
+        raise ApprovalError('Owned OS approval result is unknown; do not replay it',
                             operation=operation, stage='helper-exit', exit_code=completed.returncode)
     try:
         if len(completed.stdout) > 4096:
@@ -237,6 +174,77 @@ def call(script, args, *, elevated=False, timeout=30):
                             operation=operation, stage=result.get('stage'), exit_code=completed.returncode,
                             failure_kind=result.get('failureKind'), error_domain=result.get('errorDomain'),
                             error_code=result.get('errorCode'))
+    return result
+
+
+def call(script, args, *, timeout=30):
+    require(script == PROMPT_JXA and args and args[0] in {'inspect', 'submit'},
+            'Unknown certificate prompt operation')
+    command = ['/usr/bin/osascript', '-l', 'JavaScript', '-', *map(str, args)]
+    return helper_result(command, 'certificate-prompt-' + args[0], script=script, timeout=timeout)
+
+
+PASSWORD_SOURCE = Path(__file__).resolve().with_name('hosted_account_password.swift')
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verified_password_helper(directory):
+    directory = Path(directory)
+    require(directory.is_absolute() and directory.resolve() == directory,
+            'Native OS approval helper folder changed')
+    facts = directory.lstat()
+    require(stat.S_ISDIR(facts.st_mode) and facts.st_uid == os.getuid()
+            and facts.st_mode & 0o777 == 0o700, 'Native OS approval helper folder is not owned')
+    helper = directory / 'password-helper'
+    receipt = directory / 'build.json'
+    for path, mode in ((helper, 0o700), (receipt, 0o600)):
+        facts = path.lstat()
+        require(stat.S_ISREG(facts.st_mode) and facts.st_uid == os.getuid() and facts.st_nlink == 1
+                and facts.st_mode & 0o777 == mode and path.resolve() == path,
+                'Native OS approval helper input changed')
+    require(receipt.stat().st_size <= 4096, 'Native OS approval helper receipt is not bounded')
+    expected = {'schemaVersion': 1, 'sourceSHA256': digest(PASSWORD_SOURCE), 'binarySHA256': digest(helper)}
+    require(json.loads(receipt.read_text()) == expected, 'Native OS approval helper no longer matches its source')
+    return helper
+
+
+def compile_password_helper(directory):
+    # No account or credential operation occurs while compiling. The ordinary
+    # macOS tooling checks exercise this before any installer or API-key step.
+    require(platform.system() == 'Darwin', 'The native OS approval helper requires macOS')
+    directory = Path(directory)
+    require(directory.is_absolute() and directory.resolve() == directory,
+            'Compile the OS approval helper in an owned absolute folder')
+    directory.mkdir(mode=0o700)
+    helper = directory / 'password-helper'
+    subprocess.run(['/usr/bin/xcrun', 'swiftc', '-framework', 'Foundation', '-framework', 'OpenDirectory',
+                    str(PASSWORD_SOURCE), '-o', str(helper)], check=True, timeout=120)
+    helper.chmod(0o700)
+    private_json(directory / 'build.json', {'schemaVersion': 1, 'sourceSHA256': digest(PASSWORD_SOURCE),
+                                          'binarySHA256': digest(helper)})
+    return verified_password_helper(directory)
+
+
+def password_helper():
+    return verified_password_helper(Path(os.environ['RUNNER_TEMP']).resolve() / 'host-setup-os-approval')
+
+
+def account_call(action, path):
+    require(action in {'set', 'verify'}, 'Unknown account password operation')
+    account()  # Recheck disposable-host opt-in before either native invocation.
+    try:
+        helper = password_helper()
+    except (ApprovalError, OSError, KeyError, ValueError):
+        raise ApprovalError('The compiled native OS approval helper was not verified',
+                            operation='account-password-' + action, stage='helper-start') from None
+    command = (['/usr/bin/sudo', '-n'] if action == 'set' else []) + [str(helper), action, str(path)]
+    result = helper_result(command, 'account-password-' + action)
+    if result != {'ok': True, 'operation': action, 'uid': 501, 'account': 'runner'}:
+        raise ApprovalError('Native account password result is unknown; do not replay it',
+                            operation='account-password-' + action, stage='helper-output')
     return result
 
 
@@ -288,9 +296,9 @@ class Consent:
         self.progress.append('owner-marker-created')
         private_json(self.file, {**self.identity, 'password': 'Aa1!' + secrets.token_hex(28)})
         self.progress.extend(['password-file-created', 'password-set-started'])
-        call(PASSWORD_JXA, ['set', self.file], elevated=True)
+        account_call('set', self.file)
         self.progress.extend(['password-set-confirmed', 'password-verification-started'])
-        call(PASSWORD_JXA, ['verify', self.file])
+        account_call('verify', self.file)
         self.progress.extend(['password-verified', 'prompt-submission-started'])
         result = call(PROMPT_JXA, ['submit', str(pid), self.file,
                                  self.identity['account'], self.identity['fullName']])
@@ -326,3 +334,12 @@ def cleanup(output):
         path.unlink()
     return {'ok': True, 'passwordFileRemoved': not path.exists(),
             'accountPasswordDisposition': 'Owned disposable runner account; removed with that VM'}
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Compile the hosted account-password test helper; no account effects')
+    parser.add_argument('action', choices=['compile'])
+    parser.add_argument('--output', type=Path, required=True)
+    arguments = parser.parse_args()
+    compiled = compile_password_helper(arguments.output.resolve())
+    print((compiled.parent / 'build.json').read_text())

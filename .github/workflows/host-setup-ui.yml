@@ -78,6 +78,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Compile the native disposable-account password helper
+        if: matrix.journey == 'fresh'
+        run: python3 scripts/hosted_os_approval.py compile --output "$RUNNER_TEMP/host-setup-os-approval"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/amplifier-unified
