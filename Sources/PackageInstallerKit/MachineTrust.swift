@@ -74,6 +74,23 @@ public enum MachineTrust {
               let keychain else { throw PackageFailure.refused("macOS could not open its system certificate store.") }
         return keychain
     }
+    static func storedCertificate(_ certificate: SecCertificate, in keychain: SecKeychain) throws -> SecCertificate? {
+        // kSecUseKeychain is an ADD option. Searches must use the explicit
+        // search list, then compare full DER rather than a display name.
+        var result: CFTypeRef?
+        let query: [String: Any] = [kSecClass as String: kSecClassCertificate,
+            kSecMatchSearchList as String: [keychain], kSecReturnRef as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll]
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let certificates = result as? [SecCertificate], certificates.count <= 10_000 else {
+            throw PackageFailure.refused("macOS could not inspect the exact system certificate store.")
+        }
+        let der = SecCertificateCopyData(certificate) as Data
+        let matches = certificates.filter { SecCertificateCopyData($0) as Data == der }
+        guard matches.count <= 1 else { throw DER.invalid }
+        return matches.first
+    }
 
     struct Receipt: Codable {
         let schemaVersion: Int
@@ -113,11 +130,10 @@ public enum MachineTrust {
         // must never remove an entry that Installer did not add.
         let query: [String: Any] = [kSecClass as String: kSecClassCertificate,
             kSecValueRef as String: ca, kSecUseKeychain as String: keychain]
-        let existing = SecItemCopyMatching(query as CFDictionary, nil)
-        guard existing == errSecSuccess || existing == errSecItemNotFound else { throw DER.invalid }
+        let existing = try storedCertificate(ca, in: keychain)
         var receipt = Receipt(schemaVersion: 1, uid: account.uid, installationID: request.installationID,
             root: request.root, home: request.home, derSHA256: derHash, certificatePEM: request.caPEM,
-            phase: "importing", owned: existing == errSecItemNotFound)
+            phase: "importing", owned: existing == nil)
         try store.write(receipt, name: filename) // Durable intent precedes both effects.
         if receipt.owned {
             guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else {
@@ -151,9 +167,12 @@ public enum MachineTrust {
         let status = SecTrustSettingsRemoveTrustSettings(ca, .admin)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw DER.invalid }
         if saved.owned {
-            let status = SecItemDelete([kSecClass as String: kSecClassCertificate, kSecValueRef as String: ca,
-                                       kSecUseKeychain as String: try systemKeychain()] as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else { throw DER.invalid }
+            let keychain = try systemKeychain()
+            if let exact = try storedCertificate(ca, in: keychain) {
+                let status = SecItemDelete([kSecClass as String: kSecClassCertificate,
+                    kSecMatchItemList as String: [exact], kSecMatchSearchList as String: [keychain]] as CFDictionary)
+                guard status == errSecSuccess || status == errSecItemNotFound else { throw DER.invalid }
+            }
         }
         saved.phase = "removed"; try store.write(saved, name: name)
     }

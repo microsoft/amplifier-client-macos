@@ -41,6 +41,7 @@ final class PackagePolicyTests: XCTestCase {
 
 #if os(macOS)
 import Security
+import Darwin
 final class MachineTrustTests: XCTestCase {
     private let date = Date(timeIntervalSince1970: 1_796_083_200) // 2026-12-01 UTC.
     private func fixture(_ name: String) throws -> String {
@@ -69,6 +70,17 @@ final class MachineTrustTests: XCTestCase {
         var corrupt = der; corrupt[corrupt.count - 1] ^= 1
         let pem = "-----BEGIN CERTIFICATE-----\n" + corrupt.base64EncodedString() + "\n-----END CERTIFICATE-----\n"
         XCTAssertThrowsError(try MachineTrust.validate(request(root: pem), now: date))
+    }
+    func testSystemCertificateLookupIsReadOnlyAndDoesNotInventASyntheticEntry() throws {
+        let (certificate, _) = try MachineTrust.certificate(fixture("root"))
+        XCTAssertNil(try MachineTrust.storedCertificate(certificate, in: MachineTrust.systemKeychain()))
+    }
+    func testTrustMutationRefusesAnUnelevatedProcessBeforeCreatingAReceipt() throws {
+        guard geteuid() != 0 else { throw XCTSkip("This boundary case requires the ordinary test account") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+        XCTAssertThrowsError(try MachineTrust.install(request(), account: account, directory: root))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
     }
     func testOnlyExactSSLAdminRuleMayBeRemovedOrReused() {
         let rule: [String: Any] = [kSecTrustSettingsPolicy as String: SecPolicyCreateSSL(true, nil),

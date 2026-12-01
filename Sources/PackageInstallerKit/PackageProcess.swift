@@ -46,7 +46,8 @@ public enum PackageProcess {
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_uid == getuid(), info.st_nlink == 1,
-              info.st_mode & S_IFMT == S_IFREG, info.st_size >= 0, info.st_size <= Int64(limit),
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o022 == 0,
+              info.st_size >= 0, info.st_size <= Int64(limit),
               let data = try handle.read(upToCount: limit + 1), data.count <= limit else { throw DER.invalid }
         return data
     }
