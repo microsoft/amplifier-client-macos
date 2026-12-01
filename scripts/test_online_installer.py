@@ -7,8 +7,9 @@ import plistlib
 import runpy
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
 SPEC = importlib.util.spec_from_file_location('online_installer', Path(__file__).with_name('package-online-installer.py'))
@@ -121,6 +122,94 @@ class OnlineInstallerTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 runpy.run_path(str(Path(__file__).with_name('ci-signing.py')))
             run.assert_not_called()
+
+    def original_fixture(self, *, receipt_change=None, metadata_change=None, artifact=42):
+        source = 'a' * 40
+        metadata = {'source': source, 'version': '0.140.0', **(metadata_change or {})}
+        receipt = {'file': '/producer/temporary/path/must-not-be-used.pyz',
+                   'source': source, 'version': '0.140.0', 'sha256': self.checksum, **(receipt_change or {})}
+        proof = {'repository': MODULE.BOOTSTRAP_REPOSITORY, 'source': source, 'runId': '123',
+                 'attempt': 1, 'workflow': '.github/workflows/windows-private-shell.yml',
+                 'artifact': 'online-bootstrap', 'artifactId': artifact, 'transportSha256': 'b' * 64}
+        def download(repository, chosen, **options):
+            folder = options['destination'] / 'online-bootstrap'
+            folder.mkdir(parents=True)
+            (folder / 'amplifier-unified-bootstrap.pyz').write_bytes(self.bootstrap.read_bytes())
+            (folder / 'bootstrap-receipt.json').write_text(json.dumps(receipt))
+            return proof
+        github = SimpleNamespace(artifact=Mock(side_effect=download))
+        canonical = SimpleNamespace(bootstrap=Mock(return_value=metadata))
+        owners = {'consumer_release_handoff': SimpleNamespace(Github=lambda: github),
+                  'package_consumer_bootstrap': canonical}
+        return source, owners, github, canonical
+
+    def test_original_acquisition_uses_canonical_reader_and_retained_basename(self):
+        source, owners, github, canonical = self.original_fixture()
+        destination = self.root / 'original'
+        with patch.object(MODULE, 'shared_module', side_effect=lambda checkout, selected, name: owners[name]), \
+                patch.object(MODULE, 'shared_inputs') as inputs:
+            bootstrap, receipt = MODULE.select_original(checkout=self.root, source=source,
+                checksum=self.checksum, run='123', attempt=1, artifact=42, output=destination)
+        github.artifact.assert_called_once_with('microsoft/amplifier-unified',
+            {'runId': '123', 'attempt': 1, 'source': source}, workflows=['windows-private-shell.yml'],
+            name='online-bootstrap', destination=destination / 'artifact')
+        self.assertEqual(bootstrap, destination / 'artifact/online-bootstrap/amplifier-unified-bootstrap.pyz')
+        canonical.bootstrap.assert_called_once_with(bootstrap, self.checksum)
+        inputs.assert_called_once_with(self.root, bootstrap, self.checksum, source)
+        selected = MODULE.selected_original(receipt, source=source, checksum=self.checksum)
+        self.assertEqual(selected['producer']['artifactId'], 42)
+        self.assertEqual(selected['version'], '0.140.0')
+        self.assertEqual(MODULE.digest(bootstrap), self.checksum)
+        with patch.object(MODULE, 'shared_module', return_value=owners['consumer_release_handoff']), \
+                self.assertRaises(FileExistsError):
+            MODULE.select_original(checkout=self.root, source=source, checksum=self.checksum,
+                run='123', attempt=1, artifact=42, output=destination)
+        self.assertEqual(github.artifact.call_count, 1)
+
+    def test_original_acquisition_refuses_different_artifact_receipt_or_inventory(self):
+        cases = [{'artifact': 43}, {'receipt_change': {'sha256': 'f' * 64}},
+                 {'receipt_change': {'source': 'f' * 40}}, {'receipt_change': {'version': 'latest'}},
+                 {'metadata_change': {'source': 'f' * 40}}, {'metadata_change': {'version': '0.140.1'}}]
+        for number, changes in enumerate(cases):
+            with self.subTest(changes=changes):
+                source, owners, _, _ = self.original_fixture(**changes)
+                destination = self.root / f'refused-{number}'
+                with patch.object(MODULE, 'shared_module', side_effect=lambda checkout, selected, name: owners[name]), \
+                        patch.object(MODULE, 'shared_inputs') as inputs, self.assertRaises(ValueError):
+                    MODULE.select_original(checkout=self.root, source=source, checksum=self.checksum,
+                        run='123', attempt=1, artifact=42, output=destination)
+                inputs.assert_not_called()
+                self.assertFalse((destination / 'selection.json').exists())
+                self.assertTrue((destination / 'artifact').exists())
+
+    def test_package_cannot_claim_an_original_for_other_bytes_source_or_workflow(self):
+        source, owners, _, _ = self.original_fixture()
+        with patch.object(MODULE, 'shared_module', side_effect=lambda checkout, selected, name: owners[name]), \
+                patch.object(MODULE, 'shared_inputs'):
+            _, receipt = MODULE.select_original(checkout=self.root, source=source, checksum=self.checksum,
+                run='123', attempt=1, artifact=42, output=self.root / 'original')
+        original = json.loads(receipt.read_text())
+        changes = [('bootstrapSHA256', 'c' * 64), ('source', 'b' * 40), ('bootstrapReceiptSHA256', 'invalid')]
+        for field, value in changes:
+            with self.subTest(field=field):
+                receipt.write_text(json.dumps({**original, field: value}))
+                with self.assertRaises(ValueError):
+                    MODULE.selected_original(receipt, source=source, checksum=self.checksum)
+        for field, value in [('workflow', '.github/workflows/release.yml'), ('repository', 'other/repository'),
+                             ('artifact', 'some-other-bytes'), ('transportSha256', 'invalid')]:
+            with self.subTest(producer_field=field):
+                receipt.write_text(json.dumps({**original, 'producer': {**original['producer'], field: value}}))
+                with self.assertRaises(ValueError):
+                    MODULE.selected_original(receipt, source=source, checksum=self.checksum)
+
+    def test_invalid_original_selection_fails_before_acquisition(self):
+        valid = dict(checkout=self.root, source='a' * 40, checksum=self.checksum,
+                     run='123', attempt=1, artifact=42, output=self.root / 'original')
+        for change in [{'checksum': 'latest'}, {'run': '../wrong'}, {'attempt': 0}, {'artifact': 0}, {'attempt': True}]:
+            with self.subTest(change=change), patch.object(MODULE, 'shared_module') as load, self.assertRaises(ValueError):
+                MODULE.select_original(**{**valid, **change})
+            load.assert_not_called()
+        self.assertFalse(valid['output'].exists())
 
 
 if __name__ == '__main__':

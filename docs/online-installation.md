@@ -95,6 +95,32 @@ Application identity. Missing credentials fail without an unsigned fallback.
 Private certificate/notary inputs are removed in `finally`; the existing
 always-cleanup step removes the temporary keychain. Never print secret values.
 
+### Signed online candidate workflow
+
+`.github/workflows/online-installer-candidate.yml` is the manual signing entry
+for this package. Select the exact native dispatch revision and supply the
+canonical bootstrap's Unified source, SHA256, original successful run and
+attempt, and artifact ID. The existing canonical artifact reader acquires and
+verifies that original before signing credentials are opened. The workflow runs
+the focused online packaging tests with Python 3.13 and selects Xcode 26.3 before
+the existing disposable-keychain owner imports credentials from the protected
+`signing` environment. The package builder owns the single universal compilation
+and signing invocation.
+
+One macOS runner compiles and signs the universal `Amplifier-Installer.pkg`.
+This does not build a full Unified host, select an application version, publish
+assets or promote a channel. The separate entry is necessary because
+`host-setup-candidate.yml` composes the older standalone Setup from an already
+signed full host archive. It cannot produce this small online package.
+
+The candidate artifact contains only the package, `ONLINE-INSTALLER.json`,
+`NOTARY.json` and the public `selected-original.json` input receipt. Raw
+bootstrap transport, signing inputs and temporary keychain files are not
+uploaded. Signing cleanup runs on both success and failure. Reuse the same exact
+universal package for subsequent ARM64 and Intel Installer/UI qualification;
+the signing workflow performs no installation or trust changes and does not
+set the receipt's interaction or public-release fields to true.
+
 Source tests validate synthetic certificate chains, account/command boundaries,
 packaging and signing inputs without importing trust. Disposable native
 qualification must still cover fresh setup and browser/model entry, repair with

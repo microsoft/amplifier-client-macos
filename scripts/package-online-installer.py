@@ -23,6 +23,9 @@ IDENTIFIER = 'com.microsoft.amplifier.online-installer'
 LOCATION = 'Library/Application Support/Amplifier Installer'
 APP = 'Amplifier Installer.app'
 TARGETS = {'darwin-aarch64', 'darwin-x86_64'}
+BOOTSTRAP_REPOSITORY = 'microsoft/amplifier-unified'
+BOOTSTRAP_WORKFLOW = 'windows-private-shell.yml'
+BOOTSTRAP_ARTIFACT = 'online-bootstrap'
 
 
 def digest(path):
@@ -52,14 +55,22 @@ def configuration(bootstrap, expected_hash, pins):
     return {'schemaVersion': 1, 'bootstrapSHA256': expected_hash, 'python': pins}
 
 
+def shared_module(checkout, source, name):
+    """Load an existing canonical owner only from the selected clean source."""
+    checkout = Path(checkout).resolve()
+    selected = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+    if (not re.fullmatch('[a-f0-9]{40}', source) or selected != source
+            or subprocess.check_output(['git', '-C', str(checkout), 'status', '--porcelain', '--untracked-files=no'])):
+        raise ValueError('Select the clean exact Unified bootstrap source')
+    spec = importlib.util.spec_from_file_location('canonical_' + name, checkout / 'scripts' / (name + '.py'))
+    shared = importlib.util.module_from_spec(spec); spec.loader.exec_module(shared)
+    return shared
+
+
 def shared_inputs(checkout, bootstrap, expected_hash, source):
     """Use the canonical builder/lock; this adapter owns no dependency pins."""
     checkout = Path(checkout).resolve()
-    selected = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
-    if selected != source or subprocess.check_output(['git', '-C', str(checkout), 'status', '--porcelain', '--untracked-files=no']):
-        raise ValueError('Select the clean exact Unified bootstrap source')
-    spec = importlib.util.spec_from_file_location('canonical_bootstrap', checkout / 'scripts/package_consumer_bootstrap.py')
-    shared = importlib.util.module_from_spec(spec); spec.loader.exec_module(shared)
+    shared = shared_module(checkout, source, 'package_consumer_bootstrap')
     metadata = shared.bootstrap(bootstrap, expected_hash)
     if metadata.get('source') != source:
         raise ValueError('The bootstrap was built from another Unified source')
@@ -78,6 +89,62 @@ def shared_inputs(checkout, bootstrap, expected_hash, source):
                 raise ValueError('The original Python notice bytes changed')
             notices[f'{target}/{name}'] = path
     return configuration(bootstrap, expected_hash, pins), notices
+
+
+def select_original(*, checkout, source, checksum, run, attempt, artifact, output):
+    """Acquire an original through Unified's existing artifact reader, never build it."""
+    if (not valid_hash(checksum) or not re.fullmatch('[1-9][0-9]*', run)
+            or type(attempt) is not int or attempt < 1 or type(artifact) is not int or artifact < 1):
+        raise ValueError('Select the exact original bootstrap hash, run, attempt and artifact')
+    handoff = shared_module(checkout, source, 'consumer_release_handoff')
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    folder = output / 'artifact'
+    proof = handoff.Github().artifact(BOOTSTRAP_REPOSITORY,
+        {'runId': run, 'attempt': attempt, 'source': source},
+        workflows=[BOOTSTRAP_WORKFLOW], name=BOOTSTRAP_ARTIFACT, destination=folder)
+    if proof['artifactId'] != artifact:
+        raise ValueError('The selected original bootstrap artifact changed')
+    bootstrap = folder / 'online-bootstrap/amplifier-unified-bootstrap.pyz'
+    original_receipt = folder / 'online-bootstrap/bootstrap-receipt.json'
+    if (original_receipt.is_symlink() or not original_receipt.is_file()
+            or original_receipt.stat().st_size > 1024 * 1024):
+        raise ValueError('The original bootstrap receipt is missing or unsafe')
+    receipt = json.loads(original_receipt.read_bytes())
+    if (not isinstance(receipt, dict) or receipt.get('sha256') != checksum or receipt.get('source') != source
+            or not isinstance(receipt.get('version'), str) or not re.fullmatch(r'\d+\.\d+\.\d+', receipt['version'])):
+        raise ValueError('The original bootstrap receipt does not bind the selected bytes and source')
+    # The receipt's temporary producer path is evidence, never a path to execute.
+    shared = shared_module(checkout, source, 'package_consumer_bootstrap')
+    metadata = shared.bootstrap(bootstrap, checksum)
+    if metadata.get('source') != source or metadata.get('version') != receipt['version']:
+        raise ValueError('The original bootstrap inventory and receipt disagree')
+    shared_inputs(checkout, bootstrap, checksum, source)
+    selection = {'schemaVersion': 1, 'kind': 'amplifier-online-bootstrap-original',
+                 'producer': proof, 'source': source, 'version': receipt['version'],
+                 'bootstrapSHA256': checksum, 'bootstrapReceiptSHA256': digest(original_receipt)}
+    path = output / 'selection.json'
+    path.write_text(json.dumps(selection, indent=2) + '\n')
+    return bootstrap, path
+
+
+def selected_original(path, *, source, checksum):
+    """Carry the already validated original acquisition into the signed receipt."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+        raise ValueError('Select the retained original bootstrap acquisition receipt')
+    value = json.loads(path.read_bytes())
+    producer = value.get('producer', {}) if isinstance(value, dict) else {}
+    if (not isinstance(value, dict) or value.get('schemaVersion') != 1
+            or value.get('kind') != 'amplifier-online-bootstrap-original'
+            or value.get('source') != source or value.get('bootstrapSHA256') != checksum
+            or producer.get('repository') != BOOTSTRAP_REPOSITORY or producer.get('source') != source
+            or producer.get('workflow') != '.github/workflows/' + BOOTSTRAP_WORKFLOW
+            or producer.get('artifact') != BOOTSTRAP_ARTIFACT
+            or not valid_hash(value.get('bootstrapReceiptSHA256'))
+            or not valid_hash(producer.get('transportSha256'))):
+        raise ValueError('The original bootstrap acquisition does not match the package inputs')
+    return value
 
 
 def stage(root, *, executable, bootstrap, config, version, build):
@@ -158,17 +225,37 @@ def signing(environment):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ['select-original']:
+        parser.add_argument('--unified-checkout', type=Path, required=True)
+        parser.add_argument('--bootstrap-source', required=True)
+        parser.add_argument('--bootstrap-sha256', required=True)
+        parser.add_argument('--original-run', required=True)
+        parser.add_argument('--original-attempt', type=int, required=True)
+        parser.add_argument('--original-artifact', type=int, required=True)
+        parser.add_argument('--output', type=Path, required=True)
+        args = parser.parse_args(sys.argv[2:])
+        bootstrap, selection = select_original(checkout=args.unified_checkout, source=args.bootstrap_source,
+            checksum=args.bootstrap_sha256, run=args.original_run, attempt=args.original_attempt,
+            artifact=args.original_artifact, output=args.output)
+        if os.environ.get('GITHUB_OUTPUT'):
+            with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                output.write(f'bootstrap={bootstrap}\nselection={selection}\n')
+        print(json.dumps({'bootstrap': str(bootstrap), 'selection': str(selection)}))
+        return
     parser.add_argument('--bootstrap', type=Path, required=True)
     parser.add_argument('--bootstrap-sha256', required=True)
     parser.add_argument('--bootstrap-source', required=True)
     parser.add_argument('--unified-checkout', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--original-selection', type=Path)
     args = parser.parse_args()
     if sys.platform != 'darwin':
         parser.error('Build Apple Installer packages on macOS')
     if not re.fullmatch('[a-f0-9]{40}', args.bootstrap_source):
         parser.error('Select the exact canonical bootstrap source')
     config, notices = shared_inputs(args.unified_checkout, args.bootstrap, args.bootstrap_sha256, args.bootstrap_source)
+    original = (selected_original(args.original_selection, source=args.bootstrap_source,
+                                  checksum=args.bootstrap_sha256) if args.original_selection else None)
     application, installer, profile = signing(os.environ)
     if args.output.exists():
         parser.error('Output already exists; do not replace an earlier package')
@@ -227,6 +314,9 @@ def main():
                'notaryRequest': result['id'], 'signed': True, 'notarized': True,
                'nativeInstallerTested': False, 'machineTrustTested': False, 'browserTested': False,
                'publicRelease': False}
+    if original is not None:
+        receipt['bootstrapOriginal'] = original
+        receipt['bootstrapOriginalSHA256'] = digest(args.original_selection)
     (args.output / 'ONLINE-INSTALLER.json').write_text(json.dumps(receipt, indent=2) + '\n')
 
 
