@@ -60,9 +60,7 @@ public enum MachineTrust {
     static func exactRule(_ rows: [[String: Any]]) -> Bool {
         guard rows.count == 1 else { return false }
         let row = rows[0]
-        guard Set(row.keys).isSubset(of: [kSecTrustSettingsPolicy as String, kSecTrustSettingsResult as String,
-                                          kSecTrustSettingsPolicyName as String]),
-              row[kSecTrustSettingsPolicyName as String] == nil || row[kSecTrustSettingsPolicyName as String] as? String == "sslServer",
+        guard Set(row.keys) == [kSecTrustSettingsPolicy as String, kSecTrustSettingsResult as String],
               let result = row[kSecTrustSettingsResult as String] as? NSNumber,
               CFGetTypeID(result as CFTypeRef) != CFBooleanGetTypeID(), result.intValue == 1,
               let policy = row[kSecTrustSettingsPolicy as String],
