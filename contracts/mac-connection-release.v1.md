@@ -54,6 +54,9 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
    service and update owners; an existing host is never replaced as a side effect
    of a client update. Ordinary host installation and updates use complete
    payloads without PyPI access. A client-only download still installs no host.
+   A fresh host can use an available local port without stopping another app or
+   asking the person to enter an address. Existing hosts keep their saved address;
+   an uncertain setup outcome never authorizes choosing another port and retrying.
    A complete download stays complete across client updates; the independently
    installed host retains its own update authority.
    Broken: an unverified update installs, a client update replaces an existing

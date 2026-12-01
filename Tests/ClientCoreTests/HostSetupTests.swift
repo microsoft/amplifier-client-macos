@@ -15,7 +15,21 @@ final class HostSetupTests: XCTestCase {
         let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(request["destination"] as? String, destination.path)
         XCTAssertEqual(request["revision"] as? String, String(repeating: "a", count: 40))
+        XCTAssertNil(request["port"])
         XCTAssertEqual((request["delivery"] as? [String: String])?["url"], "https://github.com/microsoft/amplifier-unified/releases/download/v1.2.3/amplifier-unified-1.2.3-darwin-aarch64.zip")
+    }
+    func testFreshPortIsExplicitAndCannotRequestAnEphemeralOrInvalidSavedAddress() throws {
+        let selected = try HostPayload(data: payload(), target: "darwin-aarch64")
+        for port in [1, 8941, 49152, 65535] {
+            let data = try selected.request(archive: URL(fileURLWithPath: "/private/example/host.zip"),
+                                            destination: destination, startup: true, port: port)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(request["port"] as? Int, port)
+        }
+        for port in [-1, 0, 65536, Int.max] {
+            XCTAssertThrowsError(try selected.request(archive: URL(fileURLWithPath: "/private/example/host.zip"),
+                                                     destination: destination, startup: true, port: port))
+        }
     }
     func testSelectionRejectsWrongComputerAndUnboundArchive() throws {
         XCTAssertThrowsError(try HostPayload(data: payload(), target: "darwin-x86_64"))
@@ -77,6 +91,7 @@ final class HostSetupTests: XCTestCase {
         let original = try XCTUnwrap(JSONSerialization.jsonObject(with: discovery()) as? [String: Any])
         XCTAssertEqual(sent["action"] as? String, "prepare")
         XCTAssertEqual(sent["selection"] as? NSDictionary, original["selection"] as? NSDictionary)
+        XCTAssertNil(sent["port"], "Adoption keeps its existing address")
         let fresh = try HostSetupDiscovery(data: discovery(["kind": "fresh"]), destination: destination)
         XCTAssertEqual(fresh.selection, found.selection)
     }
