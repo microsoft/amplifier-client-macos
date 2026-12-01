@@ -254,8 +254,8 @@ def main():
     if not re.fullmatch('[a-f0-9]{40}', args.bootstrap_source):
         parser.error('Select the exact canonical bootstrap source')
     config, notices = shared_inputs(args.unified_checkout, args.bootstrap, args.bootstrap_sha256, args.bootstrap_source)
-    original = (selected_original(args.original_selection, source=args.bootstrap_source,
-                                  checksum=args.bootstrap_sha256) if args.original_selection else None)
+    selected_original_receipt = (selected_original(args.original_selection, source=args.bootstrap_source,
+                                                  checksum=args.bootstrap_sha256) if args.original_selection else None)
     application, installer, profile = signing(os.environ)
     if args.output.exists():
         parser.error('Output already exists; do not replace an earlier package')
@@ -277,9 +277,9 @@ def main():
         temporary = Path(temporary)
         app = stage(temporary / 'root', executable=executable, bootstrap=args.bootstrap, config=config,
                     version=info['CFBundleShortVersionString'], build=info['CFBundleVersion'])
-        for name, original in notices.items():
+        for name, notice_source in notices.items():
             destination = app / 'Contents/Resources/Python Notices' / name
-            destination.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(original, destination)
+            destination.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(notice_source, destination)
         run('codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', application, app)
         run('codesign', '--verify', '--deep', '--strict', app)
         scripts = temporary / 'scripts'; installer_scripts(scripts)
@@ -314,8 +314,8 @@ def main():
                'notaryRequest': result['id'], 'signed': True, 'notarized': True,
                'nativeInstallerTested': False, 'machineTrustTested': False, 'browserTested': False,
                'publicRelease': False}
-    if original is not None:
-        receipt['bootstrapOriginal'] = original
+    if selected_original_receipt is not None:
+        receipt['bootstrapOriginal'] = selected_original_receipt
         receipt['bootstrapOriginalSHA256'] = digest(args.original_selection)
     (args.output / 'ONLINE-INSTALLER.json').write_text(json.dumps(receipt, indent=2) + '\n')
 

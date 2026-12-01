@@ -211,6 +211,71 @@ class OnlineInstallerTests(unittest.TestCase):
             load.assert_not_called()
         self.assertFalse(valid['output'].exists())
 
+    def test_builder_copies_notices_and_finishes_receipt_with_or_without_original_selection(self):
+        source, owners, _, _ = self.original_fixture()
+        with patch.object(MODULE, 'shared_module', side_effect=lambda checkout, selected, name: owners[name]), \
+                patch.object(MODULE, 'shared_inputs'):
+            _, original = MODULE.select_original(checkout=self.root, source=source, checksum=self.checksum,
+                run='123', attempt=1, artifact=42, output=self.root / 'original')
+        selected = json.loads(original.read_text())
+        binaries = self.root / 'bin'; binaries.mkdir()
+        (binaries / 'AmplifierPackageInstaller').write_bytes(b'synthetic universal executable')
+        notice = self.root / 'NOTICE'; notice.write_text('Original Python license notice')
+        config = MODULE.configuration(self.bootstrap, self.checksum, self.pins)
+        environment = {'AMPLIFIER_SIGNING_IDENTITY': 'Developer ID Application: Example (ABCDEFGHIJ)',
+                       'AMPLIFIER_INSTALLER_SIGNING_IDENTITY': 'Developer ID Installer: Example (ABCDEFGHIJ)',
+                       'AMPLIFIER_NOTARY_PROFILE': 'owned-profile'}
+        def output(command, **kwargs):
+            if command[:3] == ['git', 'rev-parse', 'HEAD']:
+                return 'b' * 40 + '\n'
+            if command[:2] == ['git', 'status']:
+                return b''
+            if command[0] == 'swift' and command[-1] == '--show-bin-path':
+                return str(binaries) + '\n'
+            if command[:2] == ['lipo', '-archs']:
+                return 'arm64 x86_64\n'
+            self.fail(f'Unexpected native read command: {command}')
+        for include_original in [False, True]:
+            with self.subTest(include_original=include_original):
+                destination = self.root / ('with-original' if include_original else 'without-original')
+                commands = []
+                def run(command, **kwargs):
+                    commands.append(command)
+                    if command[:2] == ['codesign', '--verify']:
+                        app = Path(command[-1])
+                        self.assertEqual((app / 'Contents/Resources/Python Notices/darwin-aarch64/NOTICE').read_text(),
+                                         notice.read_text())
+                    if command[0] == 'productbuild':
+                        Path(command[-1]).write_bytes(b'synthetic signed package')
+                    if command[:3] == ['xcrun', 'notarytool', 'submit']:
+                        kwargs['stdout'].write(json.dumps({'status': 'Accepted', 'id': 'test-notary-request'}))
+                    return subprocess.CompletedProcess(command, 0)
+                arguments = ['package-online-installer.py', '--bootstrap', str(self.bootstrap),
+                    '--bootstrap-sha256', self.checksum, '--bootstrap-source', source,
+                    '--unified-checkout', str(self.root), '--output', str(destination)]
+                if include_original:
+                    arguments += ['--original-selection', str(original)]
+                with patch('sys.argv', arguments), patch('sys.platform', 'darwin'), \
+                        patch.dict('os.environ', environment, clear=True), \
+                        patch.object(MODULE, 'shared_inputs', return_value=(config, {'darwin-aarch64/NOTICE': notice})), \
+                        patch('subprocess.check_output', side_effect=output), patch('subprocess.run', side_effect=run):
+                    # The canonical lock is a real input of the final receipt.
+                    lock = self.root / 'packaging/consumer/python/lock.json'
+                    lock.parent.mkdir(parents=True, exist_ok=True); lock.write_text('{}')
+                    MODULE.main()
+                receipt = json.loads((destination / 'ONLINE-INSTALLER.json').read_text())
+                self.assertEqual(receipt['notaryRequest'], 'test-notary-request')
+                self.assertEqual(receipt['asset']['sha256'], MODULE.digest(destination / 'Amplifier-Installer.pkg'))
+                self.assertFalse(receipt['nativeInstallerTested'])
+                self.assertFalse(receipt['publicRelease'])
+                self.assertEqual(len([c for c in commands if c[:3] == ['xcrun', 'notarytool', 'submit']]), 1)
+                if include_original:
+                    self.assertEqual(receipt['bootstrapOriginal'], selected)
+                    self.assertEqual(receipt['bootstrapOriginalSHA256'], MODULE.digest(original))
+                else:
+                    self.assertNotIn('bootstrapOriginal', receipt)
+                    self.assertNotIn('bootstrapOriginalSHA256', receipt)
+
 
 if __name__ == '__main__':
     unittest.main()
