@@ -39,8 +39,9 @@ public struct HostPayload: Decodable {
         guard value.target == expected else { throw HostSetupError.wrongComputer }
         self = value
     }
-    public func request(archive: URL, destination: URL, startup: Bool?, selection: Data? = nil) throws -> Data {
+    public func request(archive: URL, destination: URL, startup: Bool?, selection: Data? = nil, port: Int? = nil) throws -> Data {
         guard archive.isFileURL, destination.isFileURL else { throw HostSetupError.invalidPackage }
+        if let port, !(1...65535).contains(port) { throw HostSetupError.invalidPackage }
         let selected: Any
         if let selection {
             guard let object = try JSONSerialization.jsonObject(with: selection) as? [String: Any] else {
@@ -56,6 +57,7 @@ public struct HostPayload: Decodable {
                          "sha256": archiveSHA256, "manifestSha256": manifestSHA256, "target": target]
         ]
         if let startup { request["startup"] = startup }
+        if let port { request["port"] = port }
         return try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
     }
 }

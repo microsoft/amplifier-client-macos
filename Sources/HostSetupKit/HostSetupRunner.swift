@@ -159,6 +159,7 @@ public enum HostSetupRunner {
         private let lock = NSLock()
         private let root: URL
         private let support: URL?
+        private let chooseFreshPort: () throws -> Int
         private let execute: (URL, [String], URL) throws -> (Int32, Data)
         private var stage: URL?
         private var payload: HostPayload?
@@ -172,9 +173,11 @@ public enum HostSetupRunner {
 
         public convenience init() { self.init(destination: HostSetupRunner.destination, support: HostSetupRunner.support) }
         init(destination: URL, support: URL?,
+             chooseFreshPort: @escaping () throws -> Int = { try FreshHostPort.choose() },
              execute: ((URL, [String], URL) throws -> (Int32, Data))? = nil) {
             self.root = destination.resolvingSymlinksInPath()
             self.support = support
+            self.chooseFreshPort = chooseFreshPort
             self.execute = execute ?? { try run($0, $1, directory: $2) }
         }
         deinit {
@@ -254,10 +257,19 @@ public enum HostSetupRunner {
             }
             let (payload, stage) = try preparePayload()
             guard let support else { throw HostSetupError.unavailable }
-            // Mark before sending: a missing response must never replay prepare.
-            attemptedPreparation = true
+            let port: Int?
+            if discovery.kind == .fresh {
+                do { port = try chooseFreshPort() }
+                catch {
+                    throw HostSetupError.incomplete("Amplifier could not choose an available address on this Mac. Close Setup and try again. Setup did not stop any running apps.")
+                }
+            } else { port = nil }
             let request = try payload.request(archive: support.appendingPathComponent("host.zip"), destination: root,
-                                               startup: discovery.kind == .fresh ? true : nil, selection: discovery.selection)
+                                               startup: discovery.kind == .fresh ? true : nil,
+                                               selection: discovery.selection, port: port)
+            // The probe is advisory. Unified persists the choice and owns the
+            // actual bind; a missing response must never select again or replay.
+            attemptedPreparation = true
             let output = try call(request, stage: stage)
             let result = try HostSetupResult(data: output.1, destination: root)
             if !result.ok, result.operation == nil {

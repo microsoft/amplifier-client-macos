@@ -41,6 +41,17 @@ unknown modes cannot enable HTTP; HTTPS validation and fresh HTTPS setup stay
 unchanged. This applies to the original migration and later discovery of that
 completed consumer installation. Native setup changes no network configuration.
 
+For a fresh installation only, native Setup prefers port 8941 and chooses an
+available alternative when that port is occupied. Its bounded probe checks the
+same IPv4 and IPv6 wildcard listeners that the bundled host uses, without
+connecting to or stopping another app. The chosen nonzero port is sent through
+Unified's existing prepare request; Unified owns the saved network identity.
+The probe releases its sockets before preparation and is not a lasting reservation.
+Actual host binding and authenticated readiness still decide success. Adoption
+never supplies a port, and an existing or uncertain operation is observed without
+probing again or changing its saved choice. No address field or Terminal command
+is added to the setup journey.
+
 Transient certificate helpers use a dedicated POSIX process group. The native
 runner retains its direct child until all group signals finish, preventing PID
 reuse from redirecting cleanup. Host installation/service supervision stays on

@@ -15,7 +15,8 @@ final class HostSetupAdmissionTests: XCTestCase {
         let fixture = try fixture()
         var requests = [[String: Any]](), extractions = 0, commandDirectories = [URL]()
         let selection: [String: Any] = ["opaque": ["home": "backend-owned", "identity": [1, 2, 3]]]
-        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, directory in
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
+            chooseFreshPort: { XCTFail("Adoption must not choose another address"); return 49152 }) { executable, args, directory in
             if executable.path == "/usr/bin/ditto" { extractions += 1; try fixture.unpack(args); return (0, Data()) }
             commandDirectories.append(directory)
             XCTAssertEqual(Array(args.prefix(5)), ["-B", "-I", "-m", "amplifier_web.consumer_setup", "--request"])
@@ -26,6 +27,7 @@ final class HostSetupAdmissionTests: XCTestCase {
             case "prepare":
                 XCTAssertEqual(request["selection"] as? NSDictionary, selection as NSDictionary)
                 XCTAssertNil(request["startup"], "Adoption must retain the existing startup choice")
+                XCTAssertNil(request["port"], "Adoption must retain the existing address")
                 XCTAssertEqual(request["archive"] as? String, fixture.support.appendingPathComponent("host.zip").path)
                 return (0, try fixture.result("prepared", canActivate: true))
             case "activate", "observe":
@@ -51,14 +53,23 @@ final class HostSetupAdmissionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
     }
     func testLostPrepareResponseCanOnlyDiscoverAndObserve() throws {
+        try assertLostPrepareResponse(kind: "script")
+        try assertLostPrepareResponse(kind: "fresh")
+    }
+    private func assertLostPrepareResponse(kind: String) throws {
         let fixture = try fixture()
-        var attempted = false, actions = [String]()
-        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
+        var attempted = false, actions = [String](), portChoices = 0
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
+            chooseFreshPort: { portChoices += 1; return 49152 }) { executable, args, _ in
             if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
             let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
-            if action == "prepare" { attempted = true; throw HostSetupError.incomplete("Unknown result") }
-            if action == "discover" { return (0, try fixture.discovery(status: attempted ? "unknown" : "discovered", includeOperation: attempted)) }
+            if action == "prepare" {
+                if kind == "fresh" { XCTAssertEqual(request["port"] as? Int, 49152) }
+                else { XCTAssertNil(request["port"]) }
+                attempted = true; throw HostSetupError.incomplete("Unknown result")
+            }
+            if action == "discover" { return (0, try fixture.discovery(kind: kind, status: attempted ? "unknown" : "discovered", includeOperation: attempted)) }
             XCTAssertEqual(action, "observe")
             return (0, try fixture.result("unknown"))
         }
@@ -69,19 +80,65 @@ final class HostSetupAdmissionTests: XCTestCase {
         XCTAssertFalse(resumed.canActivate)
         _ = try session.observe(XCTUnwrap(resumed.operation))
         XCTAssertEqual(actions, ["discover", "prepare", "discover", "observe"])
+        XCTAssertEqual(portChoices, kind == "fresh" ? 1 : 0,
+                       "A lost result cannot choose a different address and repeat setup")
     }
     func testFreshSetupUsesItsOpaqueSelectionAndRequestsBackgroundStartup() throws {
         let fixture = try fixture()
-        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support) { executable, args, _ in
+        var portChoices = 0
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
+            chooseFreshPort: { portChoices += 1; return 49152 }) { executable, args, _ in
             if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
             if request["action"] as? String == "discover" { return (0, try fixture.discovery(kind: "fresh")) }
             XCTAssertEqual(request["action"] as? String, "prepare")
             XCTAssertEqual(request["selection"] as? NSDictionary, ["identity": "opaque"] as NSDictionary)
             XCTAssertEqual(request["startup"] as? Bool, true)
+            XCTAssertEqual(request["port"] as? Int, 49152)
             return (0, try fixture.result("prepared", canActivate: true))
         }
-        _ = try session.prepare(session.discover())
+        let found = try session.discover()
+        XCTAssertEqual(portChoices, 0, "Discovery must not reserve listener sockets")
+        _ = try session.prepare(found)
+        XCTAssertEqual(portChoices, 1)
+    }
+    func testFreshPortFailureSendsNoSetupRequestAndDiscoveryStaysPassive() throws {
+        let fixture = try fixture()
+        var actions = [String](), portChoices = 0
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
+            chooseFreshPort: { portChoices += 1; throw POSIXError(.EACCES) }) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
+            XCTAssertEqual(action, "discover", "A failed local probe must not start setup")
+            return (0, try fixture.discovery(kind: "fresh"))
+        }
+        let found = try session.discover()
+        XCTAssertThrowsError(try session.prepare(found)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Close Setup and try again"))
+        }
+        _ = try session.discover()
+        XCTAssertEqual(actions, ["discover", "discover"])
+        XCTAssertEqual(portChoices, 1)
+        XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
+    }
+    func testExistingOrReopenedOperationNeverChoosesAPortOrPreparesAgain() throws {
+        let fixture = try fixture()
+        for kind in ["consumer", "blocked", "fresh"] {
+            var actions = [String]()
+            let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
+                chooseFreshPort: { XCTFail("An existing installation or operation keeps its address"); return 49152 }) { executable, args, _ in
+                if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+                let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+                let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
+                XCTAssertEqual(action, "discover")
+                return (0, try fixture.discovery(kind: kind, status: kind == "fresh" ? "unknown" : "discovered",
+                                                includeOperation: kind == "fresh"))
+            }
+            let found = try session.discover()
+            XCTAssertThrowsError(try session.prepare(found))
+            XCTAssertEqual(actions, ["discover"])
+        }
     }
     func testChangedPayloadAndChangedOperationAreRefused() throws {
         let fixture = try fixture()
