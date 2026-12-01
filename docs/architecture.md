@@ -77,7 +77,7 @@ while a helper is alive, retaining its files until exit is observed. No timeout 
 rollback, and recovery never signals a process ID read from disk.
 
 Browser-trust reuse requires both native leaf/hostname verification and a
-compatible SSL user-trust rule for the exact confirmed root. A macOS hostname
+compatible SSL rule in the user or admin domain for the exact confirmed root. A macOS hostname
 `PolicyString` can pass native verification while Chromium ignores it, so that
 older rule enters the ordinary confirmed repair flow instead of reporting
 browser readiness. Recovery reads actual trust before deciding whether another
@@ -89,8 +89,10 @@ Local setup may reuse exact, already browser-compatible trust after actual leaf
 verification without importing anything. A ready legacy host that cannot meet
 new-import validation and is not browser-verified is presented as an existing
 installation, with no repeated Enable/Retry action or claim of browser readiness.
-Trust is written only to the person's login keychain, for SSL, without a
-hostname policy string. This uses all names already permitted by the constrained
+The existing standalone and remote-connection import writes only to the person's
+login keychain, for SSL, without a hostname policy string. The standard online
+package has the separately approved machine-wide boundary described in
+[online installation](online-installation.md). Both use names permitted by the constrained
 certificate, including localhost/loopback, rather than the former additional
 remote-host-only OS restriction. Actual leaf/hostname verification remains
 required. Native TLS success still does not establish an installed browser's

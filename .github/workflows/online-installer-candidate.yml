@@ -1,0 +1,121 @@
+name: Signed online Mac installer candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      bootstrap_source:
+        description: Exact Unified commit owning the original canonical bootstrap
+        type: string
+        required: true
+      bootstrap_sha256:
+        description: SHA256 of the original canonical bootstrap
+        type: string
+        required: true
+      bootstrap_run:
+        description: Original successful Unified run containing the bootstrap artifact
+        type: string
+        required: true
+      bootstrap_attempt:
+        description: Exact original successful run attempt
+        type: string
+        required: true
+        default: '1'
+      bootstrap_artifact:
+        description: Exact original Unified artifact ID
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  online-installer:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'microsoft/amplifier-client-macos'
+    runs-on: macos-15
+    environment: signing
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      GIT_TERMINAL_PROMPT: '0'
+      BOOTSTRAP_SOURCE: ${{ inputs.bootstrap_source }}
+      BOOTSTRAP_SHA256: ${{ inputs.bootstrap_sha256 }}
+      BOOTSTRAP_RUN: ${{ inputs.bootstrap_run }}
+      BOOTSTRAP_ATTEMPT: ${{ inputs.bootstrap_attempt }}
+      BOOTSTRAP_ARTIFACT: ${{ inputs.bootstrap_artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/amplifier-unified
+          ref: ${{ inputs.bootstrap_source }}
+          path: canonical-unified
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Check online packaging and select the macOS 26 SDK
+        run: |
+          python3 -B -m unittest discover -s scripts -p 'test_online_installer.py'
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+      - name: Verify and acquire the exact original canonical bootstrap
+        id: original
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/package-online-installer.py select-original \
+            --unified-checkout canonical-unified \
+            --bootstrap-source "$BOOTSTRAP_SOURCE" --bootstrap-sha256 "$BOOTSTRAP_SHA256" \
+            --original-run "$BOOTSTRAP_RUN" --original-attempt "$BOOTSTRAP_ATTEMPT" \
+            --original-artifact "$BOOTSTRAP_ARTIFACT" \
+            --output "$RUNNER_TEMP/online-bootstrap-original"
+      - name: Preserve the public original-selection receipt
+        env:
+          ORIGINAL_SELECTION: ${{ steps.original.outputs.selection }}
+        run: |
+          python3 - <<'PY'
+          import os, shutil
+          from pathlib import Path
+          output = Path('dist/online-installer-evidence')
+          output.mkdir(parents=True)
+          shutil.copyfile(os.environ['ORIGINAL_SELECTION'], output / 'selected-original.json')
+          PY
+      - name: Prepare existing Application, Installer and notary identities
+        env:
+          AMPLIFIER_CERTIFICATE_P12: ${{ secrets.AMPLIFIER_CERTIFICATE_P12 }}
+          AMPLIFIER_CERTIFICATE_PASSWORD: ${{ secrets.AMPLIFIER_CERTIFICATE_PASSWORD }}
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_NOTARY_KEY_P8: ${{ secrets.AMPLIFIER_NOTARY_KEY_P8 }}
+          AMPLIFIER_NOTARY_KEY_ID: ${{ secrets.AMPLIFIER_NOTARY_KEY_ID }}
+          AMPLIFIER_NOTARY_ISSUER_ID: ${{ secrets.AMPLIFIER_NOTARY_ISSUER_ID }}
+          AMPLIFIER_INSTALLER_CERTIFICATE_P12: ${{ secrets.AMPLIFIER_INSTALLER_CERTIFICATE_P12 }}
+          AMPLIFIER_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.AMPLIFIER_INSTALLER_CERTIFICATE_PASSWORD }}
+          AMPLIFIER_INSTALLER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_INSTALLER_SIGNING_IDENTITY }}
+        run: python3 scripts/ci-signing.py
+      - name: Build, sign and notarize one universal online installer
+        env:
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_INSTALLER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_INSTALLER_SIGNING_IDENTITY }}
+          ORIGINAL_BOOTSTRAP: ${{ steps.original.outputs.bootstrap }}
+          ORIGINAL_SELECTION: ${{ steps.original.outputs.selection }}
+        run: |
+          python3 scripts/package-online-installer.py \
+            --bootstrap "$ORIGINAL_BOOTSTRAP" --bootstrap-sha256 "$BOOTSTRAP_SHA256" \
+            --bootstrap-source "$BOOTSTRAP_SOURCE" --unified-checkout canonical-unified \
+            --original-selection "$ORIGINAL_SELECTION" --output dist/online-installer
+      - name: Remove temporary signing credentials
+        if: always()
+        run: python3 scripts/ci-signing.py cleanup
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: amplifier-online-installer-macos
+          path: |
+            dist/online-installer/Amplifier-Installer.pkg
+            dist/online-installer/ONLINE-INSTALLER.json
+            dist/online-installer/NOTARY.json
+            dist/online-installer-evidence/selected-original.json
+          if-no-files-found: warn

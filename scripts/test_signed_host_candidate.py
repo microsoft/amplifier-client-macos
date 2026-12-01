@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -181,6 +182,10 @@ class SourceBindingTests(unittest.TestCase):
                     producer.validate_frozen_application(self.inputs, **args)
 
     def prepare_receipt(self):
+        distributions = self.inputs / 'distributions'; distributions.mkdir()
+        self.wheel = distributions / 'amplifier_unified-1.2.3-py3-none-any.whl'
+        with zipfile.ZipFile(self.wheel, 'x') as wheel:
+            wheel.writestr('amplifier_web/cli.py', '# historical application fixture')
         output = self.root / 'native'; payload = output / 'host'
         payload.mkdir(parents=True); (output / 'archive').mkdir(); (output / 'first-chat').mkdir()
         bundle = {'product': 'amplifier-unified', 'version': '1.2.3', 'source': self.APPLICATION,
@@ -206,6 +211,7 @@ class SourceBindingTests(unittest.TestCase):
 
     def make_receipt(self, payload, output):
         return producer.receipt(payload, output, self.inputs, source=self.APPLICATION, target=self.TARGET,
+            checkout=self.tools,
             original_run='34', producer_source=self.SIGNER, producer_run='56', producer_attempt=4,
             unified_producer_source=self.PRODUCER, original_attempt=3,
             application_run='12', application_attempt=2)
@@ -235,9 +241,96 @@ class SourceBindingTests(unittest.TestCase):
         payload, output, _ = self.prepare_receipt()
         (output / 'producer-inputs.json').unlink()
         value = producer.receipt(payload, output, self.inputs, source=self.APPLICATION, target=self.TARGET,
+            checkout=self.tools,
             original_run='34', original_attempt=3, producer_source=self.SIGNER, producer_run='56')
         self.assertEqual(value['application'], value['host_producer'])
         self.assertEqual(value['application']['run_attempt'], '3')
+        self.assertNotIn('composition', value)
+
+    def composed_receipt(self):
+        payload, output, _ = self.prepare_receipt()
+        with zipfile.ZipFile(self.wheel, 'a') as wheel:
+            wheel.writestr('amplifier_web/consumer_composition.py', '# common delivery fixture')
+        common = self.inputs / 'distributions/amplifier-application-1.2.3.zip'
+        common.write_bytes(b'original common application archive')
+        split = output / 'composition'; split.mkdir()
+        runtime = split / f'amplifier-runtime-1.2.3-{self.TARGET}.zip'
+        runtime.write_bytes(b'final signed runtime archive')
+        candidate = json.loads((output / 'candidate.json').read_bytes())
+        facts = lambda path: {'name': path.name, 'sha256': producer.sha256(path), 'size': path.stat().st_size}
+        selected = {'application': facts(common), 'runtime': {**facts(runtime), 'inputSha256': 'e' * 64},
+                    'completeManifestSha256': candidate['manifestSha256']}
+        candidate['composition'] = selected
+        (output / 'candidate.json').write_text(json.dumps(candidate))
+        (split / 'inputs.json').write_text(json.dumps(selected))
+        shared = SimpleNamespace(verify_application=Mock(), verify_runtime=Mock(return_value={
+            'composition': {'inputSha256': 'e' * 64}}),
+            bundles=SimpleNamespace(_regular=lambda path: path.lstat(), _object=dict))
+        return payload, output, common, runtime, selected, shared
+
+    def test_signed_composition_binds_original_application_and_final_notarized_runtime(self):
+        payload, output, common, runtime, selected, shared = self.composed_receipt()
+        before = {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
+        with patch.object(producer, 'canonical_composition', return_value=shared) as load:
+            result = self.make_receipt(payload, output)
+        load.assert_called_once_with(self.tools)
+        shared.verify_application.assert_called_once_with(self.wheel, common, version='1.2.3', revision=self.APPLICATION)
+        shared.verify_runtime.assert_called_once_with(payload, common, runtime,
+            expected_manifest_sha256=selected['completeManifestSha256'], target=self.TARGET)
+        self.assertEqual(result['composition'], selected)
+        self.assertEqual(result['application'], producer.run_identity(self.APPLICATION, '12', 2))
+        self.assertEqual(result['manifest']['sha256'], selected['completeManifestSha256'])
+        self.assertEqual(result['signing']['notary_request_id'], 'synthetic-request')
+        self.assertTrue(result['signing']['archiveUnchanged'])
+        self.assertFalse(result['qualification']['publicRelease'])
+        self.assertEqual(before, {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()})
+
+    def test_current_application_cannot_silently_use_historical_receipt_without_split(self):
+        payload, output, common, _, _, shared = self.composed_receipt()
+        common.unlink()
+        shared.verify_application.side_effect = ValueError('missing original common application')
+        with patch.object(producer, 'canonical_composition', return_value=shared):
+            with self.assertRaisesRegex(ValueError, 'missing original common application'):
+                self.make_receipt(payload, output)
+        shared.verify_runtime.assert_not_called()
+
+    def test_stale_signed_runtime_refuses_without_rebuilding_or_writing_receipt(self):
+        payload, output, _, _, _, shared = self.composed_receipt()
+        shared.verify_runtime.side_effect = ValueError('runtime differs from final signed host')
+        with patch.object(producer, 'canonical_composition', return_value=shared):
+            with self.assertRaisesRegex(ValueError, 'final signed host'):
+                self.make_receipt(payload, output)
+        self.assertFalse((output / 'SIGNED-HOST-INFO.json').exists())
+
+    def test_changed_candidate_or_saved_composition_facts_refuse(self):
+        payload, output, _, _, selected, shared = self.composed_receipt()
+        files = [output / 'candidate.json', output / 'composition/inputs.json']
+        for path in files:
+            original = path.read_bytes()
+            for row, field, changed in [('application', 'sha256', 'f' * 64),
+                                        ('runtime', 'size', 1), ('runtime', 'inputSha256', 'f' * 64),
+                                        (None, 'completeManifestSha256', 'f' * 64)]:
+                with self.subTest(file=path.name, row=row, field=field):
+                    value = json.loads(original)
+                    facts = value['composition'] if path == files[0] else value
+                    (facts[row] if row else facts)[field] = changed
+                    path.write_text(json.dumps(value))
+                    with patch.object(producer, 'canonical_composition', return_value=shared):
+                        with self.assertRaisesRegex(ValueError, 'original producer binding'):
+                            self.make_receipt(payload, output)
+                    path.write_bytes(original)
+
+    def test_original_wheel_is_required_even_for_historical_application(self):
+        payload, output, _ = self.prepare_receipt()
+        self.wheel.unlink()
+        with self.assertRaisesRegex(ValueError, 'one exact original application wheel'):
+            self.make_receipt(payload, output)
+
+    def test_historical_application_refuses_unbound_composition_claim(self):
+        payload, output, _ = self.prepare_receipt()
+        (output / 'composition').mkdir()
+        with self.assertRaisesRegex(ValueError, 'Historical application'):
+            self.make_receipt(payload, output)
 
     def test_workflow_downloads_application_and_native_inputs_from_distinct_owners(self):
         workflow = (Path(__file__).parents[1] / '.github/workflows/signed-host-candidate.yml').read_text()
@@ -250,8 +343,9 @@ class SourceBindingTests(unittest.TestCase):
         self.assertLess(workflow.index(' validate-inputs '), workflow.index('Prepare existing Developer ID'))
         self.assertIn('application_args=(--application-checkout "$GITHUB_WORKSPACE/application-unified")', workflow)
         self.assertIn('ref: ${{ inputs.producer_source || inputs.source }}', workflow)
-        for path in ('candidate.json', 'inputs/materialization.json', 'inputs/wheel-receipts.json', 'inputs/uv.lock'):
+        for path in ('candidate.json', 'composition', 'inputs/materialization.json', 'inputs/wheel-receipts.json', 'inputs/uv.lock'):
             self.assertIn('${{ runner.temp }}/signed-host/' + path, workflow)
+        self.assertLess(workflow.index(' notarize '), workflow.index(' receipt '))
 
 
 if __name__ == '__main__':

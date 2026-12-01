@@ -1,0 +1,127 @@
+#if os(macOS)
+import Foundation
+import Darwin
+import HostSetupKit
+import ClientCore
+
+public struct UserInstallReport: Codable {
+    public let schemaVersion: Int
+    public let account: IntendedAccount
+    public let ok: Bool
+    public let ready: Bool
+    public let message: String
+    public let trust: PublicTrustRequest?
+    public let launcher: String?
+}
+
+public struct TrustReply: Codable {
+    public let ok: Bool
+    public let message: String
+    public init(ok: Bool, message: String) { self.ok = ok; self.message = message }
+}
+
+public enum OnlineBootstrap {
+    public static var target: String {
+        #if arch(arm64)
+        return "darwin-aarch64"
+        #else
+        return "darwin-x86_64"
+        #endif
+    }
+    public static func bootstrapArguments(bootstrap: URL, result: URL, channel: ReleaseChannel?) -> [String] {
+        var arguments = ["-B", "-I", bootstrap.path, "--yes", "--repair", "--no-open", "--json", "--result-file", result.path]
+        if let channel { arguments += ["--channel", channel.rawValue] }
+        return arguments
+    }
+    public static func install(resources: URL, channel: ReleaseChannel?, account: IntendedAccount) throws -> UserInstallReport {
+        guard try PackageAccount.current() == account else { throw DER.invalid }
+        let configuration = try JSONDecoder().decode(BootstrapConfiguration.self,
+            from: Data(contentsOf: resources.appendingPathComponent("bootstrap.json")))
+        let selected = try configuration.selectedPython(target: target)
+        let bootstrap = resources.appendingPathComponent("amplifier-unified-bootstrap.pyz")
+        guard try MachineTrust.digest(Data(contentsOf: bootstrap)) == configuration.bootstrapSHA256 else { throw DER.invalid }
+        let stage = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-Online-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        // Keep uncertain operation material. Delete only after the invoked owner
+        // has ended and returned a parseable canonical result.
+        var confirmed = false
+        defer { if confirmed { try? FileManager.default.removeItem(at: stage) } }
+        let archive = stage.appendingPathComponent("python.tar.gz")
+        guard try PackageProcess.run("/usr/bin/curl", ["--fail", "--silent", "--show-error", "--location",
+            "--proto", "=https", "--proto-redir", "=https", "--max-time", "600", "--max-filesize", String(selected.size),
+            "--output", archive.path, "--url", selected.url], log: stage.appendingPathComponent("download.log"), timeout: 660) == 0 else {
+            throw PackageFailure.refused("The Python download did not complete. Amplifier has not changed your installation.")
+        }
+        let bytes = try PackageProcess.readOwned(archive, limit: selected.size)
+        guard bytes.count == selected.size, MachineTrust.digest(bytes) == selected.sha256 else { throw DER.invalid }
+        let listing = stage.appendingPathComponent("archive-list.log")
+        guard try PackageProcess.run("/usr/bin/tar", ["-tzf", archive.path], log: listing, timeout: 30) == 0,
+              let paths = String(data: try PackageProcess.readOwned(listing, limit: 8_388_608), encoding: .utf8),
+              !paths.isEmpty,
+              paths.split(separator: "\n").allSatisfy({ name in
+                  name.hasPrefix("python/") && !name.split(separator: "/").contains("..") && !name.contains("\\")
+              }) else { throw DER.invalid }
+        guard try PackageProcess.run("/usr/bin/tar", ["-xzf", archive.path, "-C", stage.path, "--no-same-owner"],
+            log: stage.appendingPathComponent("extract.log"), timeout: 120) == 0 else { throw DER.invalid }
+        let interpreter = stage.appendingPathComponent(selected.executable).resolvingSymlinksInPath()
+        guard interpreter.path.hasPrefix(stage.appendingPathComponent("python").path + "/"),
+              FileManager.default.isExecutableFile(atPath: interpreter.path), try PackageAccount.current() == account else { throw DER.invalid }
+        let resultFile = stage.appendingPathComponent("result.json")
+        let status = try PackageProcess.run(interpreter.path,
+            bootstrapArguments(bootstrap: bootstrap, result: resultFile, channel: channel),
+            log: stage.appendingPathComponent("setup.log"), timeout: 1800)
+        let data = try PackageProcess.readOwned(resultFile, limit: 1_048_576)
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              result["schemaVersion"] as? Int == 1, let ok = result["ok"] as? Bool,
+              let state = result["status"] as? String else {
+            throw PackageFailure.refused("Setup did not confirm its result. Its files and operation have been kept.")
+        }
+        confirmed = true
+        guard status == 0, ok, !["unknown", "waiting", "failed", "preparing", "activating", "starting"].contains(state) else {
+            return UserInstallReport(schemaVersion: 1, account: account, ok: false, ready: false,
+                message: result["message"] as? String ?? "Setup needs attention. Open Installer again to inspect the saved operation.",
+                trust: nil, launcher: nil)
+        }
+        guard let root = result["root"] as? String, root.hasPrefix("/"), root != "/",
+              URL(fileURLWithPath: root).standardizedFileURL.path == root else { throw DER.invalid }
+        // Share the native setup decoder's root, home, readiness, operation and
+        // network validation. Extra online release fields do not weaken it.
+        let installed = try HostSetupResult(data: data, destination: URL(fileURLWithPath: root))
+        guard installed.ready else {
+            return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: false,
+                message: result["message"] as? String ?? "Amplifier is installed and stopped. Start it normally when you are ready.",
+                trust: nil, launcher: nil)
+        }
+        guard let home = installed.homeDirectory?.path, let launcher = installed.launcher,
+              let network = installed.network, let hostname = network.hostname else { throw DER.invalid }
+        let origin = network.origin
+        if network.retainsLoopbackHTTP {
+            return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: true,
+                                     message: "Amplifier is ready with its existing local connection.", trust: nil, launcher: launcher)
+        }
+        guard let caPath = network.caCertificate, let fingerprint = network.caFingerprint,
+              caPath == URL(fileURLWithPath: home).appendingPathComponent("config/tls/ca.crt").path else { throw DER.invalid }
+        let ca = try PackageProcess.readOwned(URL(fileURLWithPath: caPath), limit: 32_768)
+        let leaf = try PackageProcess.readOwned(URL(fileURLWithPath: home).appendingPathComponent("config/tls/leaf.crt"), limit: 32_768)
+        guard let caPEM = String(data: ca, encoding: .ascii), let leafPEM = String(data: leaf, encoding: .ascii) else { throw DER.invalid }
+        let (_, caDER) = try MachineTrust.certificate(caPEM)
+        let actualFingerprint = MachineTrust.digest(caDER).uppercased().enumerated()
+            .map { ($0.offset > 0 && $0.offset % 2 == 0 ? ":" : "") + String($0.element) }.joined()
+        guard fingerprint == actualFingerprint else { throw DER.invalid }
+        if try HostSetupRunner.existingBrowserTrust(root: ca, leaf: leaf, hostname: hostname) {
+            return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: true,
+                message: "Amplifier is ready with its existing secure connection.", trust: nil, launcher: launcher)
+        }
+        let identity = try PackageProcess.readOwned(URL(fileURLWithPath: home).appendingPathComponent("config/consumer-network.json"), limit: 8192)
+        guard let saved = try JSONSerialization.jsonObject(with: identity) as? [String: Any],
+              let installationID = saved["installationId"] as? String,
+              saved["stableName"] as? String == "amplifier-\(installationID).local" else { throw DER.invalid }
+        let request = PublicTrustRequest(schemaVersion: 1, installationID: installationID, root: root, home: home,
+            origin: origin, caSHA256: MachineTrust.digest(ca), caPEM: caPEM, leafPEM: leafPEM)
+        _ = try MachineTrust.validate(request)
+        return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: true,
+                                 message: "Amplifier is ready.", trust: request, launcher: launcher)
+    }
+}
+#endif

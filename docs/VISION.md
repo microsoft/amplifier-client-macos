@@ -65,6 +65,23 @@ setup. Implementation and native acceptance remain separate from this direction.
 
 ## Evolution
 
+### Standard online installation (RATIFIED 2026-12-01)
+
+Offer a small, signed Apple Installer package that obtains the selected complete
+runtime and application through Unified's public delivery owner. Recommended is
+the default channel; Preview and Experimental are explicit choices. Repair keeps
+the installation's saved choice when the person does not choose another one.
+The installer does not change a person's manual update preference or add an
+updater beside Unified and the native client's existing Sparkle owner.
+
+Installer's administrator approval covers the installed bootstrap and the exact
+installation's constrained public certificate in machine-wide SSL trust. The
+intended signed-in account must be confirmed and remain bound throughout setup.
+Downloads, installation, repair, private keys, chats and the sign-in service stay
+under that account. Root never runs a downloaded or user-writable setup program.
+An uncertain outcome is inspected before any further effect. This direction does
+not itself establish native Installer, signing or browser acceptance.
+
 Begin the full workspace with a native shell around the shared web client,
 retaining feature coverage. Adopt native views where they improve a real user
 journey. The rendering technology is an implementation choice; shared meaning,
