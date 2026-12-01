@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import zipfile
 
 TARGETS = ('darwin-aarch64', 'darwin-x86_64')
 
@@ -86,8 +88,52 @@ def validate_frozen_application(inputs, *, source, application_run, application_
         raise ValueError('Frozen native inputs belong to a different original application run')
 
 
+def canonical_composition(checkout):
+    spec = importlib.util.spec_from_file_location(
+        'canonical_composition', Path(checkout) / 'scripts/package_consumer_composition.py')
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module.composition
+
+
+def composition_receipt(payload, native_output, inputs, candidate, *, checkout, version, source, target):
+    """Bind the original common app and existing split to the final signed host."""
+    distributions = inputs / 'distributions'
+    wheels = list(distributions.glob('*.whl'))
+    if len(wheels) != 1 or wheels[0].name != f'amplifier_unified-{version}-py3-none-any.whl':
+        raise ValueError('Retain the one exact original application wheel')
+    wheel = wheels[0]
+    info = wheel.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError('The original application wheel must be a regular unlinked file')
+    with zipfile.ZipFile(wheel) as package:
+        supports_composition = 'amplifier_web/consumer_composition.py' in package.namelist()
+    common = distributions / f'amplifier-application-{version}.zip'
+    split = native_output / 'composition'
+    if not supports_composition and not common.exists() and not common.is_symlink():
+        if 'composition' in candidate or split.exists() or split.is_symlink():
+            raise ValueError('Historical application cannot claim a composed runtime')
+        return None
+    shared = canonical_composition(checkout)
+    shared.verify_application(wheel, common, version=version, revision=source)
+    runtime = split / f'amplifier-runtime-{version}-{target}.zip'
+    verified = shared.verify_runtime(payload, common, runtime,
+        expected_manifest_sha256=candidate['manifestSha256'], target=target)
+
+    def facts(path):
+        info = shared.bundles._regular(path)
+        return {'name': path.name, 'sha256': sha256(path), 'size': info.st_size}
+
+    value = {'application': facts(common),
+             'runtime': {**facts(runtime), 'inputSha256': verified['composition']['inputSha256']},
+             'completeManifestSha256': candidate['manifestSha256']}
+    saved = json.loads((split / 'inputs.json').read_bytes(), object_pairs_hook=shared.bundles._object)
+    if value != candidate.get('composition') or value != saved:
+        raise ValueError('Final signed composition differs from its original producer binding')
+    return value
+
+
 def receipt(payload, native_output, inputs, *, source, target, original_run, producer_source, producer_run,
-            unified_producer_source=None, original_attempt=1, application_run=None,
+            checkout, unified_producer_source=None, original_attempt=1, application_run=None,
             application_attempt=1, producer_attempt=1):
     payload, native_output, inputs = map(Path, (payload, native_output, inputs))
     unified_producer_source = unified_producer_source or source
@@ -126,7 +172,9 @@ def receipt(payload, native_output, inputs, *, source, target, original_run, pro
     notary = json.loads((native_output / 'NOTARY-HOST.json').read_bytes())
     if notary.get('status') != 'Accepted' or notary.get('archive_sha256') != sha256(archive):
         raise ValueError('The unchanged canonical host archive must be accepted by the existing notary owner')
-    return {'schema_version': 1, 'product': 'amplifier-unified', 'version': bundle['version'],
+    composition = composition_receipt(payload, native_output, inputs, candidate, checkout=checkout,
+                                      version=bundle['version'], source=source, target=target)
+    result = {'schema_version': 1, 'product': 'amplifier-unified', 'version': bundle['version'],
             'source': source, 'target': target,
             'producer': {'repository': 'microsoft/amplifier-client-macos', 'revision': producer_source, 'run_id': producer_run},
             'producer_run_attempt': str(producer_attempt),
@@ -138,6 +186,9 @@ def receipt(payload, native_output, inputs, *, source, target, original_run, pro
             'signing': {'kind': 'DeveloperID', 'nativeSignaturesVerified': True, 'notarized': True,
                         'notary_request_id': notary['request_id'], 'archiveUnchanged': True},
             'qualification': {'firstChatNetworkBlocked': True, 'syntheticInference': True, 'publicRelease': False}}
+    if composition is not None:
+        result['composition'] = composition
+    return result
 
 
 def notarize(native_output):
@@ -193,7 +244,9 @@ def main():
     elif args.operation == 'notarize':
         notarize(args.native_output)
     else:
+        exact_checkout(args.checkout, args.producer_source or args.source, 'Producer')
         value = receipt(args.native_output / 'host', args.native_output, args.inputs,
+                        checkout=args.checkout,
                         source=args.source, target=args.target, original_run=args.original_run,
                         producer_source=os.environ['GITHUB_SHA'], producer_run=os.environ['GITHUB_RUN_ID'],
                         unified_producer_source=args.producer_source, original_attempt=args.original_attempt,

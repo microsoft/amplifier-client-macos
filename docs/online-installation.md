@@ -69,6 +69,25 @@ Installer identity, notarizes, staples and assesses the package.
 submission identity. Its interaction and public-release fields remain false;
 building is not qualification or publication.
 
+The pyz is embedded in the signed installer resource. Its original prepared
+asset is a build input; installation does not download another bootstrap. The
+shared bootstrap reads the public channel/recipe and obtains the selected common
+application and native runtime. Swift owns native presentation and the scoped
+trust step, not another channel selector or setup lifecycle.
+
+`signed-host-candidate.py` retains the canonical builder's runtime split. After
+the unchanged full host ZIP is accepted by Apple, it uses Unified's
+`verify_application` and read-only `verify_runtime` to bind the original common
+archive/wheel to the final signed host and every archived runtime member. A
+changed host, stale split or differing producer receipt refuses the handoff;
+there is no second split or unsigned fallback. `SIGNED-HOST-INFO.json` retains
+the original application run/attempt and the exact `composition` object from
+`candidate.json` and `composition/inputs.json`, including the complete manifest
+digest. The existing runtime and receipt are uploaded together. Public URLs,
+release sequences and channel promotion remain with Unified's publisher.
+This path requires the selected Unified producer to provide those verifiers;
+historical applications without composition retain their explicit older scope.
+
 The disposable signing-keychain owner accepts the optional complete set
 `AMPLIFIER_INSTALLER_CERTIFICATE_P12`, `AMPLIFIER_INSTALLER_CERTIFICATE_PASSWORD`
 and `AMPLIFIER_INSTALLER_SIGNING_IDENTITY`. These supplement the existing

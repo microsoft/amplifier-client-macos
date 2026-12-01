@@ -128,7 +128,7 @@ jobs:
           /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/signed-host/first-chat"
       - name: Submit the unchanged canonical host ZIP to the existing notary owner
         run: python scripts/signed-host-candidate.py notarize --checkout canonical-unified --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --target "$TARGET" --native-output "$RUNNER_TEMP/signed-host"
-      - name: Record canonical standalone and full-package handoff
+      - name: Verify final signed composition and record the original application handoff
         run: python scripts/signed-host-candidate.py receipt --checkout canonical-unified --producer-source "$PRODUCER_SOURCE" --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --original-attempt "$ORIGINAL_ATTEMPT" --application-run "$APPLICATION_RUN" --application-attempt "$APPLICATION_ATTEMPT" --target "$TARGET" --inputs original-inputs --native-output "$RUNNER_TEMP/signed-host"
       - name: Remove temporary signing credentials
         if: always()
@@ -139,6 +139,7 @@ jobs:
           name: amplifier-unified-signed-host-${{ inputs.target }}
           path: |
             ${{ runner.temp }}/signed-host/archive
+            ${{ runner.temp }}/signed-host/composition
             ${{ runner.temp }}/signed-host/SIGNED-HOST-INFO.json
             ${{ runner.temp }}/signed-host/NOTARY-HOST.json
             ${{ runner.temp }}/signed-host/candidate.json
