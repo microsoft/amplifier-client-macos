@@ -1,5 +1,20 @@
 # Mac contract assessment and work derived from gaps
 
+## Existing consumer repair candidate (2026-12-01)
+
+MR4 continuity and MP1 interaction economy extend to explicit repair using the
+included host payload. The native window adds **Repair or update Amplifier** only
+when Unified permits it, reusing the existing operation and connection controls.
+Ready installations retain their normal opening path. The source regression cases
+cover custom roots, opaque selection, explicit repair and Start, missing permission,
+lost responses and reopening an unknown operation without another preparation.
+On Apple silicon, 51 focused Swift cases passed: 21 core decoding/wire cases and
+30 native setup/recovery cases in an isolated source folder. The unchanged
+installer-fixture suite passed 29 cases, with one exact-peer schema check skipped.
+These use synthetic replies and files, not an installed host repair. Signed
+distribution and actual installed repair remain separate qualification; no new
+certificate or service authority is introduced.
+
 ## Existing-script installation update candidate (2026-11-30)
 
 The approved install-over journey addresses MR4 continuity and MP1 interaction
@@ -7,7 +22,8 @@ economy. Native setup consumes Unified's discovery and adoption owner and offers
 one **Update Amplifier** action for a recognized script installation. Unified
 keeps the existing chat home and owns waiting, handover, rollback and recovery;
 the Mac client presents and observes that operation. Existing consumer installs
-retain their updater. Unknown results do not permit another adoption, Stop
+retain their updater and can explicitly use the repair action described above.
+Unknown results do not permit another adoption, Stop
 clearing or input replay. A confirmed stopped migration can offer an explicit
 **Start Amplifier** action bound to the same operation.
 

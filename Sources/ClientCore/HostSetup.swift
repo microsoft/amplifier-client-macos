@@ -87,6 +87,9 @@ public struct HostSetupDiscovery {
     public enum Kind: String { case fresh, script, consumer, blocked }
     public let kind: Kind
     public let ok: Bool
+    /// Verified installation root, which can differ from the proposed fresh
+    /// destination. The opaque selection still binds the original request.
+    public let root: String
     /// Opaque backend selection: round-trip the complete object, not a native
     /// reconstruction of installation identity or filesystem paths.
     public let selection: Data?
@@ -96,6 +99,7 @@ public struct HostSetupDiscovery {
     public let installed: HostSetupResult?
     public let canActivate: Bool
     public let canStart: Bool
+    public let canRepair: Bool
     private struct Fields: Decodable {
         let schemaVersion: Int
         let ok: Bool
@@ -106,6 +110,7 @@ public struct HostSetupDiscovery {
         let operation: HostSetupOperation?
         let canActivate: Bool?
         let canStart: Bool?
+        let canRepair: Bool?
     }
 
     public init(data: Data, destination: URL) throws {
@@ -114,7 +119,7 @@ public struct HostSetupDiscovery {
               let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               fields.schemaVersion == 1, let kind = Kind(rawValue: fields.kind),
               normalizedSetupPath(fields.root),
-              fields.root == destination.path || (kind == .consumer && fields.operation == nil)
+              fields.root == destination.path || kind == .consumer
         else { throw HostSetupError.invalidPackage }
         let status = fields.status
         let selection: Data?
@@ -126,7 +131,7 @@ public struct HostSetupDiscovery {
         }
         let operation = fields.operation
         if let operation {
-            guard operation.valid, operation.root == destination.path else { throw HostSetupError.invalidPackage }
+            guard operation.valid, operation.root == fields.root else { throw HostSetupError.invalidPackage }
         }
         guard fields.ok || (operation != nil && status == "failed"),
               operation != nil || ![.script, .fresh].contains(kind) || selection != nil else {
@@ -134,16 +139,23 @@ public struct HostSetupDiscovery {
         }
         let canActivate = fields.canActivate ?? false
         let canStart = fields.canStart ?? false
+        let canRepair = fields.canRepair ?? false
         guard !canActivate || (operation != nil && ["prepared", "waiting"].contains(status)) else {
             throw HostSetupError.invalidPackage
         }
         guard !canStart || (operation != nil && status == "installed" && !canActivate) else {
             throw HostSetupError.invalidPackage
         }
+        guard !canRepair || (fields.ok && kind == .consumer && operation == nil && selection != nil &&
+                             ["installed", "ready"].contains(status) && !canActivate && !canStart) else {
+            throw HostSetupError.invalidPackage
+        }
         self.kind = kind; self.ok = fields.ok; self.selection = selection; self.operation = operation
+        self.root = fields.root
         self.status = status; self.message = fields.message
         self.canActivate = canActivate
         self.canStart = canStart
+        self.canRepair = canRepair
         // Only the authenticated ready result enters browser/trust setup.
         // A discovered completed consumer installation may live somewhere other
         // than the default destination. Its verified launcher owns that root.

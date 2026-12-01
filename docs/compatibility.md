@@ -1,5 +1,20 @@
 # Contract and host compatibility record
 
+## Existing consumer repair candidate (2026-12-01)
+
+The native repair action consumes Unified's canonical `canRepair` discovery
+field and existing prepare/activate/observe/start operation protocol. The reviewed
+shared source is the single-application-installation candidate based on
+`f27a1357a85c87152769b2e2563283e3702e8a9b`; its exact accepted revision must be
+recorded before paired release. Native setup preserves the opaque selection and
+original requested destination, then binds results and operations to the owner's
+actual installation root. A ready consumer keeps its normal connection action;
+repair is a separate explicit choice. Missing repair permission keeps the current
+behavior. Neither unknown operations nor failed discovery authorize preparation.
+The backend alone validates the same/newer bundled version and owns replacement,
+rollback, data and service state. This is a source integration record, not signed
+installer or real-host repair qualification.
+
 ## Consumer migration candidate (2026-11-30)
 
 Fresh local browser trust uses the verified host payload's

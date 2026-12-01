@@ -104,6 +104,26 @@ final class HostSetupTests: XCTestCase {
             XCTAssertThrowsError(try HostSetupDiscovery(data: discovery(changed), destination: destination))
         }
     }
+    func testRepairRequiresTheOwnersExplicitCompletedConsumerSelection() throws {
+        let found = try HostSetupDiscovery(data: discovery([
+            "kind": "consumer", "status": "installed", "canRepair": true]), destination: destination)
+        XCTAssertTrue(found.canRepair)
+        XCTAssertEqual(found.root, destination.path)
+        XCTAssertNotNil(found.selection)
+        XCTAssertNil(found.installed, "Repair permission is not authenticated readiness")
+        XCTAssertFalse(try HostSetupDiscovery(data: discovery([
+            "kind": "consumer", "status": "installed"]), destination: destination).canRepair)
+        let invalid: [[String: Any]] = [
+            ["kind": "script"], ["kind": "fresh"], ["kind": "blocked"],
+            ["selection": NSNull()], ["operation": operation()], ["ok": false],
+            ["status": "unknown"], ["status": "prepared"], ["status": "waiting"],
+            ["status": "failed"], ["canRepair": "true"], ["canStart": true], ["canActivate": true]]
+        for change in invalid {
+            var fields: [String: Any] = ["kind": "consumer", "status": "installed", "canRepair": true]
+            fields.merge(change) { _, new in new }
+            XCTAssertThrowsError(try HostSetupDiscovery(data: discovery(fields), destination: destination), "\(change)")
+        }
+    }
     func testPreparedOperationDoesNotPretendTheHostIsReady() throws {
         let result = try HostSetupResult(data: pending(), destination: destination)
         XCTAssertFalse(result.ready); XCTAssertEqual(result.canActivate, true)
@@ -176,7 +196,7 @@ final class HostSetupTests: XCTestCase {
         XCTAssertThrowsError(try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: destination))
     }
 
-    func testOnlyCompletedConsumerDiscoveryCanBindAnotherInstallationRoot() throws {
+    func testOnlyConsumerDiscoveryCanBindAnotherInstallationRoot() throws {
         var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
         value["kind"] = "consumer"; value["status"] = "ready"
         value["selection"] = ["schemaVersion": 1, "identity": String(repeating: "e", count: 64)]
@@ -191,9 +211,30 @@ final class HostSetupTests: XCTestCase {
             XCTAssertThrowsError(try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: defaultDestination))
         }
         value["kind"] = "consumer"; value["operation"] = operation()
+        let reopened = try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: defaultDestination)
+        XCTAssertEqual(reopened.operation?.root, destination.path)
+        value["operation"] = ["id": String(repeating: "d", count: 32), "root": defaultDestination.path]
         XCTAssertThrowsError(try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: defaultDestination))
         value.removeValue(forKey: "operation"); value["launcher"] = "/private/unrelated/bin/amplifier-unified"
         XCTAssertThrowsError(try HostSetupDiscovery(data: JSONSerialization.data(withJSONObject: value), destination: defaultDestination))
+    }
+    func testCustomRootRepairKeepsOpaqueSelectionAndReopensUnknownWithoutPermission() throws {
+        let proposed = URL(fileURLWithPath: "/private/default-destination")
+        let data = try discovery(["kind": "consumer", "status": "installed", "canRepair": true])
+        let found = try HostSetupDiscovery(data: data, destination: proposed)
+        let selected = try HostPayload(data: payload(), target: "darwin-aarch64")
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: selected.request(
+            archive: URL(fileURLWithPath: "/private/host.zip"), destination: proposed,
+            startup: nil, selection: found.selection)) as? [String: Any])
+        XCTAssertEqual(request["destination"] as? String, proposed.path)
+        XCTAssertEqual(found.root, destination.path)
+        XCTAssertEqual(request["selection"] as? NSDictionary,
+                       (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["selection"] as? NSDictionary)
+        XCTAssertNil(request["startup"]); XCTAssertNil(request["port"])
+        let reopened = try HostSetupDiscovery(data: discovery(["kind": "consumer", "status": "unknown",
+            "selection": NSNull(), "operation": operation()]), destination: proposed)
+        XCTAssertEqual(reopened.operation?.root, destination.path)
+        XCTAssertFalse(reopened.canRepair); XCTAssertFalse(reopened.canActivate); XCTAssertFalse(reopened.canStart)
     }
 
     func testExistingHTTPSOriginIsPreservedWithoutAcceptingAURLWithOtherEffects() throws {

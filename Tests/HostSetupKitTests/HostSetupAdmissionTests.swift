@@ -55,6 +55,7 @@ final class HostSetupAdmissionTests: XCTestCase {
     func testLostPrepareResponseCanOnlyDiscoverAndObserve() throws {
         try assertLostPrepareResponse(kind: "script")
         try assertLostPrepareResponse(kind: "fresh")
+        try assertLostPrepareResponse(kind: "consumer")
     }
     private func assertLostPrepareResponse(kind: String) throws {
         let fixture = try fixture()
@@ -69,7 +70,9 @@ final class HostSetupAdmissionTests: XCTestCase {
                 else { XCTAssertNil(request["port"]) }
                 attempted = true; throw HostSetupError.incomplete("Unknown result")
             }
-            if action == "discover" { return (0, try fixture.discovery(kind: kind, status: attempted ? "unknown" : "discovered", includeOperation: attempted)) }
+            if action == "discover" { return (0, try fixture.discovery(kind: kind,
+                status: attempted ? "unknown" : (kind == "consumer" ? "installed" : "discovered"),
+                includeOperation: attempted, canRepair: kind == "consumer" && !attempted)) }
             XCTAssertEqual(action, "observe")
             return (0, try fixture.result("unknown"))
         }
@@ -82,6 +85,60 @@ final class HostSetupAdmissionTests: XCTestCase {
         XCTAssertEqual(actions, ["discover", "prepare", "discover", "observe"])
         XCTAssertEqual(portChoices, kind == "fresh" ? 1 : 0,
                        "A lost result cannot choose a different address and repeat setup")
+    }
+    func testConsumerRepairKeepsRequestedSelectionAndUsesDiscoveredRootForOperations() throws {
+        let fixture = try fixture()
+        let proposed = fixture.directory.appendingPathComponent("unused-default")
+        let selection: [String: Any] = ["identity": "opaque", "requestedDestination": proposed.path]
+        var actions = [String]()
+        let session = HostSetupRunner.SetupSession(destination: proposed, support: fixture.support,
+            chooseFreshPort: { XCTFail("Repair must retain the installed address"); return 49152 }) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
+            switch action {
+            case "discover":
+                XCTAssertEqual(request["destination"] as? String, proposed.path)
+                return (0, try fixture.discovery(kind: "consumer", status: "installed", selection: selection, canRepair: true))
+            case "prepare":
+                XCTAssertEqual(request["destination"] as? String, proposed.path, "The opaque selection binds this original request")
+                XCTAssertEqual(request["selection"] as? NSDictionary, selection as NSDictionary)
+                XCTAssertNil(request["startup"]); XCTAssertNil(request["port"])
+                return (0, try fixture.result("prepared", canActivate: true))
+            case "activate", "observe", "start":
+                XCTAssertEqual(request["operation"] as? NSDictionary, fixture.operation as NSDictionary)
+                return (0, try fixture.result(action == "start" ? "ready" : "installed", canStart: action != "start"))
+            default: XCTFail("Unexpected effect"); return (1, Data())
+            }
+        }
+        let found = try session.discover()
+        XCTAssertEqual(actions, ["discover"])
+        let prepared = try session.prepare(found), operation = try XCTUnwrap(prepared.operation)
+        _ = try session.activate(operation); _ = try session.observe(operation); _ = try session.start(operation)
+        XCTAssertEqual(actions, ["discover", "prepare", "activate", "observe", "start"])
+        XCTAssertThrowsError(try session.prepare(found))
+        XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
+    }
+    func testReopenedCustomRootRepairOnlyObservesOriginalOperation() throws {
+        let fixture = try fixture(), proposed = fixture.directory.appendingPathComponent("unused-default")
+        var actions = [String]()
+        let session = HostSetupRunner.SetupSession(destination: proposed, support: fixture.support,
+            chooseFreshPort: { XCTFail("Uncertain repair must not choose another address"); return 49152 }) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
+            if action == "discover" {
+                XCTAssertEqual(request["destination"] as? String, proposed.path)
+                return (0, try fixture.discovery(kind: "consumer", status: "unknown", includeOperation: true))
+            }
+            XCTAssertEqual(action, "observe")
+            XCTAssertEqual(request["operation"] as? NSDictionary, fixture.operation as NSDictionary)
+            return (0, try fixture.result("unknown"))
+        }
+        let found = try session.discover()
+        XCTAssertThrowsError(try session.prepare(found))
+        _ = try session.observe(XCTUnwrap(found.operation))
+        XCTAssertEqual(actions, ["discover", "observe"])
     }
     func testFreshSetupUsesItsOpaqueSelectionAndRequestsBackgroundStartup() throws {
         let fixture = try fixture()
@@ -270,6 +327,62 @@ final class HostSetupAdmissionTests: XCTestCase {
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(probe.count("observe"), count)
         XCTAssertEqual(probe.count("prepare"), 0); XCTAssertEqual(probe.count("activate"), 0)
+    }
+    @MainActor func testRepairIsExplicitAndUsesExistingUpdateAndStartPermissions() async throws {
+        _ = NSApplication.shared
+        for initial in ["installed", "ready"] {
+            let fixture = try fixture(), probe = SetupProbe()
+            let controller = HostSetupWindow(browserOnly: true,
+                discoverer: { probe.record("discover"); return try HostSetupDiscovery(data:
+                    fixture.discovery(kind: "consumer", status: initial, canRepair: true), destination: fixture.root) },
+                preparer: { selected in
+                    XCTAssertTrue(selected.canRepair); probe.record("prepare")
+                    return try HostSetupResult(data: fixture.result("prepared", canActivate: true), destination: fixture.root)
+                },
+                activator: { _ in probe.record("activate"); return try HostSetupResult(data:
+                    fixture.result("installed", canStart: true), destination: fixture.root) },
+                starter: { _ in probe.record("start"); return try HostSetupResult(data: fixture.result("ready"), destination: fixture.root) },
+                browserTrust: { _, _ in XCTFail("Repair must not approve browser trust") }, connect: { _ in })
+            let (window, primary, _, stack) = try controls(controller)
+            try await wait { primary.isEnabled && probe.count("discover") == 1 }
+            let repair = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }
+                .first { $0.title == "Repair or update Amplifier" && !$0.isHidden })
+            XCTAssertEqual(primary.title, initial == "ready" ? "Enable secure connection" : "Repair or update Amplifier")
+            XCTAssertEqual(repair.keyEquivalent, "")
+            XCTAssertEqual(probe.actions, ["discover"])
+            repair.performClick(nil)
+            repair.performClick(nil)
+            try await wait { primary.title == "Start Amplifier" && primary.isEnabled }
+            XCTAssertEqual(probe.actions, ["discover", "prepare", "activate"])
+            XCTAssertFalse(stack.arrangedSubviews.compactMap { $0 as? NSButton }
+                .contains { $0.title == "Repair or update Amplifier" && !$0.isHidden })
+            primary.performClick(nil)
+            try await wait { primary.title == "Enable secure connection" && primary.isEnabled }
+            XCTAssertEqual(probe.actions, ["discover", "prepare", "activate", "start"])
+            window.close()
+        }
+    }
+    @MainActor func testLostRepairDoesNotOfferAnotherRepairEvenIfOldHostIsStillReady() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe()
+        let controller = HostSetupWindow(browserOnly: true,
+            discoverer: { probe.record("discover"); return try HostSetupDiscovery(data:
+                fixture.discovery(kind: "consumer", status: "ready", canRepair: true), destination: fixture.root) },
+            preparer: { _ in probe.record("prepare"); throw HostSetupError.incomplete("Repair result unknown") },
+            activator: { _ in XCTFail("Uncertain repair must not activate"); throw HostSetupError.invalidPackage },
+            connect: { _ in })
+        let (window, primary, _, stack) = try controls(controller); defer { window.close() }
+        try await wait { primary.title == "Enable secure connection" && primary.isEnabled }
+        let repair = try XCTUnwrap(stack.arrangedSubviews.compactMap { $0 as? NSButton }
+            .first { $0.title == "Repair or update Amplifier" })
+        repair.performClick(nil)
+        try await wait { primary.title == "Check progress" && primary.isEnabled }
+        XCTAssertTrue(repair.isHidden)
+        primary.performClick(nil)
+        try await wait { probe.count("discover") == 2 && primary.isEnabled }
+        XCTAssertTrue(repair.isHidden)
+        repair.performClick(nil); await Task.yield()
+        XCTAssertEqual(probe.actions, ["discover", "prepare", "discover"])
     }
     @MainActor func testLostActivationDoesNotReuseEarlierContinuePermission() async throws {
         _ = NSApplication.shared
@@ -478,9 +591,11 @@ private final class SetupFixture: @unchecked Sendable {
         try manifest.write(to: extracted.appendingPathComponent("bundle.json"))
     }
     func discovery(kind: String = "script", status: String = "discovered", selection: [String: Any] = ["identity": "opaque"],
-                   includeOperation: Bool = false, canActivate: Bool = false, canStart: Bool = false) throws -> Data {
+                   includeOperation: Bool = false, canActivate: Bool = false, canStart: Bool = false,
+                   canRepair: Bool = false) throws -> Data {
         var value: [String: Any] = ["schemaVersion": 1, "ok": true, "kind": kind, "status": status, "root": root.path,
-            "selection": ["script", "fresh"].contains(kind) ? selection : NSNull(), "canActivate": canActivate, "canStart": canStart]
+            "selection": ["script", "fresh"].contains(kind) || canRepair ? selection : NSNull(),
+            "canActivate": canActivate, "canStart": canStart, "canRepair": canRepair]
         if includeOperation { value["operation"] = operation; value.removeValue(forKey: "selection") }
         if status == "ready" { value.merge(ready()) { _, new in new } }
         return try JSONSerialization.data(withJSONObject: value)

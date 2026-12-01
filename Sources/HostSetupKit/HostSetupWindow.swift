@@ -8,6 +8,7 @@ import ClientCore
     private let heading = NSTextField(labelWithString: "Welcome to Amplifier")
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let primary = NSButton(title: "Set up on this Mac", target: nil, action: nil)
+    private let repair = NSButton(title: "Repair or update Amplifier", target: nil, action: nil)
     private let other = NSButton(title: "Connect to another computer…", target: nil, action: nil)
     private let progress = NSProgressIndicator()
     private let connect: (String?) -> Void
@@ -64,7 +65,7 @@ import ClientCore
         window.title = "Set up Amplifier"; window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
-        let stack = NSStackView(views: [heading, detail, progress, primary, other])
+        let stack = NSStackView(views: [heading, detail, progress, primary, repair, other])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 16
         stack.translatesAutoresizingMaskIntoConstraints = false
         heading.font = .systemFont(ofSize: 24, weight: .semibold)
@@ -72,6 +73,9 @@ import ClientCore
         primary.bezelStyle = .rounded; primary.target = self; primary.action = #selector(continueSetup)
         // An incidental Return must not approve setup, migration or activation.
         primary.keyEquivalent = ""
+        repair.bezelStyle = .rounded; repair.target = self; repair.action = #selector(repairInstallation)
+        repair.keyEquivalent = ""; repair.isHidden = true
+        repair.toolTip = "Use the included version. Your chats and settings stay in place."
         other.bezelStyle = .rounded; other.target = self; other.action = #selector(connectElsewhere)
         progress.style = .spinning; progress.controlSize = .small; progress.isHidden = true
         window.contentView?.addSubview(stack)
@@ -97,12 +101,12 @@ import ClientCore
     }
     private func working(_ text: String, canClose: Bool = false) {
         poll?.cancel(); poll = nil
-        busy = true; primary.isEnabled = false; other.isEnabled = false
+        busy = true; primary.isEnabled = false; repair.isEnabled = false; other.isEnabled = false
         window?.standardWindowButton(.closeButton)?.isEnabled = canClose
         detail.stringValue = text; progress.isHidden = false; progress.startAnimation(nil)
     }
     private func settled() {
-        busy = false; primary.isEnabled = true; other.isEnabled = true
+        busy = false; primary.isEnabled = true; repair.isEnabled = true; other.isEnabled = true
         window?.standardWindowButton(.closeButton)?.isEnabled = true
         progress.stopAnimation(nil); progress.isHidden = true
     }
@@ -116,7 +120,12 @@ import ClientCore
                 let value = try await Task.detached { try read() }.value
                 guard let self, self.current(captured) else { return }
                 self.settled(); self.discovery = value
-                if let installed = value.installed { self.presentReady(installed); return }
+                self.repair.isHidden = true
+                if let installed = value.installed {
+                    self.presentReady(installed)
+                    self.repair.isHidden = !value.canRepair || self.attemptedPreparation
+                    return
+                }
                 if let operation = value.operation {
                     self.operation = operation
                     self.presentProgress(status: value.status, message: value.message, canActivate: value.canActivate, canStart: value.canStart)
@@ -137,8 +146,13 @@ import ClientCore
                         self.primary.title = "Update Amplifier"
                     case .consumer:
                         self.heading.stringValue = "Amplifier is already installed"
-                        self.detail.stringValue = value.message ?? "Open your existing Amplifier as usual. It keeps its own updates, chats and settings."
-                        self.primary.title = "Check progress"
+                        if value.canRepair {
+                            self.detail.stringValue = "Use the included version to repair or update Amplifier. Your chats, settings and connection stay in place."
+                            self.primary.title = "Repair or update Amplifier"
+                        } else {
+                            self.detail.stringValue = value.message ?? "Open your existing Amplifier as usual. It keeps its own updates, chats and settings."
+                            self.primary.title = "Check progress"
+                        }
                     case .blocked:
                         self.heading.stringValue = "Setup needs attention"
                         self.detail.stringValue = value.message ?? "This installation could not be recognized. Its chats and settings are kept."
@@ -171,12 +185,14 @@ import ClientCore
     }
     private func uncertain(_ message: String) {
         canActivate = false; canStart = false
+        repair.isHidden = true
         heading.stringValue = "Check update progress"
         detail.stringValue = message
         primary.isHidden = false; primary.title = "Check progress"
     }
     private func presentProgress(status: String, message: String?, canActivate: Bool, canStart: Bool) {
         self.canActivate = canActivate; self.canStart = canStart
+        repair.isHidden = true
         primary.isHidden = false
         primary.title = canStart ? "Start Amplifier" : (canActivate ? "Continue update" : "Check progress")
         heading.stringValue = status == "waiting" ? "Waiting for Amplifier" : "Updating Amplifier"
@@ -230,6 +246,7 @@ import ClientCore
     }
     private func begin(_ selected: HostSetupDiscovery) {
         attemptedPreparation = true
+        result = nil; readyToOpen = false; retryTrust = false; repair.isHidden = true
         let prepare = preparer, activate = activator, captured = generation
         working("Preparing Amplifier. Your chats and settings stay in place.", canClose: true)
         Task { [weak self] in
@@ -252,6 +269,11 @@ import ClientCore
                 // prepare again merely because its response was lost.
             }
         }
+    }
+    @objc private func repairInstallation() {
+        guard !busy, !closed, !repair.isHidden, !attemptedPreparation,
+              operation == nil, let discovery, discovery.canRepair else { return }
+        begin(discovery)
     }
     @objc private func connectElsewhere() {
         guard !busy else { return }
@@ -317,7 +339,7 @@ import ClientCore
         }
         if let operation {
             perform(operation: operation, action: canStart ? .start : (canActivate ? .activate : .observe))
-        } else if let discovery, [.fresh, .script].contains(discovery.kind), !attemptedPreparation {
+        } else if let discovery, ([.fresh, .script].contains(discovery.kind) || discovery.canRepair), !attemptedPreparation {
             begin(discovery)
         } else { discover() }
     }

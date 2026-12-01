@@ -250,8 +250,14 @@ For a confirmed stopped migration, offer **Start Amplifier** as a deliberate
 action. Discovery and progress checks never start it. An uncertain response
 offers **Check progress**, which only observes the original operation. Closing
 and reopening setup must not repeat it, clear Stop or resend chat input.
-An existing consumer installation keeps its ordinary updater. Unsupported or
-ambiguous installations stay unchanged with an explanation and the remote
+An existing consumer installation keeps its ordinary updater and, when the host
+confirms repair is available, offers **Repair or update Amplifier** using the
+included version. Keep opening or connecting to a ready installation as the
+primary action; a stopped or damaged installation offers repair directly. This
+explicit action uses the same update, progress and Start controls, preserving
+chats, settings and the connection. It never silently starts from discovery or
+repeats an uncertain repair. Unsupported or ambiguous installations stay unchanged
+with an explanation and the remote
 connection choice; registration alone never implies readiness.
 
 The composer offers a new-chat destination and chats for each connected service.
