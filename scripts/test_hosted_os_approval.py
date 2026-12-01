@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -28,21 +29,42 @@ class AccountTests(unittest.TestCase):
                 with self.subTest(change=change, uid=uid), self.assertRaises(approval.ApprovalError):
                     approval.account(dict(env, **change), system=system, entry=other, console_uid=console)
 
-    def test_password_does_not_enter_arguments_environment_or_error_logs(self):
-        with patch.object(approval.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '{"ok":true}', '')) as run:
-            approval.call(approval.PASSWORD_JXA, ['set', '/private/password.json'], elevated=True)
-        command = run.call_args.args[0]; options = run.call_args.kwargs
-        self.assertEqual(command[:5], ['/usr/bin/sudo', '-n', '/usr/bin/osascript', '-l', 'JavaScript'])
-        self.assertEqual(command[-2:], ['set', '/private/password.json'])
-        self.assertEqual(options['input'], approval.PASSWORD_JXA)
-        self.assertNotIn('env', options)
-        with patch.object(approval.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, 'secret-sentinel', 'secret-sentinel')):
+    def test_password_calls_use_native_helper_without_secret_arguments_or_environment(self):
+        for action in ('set', 'verify'):
+            output = json.dumps({'ok': True, 'operation': action, 'uid': 501, 'account': 'runner'})
+            with patch.object(approval, 'account'), patch.object(approval, 'password_helper', return_value=Path('/owned/password-helper')), \
+                    patch.object(approval.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, output, '')) as run:
+                approval.account_call(action, '/private/password.json')
+            command = run.call_args.args[0]; options = run.call_args.kwargs
+            expected = (['/usr/bin/sudo', '-n'] if action == 'set' else [])
+            self.assertEqual(command, expected + ['/owned/password-helper', action, '/private/password.json'])
+            self.assertNotIn('input', options)
+            self.assertNotIn('env', options)
+        with patch.object(approval, 'account'), patch.object(approval, 'password_helper', return_value=Path('/owned/password-helper')), \
+                patch.object(approval.subprocess, 'run', return_value=subprocess.CompletedProcess([], -11, 'secret-sentinel', 'secret-sentinel')):
             with self.assertRaises(approval.ApprovalError) as failure:
-                approval.call(approval.PASSWORD_JXA, ['set', '/private/password.json'])
+                approval.account_call('set', '/private/password.json')
         self.assertNotIn('secret-sentinel', str(failure.exception))
+        self.assertEqual(failure.exception.public_result([])['outcome'], 'unknown')
+
+    def test_unverified_binary_or_account_stops_before_native_invocation(self):
+        for operation in ('set', 'verify'):
+            with patch.object(approval, 'account'), patch.object(approval, 'password_helper', side_effect=ValueError('changed')), \
+                    patch.object(approval.subprocess, 'run') as run:
+                with self.assertRaises(approval.ApprovalError): approval.account_call(operation, '/private/input')
+            run.assert_not_called()
+        with patch.object(approval, 'account', side_effect=approval.ApprovalError('not hosted')), \
+                patch.object(approval.subprocess, 'run') as run:
+            with self.assertRaises(approval.ApprovalError): approval.account_call('set', '/private/input')
+        run.assert_not_called()
 
 
 class DiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        for name, value in [('account', {}), ('password_helper', Path('/owned/password-helper'))]:
+            mock = patch.object(approval, name, return_value=value)
+            mock.start(); self.addCleanup(mock.stop)
+
     def test_only_fixed_failure_kind_and_od_numeric_error_reach_result(self):
         for details, expected in [
             ({'failureKind': 'api-refusal', 'errorDomain': 'com.apple.OpenDirectory', 'errorCode': 5000},
@@ -52,7 +74,7 @@ class DiagnosticTests(unittest.TestCase):
             ({'failureKind': 'api-refusal', 'errorDomain': 'com.apple.OpenDirectory', 'errorCode': 2**50},
              {'failureKind': 'api-refusal'}),
             ({'failureKind': 'bridge-exception', 'errorDomain': 'com.apple.OpenDirectory', 'errorCode': 5000},
-             {'failureKind': 'bridge-exception'}),
+             {}),
             ({'failureKind': {'private': 'sentinel'}, 'errorDomain': ['private-sentinel'], 'errorCode': True}, {}),
         ]:
             output = json.dumps({'ok': False, 'stage': 'change-account-password', **details,
@@ -60,7 +82,7 @@ class DiagnosticTests(unittest.TestCase):
             with self.subTest(details=details), patch.object(approval.subprocess, 'run',
                     return_value=subprocess.CompletedProcess([], 0, output, 'private-stderr')):
                 with self.assertRaises(approval.ApprovalError) as caught:
-                    approval.call(approval.PASSWORD_JXA, ['set', '/private/input'])
+                    approval.account_call('set', '/private/input')
             result = caught.exception.public_result([])
             self.assertEqual(result, {'operation': 'account-password-set', 'stage': 'change-account-password',
                                      'exitCode': 0, 'progress': [], **expected})
@@ -68,15 +90,18 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_fixed_helper_stage_reaches_final_result_without_raw_output(self):
         import qualify_host_setup_ui as fixture
-        for script, action, stage, operation in [
-            (approval.PASSWORD_JXA, 'set', 'change-account-password', 'account-password-set'),
-            (approval.PASSWORD_JXA, 'verify', 'verify-account-password', 'account-password-verify'),
-            (approval.PROMPT_JXA, 'submit', 'certificate-approval-ui', 'certificate-prompt-submit')]:
+        for action, stage, operation in [
+            ('set', 'change-account-password', 'account-password-set'),
+            ('verify', 'verify-account-password', 'account-password-verify'),
+            ('submit', 'certificate-approval-ui', 'certificate-prompt-submit')]:
             with self.subTest(action=action):
                 output = json.dumps({'ok': False, 'stage': stage, 'error': 'private-sentinel'})
                 with patch.object(approval.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, output, 'private-stderr')):
                     with self.assertRaises(approval.ApprovalError) as caught:
-                        approval.call(script, [action, '/private/input'])
+                        if action == 'submit':
+                            approval.call(approval.PROMPT_JXA, [action, '/private/input'])
+                        else:
+                            approval.account_call(action, '/private/input')
                 journey = fixture.Journey.__new__(fixture.Journey)
                 journey.report = {}; journey.phase = 'native-os-approval'; journey.sequence = 131
                 journey.consent = SimpleNamespace(progress=['submission-fenced', 'private-sentinel'])
@@ -91,6 +116,7 @@ class DiagnosticTests(unittest.TestCase):
             (subprocess.CompletedProcess([], 0, '{"ok":false,"stage":"private-sentinel"}', ''), None, None, 0),
             (subprocess.CompletedProcess([], 0, '{"ok":false,"stage":{"private":"sentinel"}}', ''), None, None, 0),
             (subprocess.CompletedProcess([], 1, 'private-sentinel', 'private-stderr'), None, 'helper-exit', 1),
+            (subprocess.CompletedProcess([], -11, 'private-sentinel', 'private-stderr'), None, 'helper-exit', -11),
             (subprocess.CompletedProcess([], 0, 'private-sentinel', 'private-stderr'), None, 'helper-output', 0),
             (None, subprocess.TimeoutExpired('private-sentinel', 30, output='private-output', stderr='private-stderr'), 'helper-timeout', None),
         ]
@@ -98,10 +124,11 @@ class DiagnosticTests(unittest.TestCase):
             with self.subTest(stage=stage, code=code):
                 with patch.object(approval.subprocess, 'run', return_value=completed, side_effect=error):
                     with self.assertRaises(approval.ApprovalError) as caught:
-                        approval.call(approval.PASSWORD_JXA, ['set', '/private/input'])
+                        approval.account_call('set', '/private/input')
                 public = caught.exception.public_result(['password-set-started'])
                 self.assertEqual(public, {'operation': 'account-password-set', 'stage': stage,
-                                         'exitCode': code, 'progress': ['password-set-started']})
+                                         'exitCode': code, 'progress': ['password-set-started'],
+                                         **({'outcome': 'unknown'} if stage in {'helper-exit', 'helper-output', 'helper-timeout'} else {})})
                 self.assertNotIn('private-', json.dumps(public) + str(caught.exception))
 
 
@@ -116,6 +143,8 @@ class PrivatePasswordTests(unittest.TestCase):
                          'fullName': 'Anka', 'runId': '123', 'attempt': '1'}
         guard = patch.object(approval, 'account', return_value=self.identity)
         guard.start(); self.addCleanup(guard.stop)
+        helper = patch.object(approval, 'password_helper', return_value=Path('/owned/password-helper'))
+        helper.start(); self.addCleanup(helper.stop)
 
     def test_private_password_cleanup_is_bound_to_original_job(self):
         consent = approval.Consent(self.private, self.output)
@@ -170,6 +199,24 @@ class PrivatePasswordTests(unittest.TestCase):
         self.assertNotIn('private-sentinel', (journey.evidence / 'result.json').read_text())
 
     def test_password_set_failure_keeps_exact_progress_fences_replay_and_cleans_file(self):
+        self.failed_submission(subprocess.CompletedProcess([], 0,
+            '{"ok":false,"stage":"change-account-password","error":"private-sentinel"}', ''),
+            stage='change-account-password', code=0)
+
+    def test_password_set_signal_is_unknown_without_verify_or_prompt_replay(self):
+        self.failed_submission(subprocess.CompletedProcess([], -11, 'private-sentinel', 'private-sentinel'),
+                               stage='helper-exit', code=-11, unknown=True)
+
+    def test_password_set_timeout_is_unknown_without_verify_or_prompt_replay(self):
+        self.failed_submission(subprocess.TimeoutExpired('native-helper', 30, output='private-sentinel'),
+                               stage='helper-timeout', code=None, unknown=True)
+
+    def test_password_verification_refusal_does_not_submit_the_prompt(self):
+        self.failed_submission(subprocess.CompletedProcess([], 0,
+            '{"ok":false,"stage":"verify-account-password","failureKind":"api-refusal"}', ''),
+            stage='verify-account-password', code=0, failure_action='verify', failure_kind='api-refusal')
+
+    def failed_submission(self, outcome, *, stage, code, unknown=False, failure_action='set', failure_kind=None):
         consent = approval.Consent(self.private, self.output)
         executable = Path('/System/Library/SecurityAgent')
         original_stat = Path.stat
@@ -183,8 +230,11 @@ class PrivatePasswordTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, str(executable) + '\n', '')
             if command[0] == '/usr/bin/codesign':
                 return subprocess.CompletedProcess(command, 0, '', '')
-            return subprocess.CompletedProcess(command, 0,
-                '{"ok":false,"stage":"change-account-password","error":"private-sentinel"}', '')
+            if command[0] == '/usr/bin/sudo' and failure_action == 'verify':
+                return subprocess.CompletedProcess(command, 0,
+                    '{"ok":true,"operation":"set","uid":501,"account":"runner"}', '')
+            if isinstance(outcome, Exception): raise outcome
+            return outcome
 
         prompt = {'present': True, 'kind': 'certificate-trust', 'accountMatched': True, 'pid': 42}
         with patch.object(Path, 'stat', stat), patch.object(Path, 'is_file', lambda p: p == executable or original_is_file(p)), \
@@ -192,13 +242,17 @@ class PrivatePasswordTests(unittest.TestCase):
             with self.assertRaises(approval.ApprovalError) as caught:
                 consent.submit(prompt)
             count = calls.call_count
+            self.assertEqual(count, 3 if failure_action == 'set' else 4)  # No operation after the failure.
             with self.assertRaises(approval.ApprovalError): consent.submit(prompt)
             self.assertEqual(calls.call_count, count)
         self.assertTrue(consent.attempted)
         self.assertEqual(caught.exception.public_result(consent.progress), {
-            'operation': 'account-password-set', 'stage': 'change-account-password', 'exitCode': 0,
+            'operation': 'account-password-' + failure_action, 'stage': stage, 'exitCode': code,
+            **({'outcome': 'unknown'} if unknown else {}),
+            **({'failureKind': failure_kind} if failure_kind else {}),
             'progress': ['hosted-account-verified', 'security-agent-verified', 'submission-fenced',
-                         'owner-marker-created', 'password-file-created', 'password-set-started']})
+                         'owner-marker-created', 'password-file-created', 'password-set-started']
+                        + (['password-set-confirmed', 'password-verification-started'] if failure_action == 'verify' else [])})
         self.assertTrue(consent.file.exists())
         self.assertTrue(approval.cleanup(self.output)['passwordFileRemoved'])
 
@@ -329,73 +383,73 @@ class TrustObservationTests(unittest.TestCase):
             with self.assertRaises(fixture.QualificationFailure): fixture.trust_progress(binding)
 
 
-@unittest.skipUnless(shutil.which('node'), 'Node checks actual password JXA control flow')
-class PasswordBridgeTests(unittest.TestCase):
-    def exercise(self, *, change='success', verify='success', action='set',
-                 domain='com.apple.OpenDirectory', code='5000'):
-        options = json.dumps({'change': change, 'verify': verify, 'action': action, 'domain': domain, 'code': code})
-        harness = r'''
-const options=OPTIONS, boxedNil={}; let changes=0, verifies=0;
-global.ObjC={import:()=>{},unwrap:value=>value,deepUnwrap:value=>value}; global.Ref=()=>[];
-global.$=function(value){return arguments.length===0?boxedNil:{stringByResolvingSymlinksInPath:value}};
-const account={account:'runner',uid:501,home:'/Users/runner',fullName:'Anka',password:'Aa1!'+'a'.repeat(56)};
-function apiError(){return {domain:options.domain,code:options.code,
- get localizedDescription(){throw Error('private-description must not be read')},
- get userInfo(){throw Error('private-userInfo must not be read')}}}
-function outcome(mode,error){
- if(mode==='exception')throw Error('private-sentinel bridge message');
- if(mode==='refusal'){error[0]=apiError();return false}
- if(mode==='empty-error')return false;
- return true;
-}
-const record={recordName:'runner',valuesForAttributeError:key=>({uid:['501'],home:['/Users/runner'],name:['Anka']})[key],
- changePasswordToPasswordError:(old,password,error)=>{if(old!==boxedNil)throw Error('Expected explicit boxed nil');changes++;return outcome(options.change,error)},
- verifyPasswordError:(password,error)=>{verifies++;return outcome(options.verify,error)}};
-Object.assign($,{
- NSFileManager:{defaultManager:{attributesOfItemAtPathError:()=>({NSFileType:'NSFileTypeRegular',
- NSFileOwnerAccountID:501,NSFilePosixPermissions:384,NSFileReferenceCount:1,NSFileSize:512})}},
- NSString:{stringWithContentsOfFileEncodingError:()=>JSON.stringify(account)},
- NSUTF8StringEncoding:4,ODNode:{nodeWithSessionNameError:()=>({recordWithRecordTypeNameAttributesError:()=>record})},
- ODSession:{defaultSession:{}},kODRecordTypeUsers:'users',kODAttributeTypeUniqueID:'uid',
- kODAttributeTypeNFSHomeDirectory:'home',kODAttributeTypeFullName:'name',
- NSProcessInfo:{processInfo:{environment:{objectForKey:key=>({SUDO_USER:'runner',SUDO_UID:'501'})[key]}}},
- NSUserName:()=> 'runner'});
-'''.replace('OPTIONS', options)
-        tail = r'''
-const result=JSON.parse(run([options.action,'/Users/runner/Library/Caches/AmplifierSetupUI/fresh-'+'a'.repeat(32)+'/os-approval-password.json']));
-console.log(JSON.stringify({result,changes,verifies}));
-'''
-        done = subprocess.run(['node', '-'], input=harness + approval.PASSWORD_JXA + tail,
-                              text=True, capture_output=True, check=True)
-        self.assertNotIn('private-', done.stdout)
-        self.assertNotIn('Aa1!', done.stdout)
-        return json.loads(done.stdout)
+class NativeBuildBindingTests(unittest.TestCase):
+    def build(self, root):
+        def compile(command, **options):
+            self.assertEqual(command[:6], ['/usr/bin/xcrun', 'swiftc', '-framework', 'Foundation', '-framework', 'OpenDirectory'])
+            self.assertEqual(command[-2], '-o')
+            Path(command[-1]).write_bytes(b'owned-native-test-executable')
+        with patch.object(approval.platform, 'system', return_value='Darwin'), \
+                patch.object(approval.subprocess, 'run', side_effect=compile):
+            return approval.compile_password_helper(root)
 
-    def test_change_uses_explicit_boxed_nil_and_verify_does_not_change_password(self):
-        changed = self.exercise()
-        self.assertTrue(changed['result']['ok'])
-        self.assertEqual((changed['changes'], changed['verifies']), (1, 1))
-        verified = self.exercise(action='verify')
-        self.assertTrue(verified['result']['ok'])
-        self.assertEqual((verified['changes'], verified['verifies']), (0, 1))
+    def test_compiled_source_binary_and_private_receipt_remain_bound(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / 'native'
+            helper = self.build(root)
+            self.assertEqual(approval.verified_password_helper(root), helper)
+            for path in (helper, root / 'build.json'):
+                saved = path.read_bytes()
+                path.write_bytes(saved + b'changed')
+                with self.assertRaises((approval.ApprovalError, ValueError)):
+                    approval.verified_password_helper(root)
+                path.write_bytes(saved)
+            with patch.object(approval, 'digest', return_value='changed'):
+                with self.assertRaises(approval.ApprovalError): approval.verified_password_helper(root)
+            helper.chmod(0o777)
+            with self.assertRaises(approval.ApprovalError): approval.verified_password_helper(root)
 
-    def test_api_refusal_and_bridge_exception_are_distinct_without_raw_error(self):
-        for mode, kind in [('refusal', 'api-refusal'), ('exception', 'bridge-exception')]:
-            value = self.exercise(change=mode)
-            expected = {'ok': False, 'stage': 'change-account-password', 'failureKind': kind}
-            if mode == 'refusal': expected.update(errorDomain='com.apple.OpenDirectory', errorCode=5000)
-            self.assertEqual(value['result'], expected)
-            self.assertEqual((value['changes'], value['verifies']), (1, 0))
-        value = self.exercise(verify='refusal')
-        self.assertEqual(value['result']['stage'], 'verify-account-password')
-        self.assertEqual(value['result']['failureKind'], 'api-refusal')
+    def test_existing_build_or_alias_is_not_overwritten_or_invoked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / 'native'
+            helper = self.build(root)
+            with self.assertRaises(FileExistsError): self.build(root)
+            alias = root.parent / 'alias'; alias.symlink_to(root, target_is_directory=True)
+            with self.assertRaises(approval.ApprovalError): approval.verified_password_helper(alias)
+            other = root.parent / 'other'; helper.rename(other); helper.symlink_to(other)
+            with self.assertRaises(approval.ApprovalError): approval.verified_password_helper(root)
 
-    def test_absent_unknown_or_nonfinite_errors_do_not_escape(self):
-        for options in [{'change': 'empty-error'}, {'change': 'refusal', 'domain': 'private-domain'},
-                        {'change': 'refusal', 'code': 'not-a-number'}, {'change': 'refusal', 'code': str(2**50)}]:
-            with self.subTest(options=options):
-                self.assertEqual(self.exercise(**options)['result'],
-                    {'ok': False, 'stage': 'change-account-password', 'failureKind': 'api-refusal'})
+    def test_existing_workflows_compile_before_any_installer_or_api_key_effect(self):
+        repository = Path(__file__).resolve().parents[1]
+        workflow = (repository / '.github/workflows/host-setup-ui.yml').read_text()
+        compile_at = workflow.index('python3 scripts/hosted_os_approval.py compile')
+        self.assertLess(compile_at, workflow.index('actions/download-artifact@'))
+        self.assertLess(compile_at, workflow.index('CONSUMER_QUALIFICATION_OPENAI_API_KEY:'))
+        checks = (repository / '.github/workflows/checks.yml').read_text()
+        self.assertIn("python3 -m unittest discover -s scripts -p 'test_*.py'", checks)
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'Requires actual macOS Swift and OpenDirectory')
+class NativeHelperTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temporary.cleanup)
+        # Compile on the existing macOS checks runner, never operate on an
+        # account here. The GUI workflow's early compile is reused if present.
+        existing = Path(os.environ.get('RUNNER_TEMP', cls.temporary.name)).resolve() / 'host-setup-os-approval'
+        cls.helper = (approval.verified_password_helper(existing) if existing.exists() else
+                      approval.compile_password_helper(Path(cls.temporary.name).resolve() / 'native'))
+
+    def test_real_native_binary_refuses_bad_operations_and_paths_before_account_effects(self):
+        for args in ([], ['unknown', '/private/nonexistent'], ['set', '/private/nonexistent'],
+                     ['verify', '/private/nonexistent'], ['set', '/private/nonexistent', 'extra']):
+            with self.subTest(args=args):
+                completed = subprocess.run([str(self.helper), *args], capture_output=True, text=True, timeout=10)
+                self.assertEqual(completed.returncode, 0)
+                self.assertEqual(completed.stderr, '')
+                self.assertEqual(json.loads(completed.stdout),
+                                 {'ok': False, 'stage': 'private-input', 'failureKind': 'validation-refusal'})
 
 
 @unittest.skipUnless(shutil.which('node'), 'Node checks actual JXA control flow')

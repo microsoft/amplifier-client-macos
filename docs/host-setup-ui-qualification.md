@@ -44,6 +44,17 @@ behind the UI. A certificate confirmation which
 cannot complete remains a failed check; the fixture does not inject trusted
 certificates or bypass a password prompt. A backend-only setup call, launcher
 health response, or a screenshot without the native actions is insufficient.
+For the opted-in disposable hosted account, the existing GUI workflow compiles
+its Swift/OpenDirectory password helper before downloading the signed installer
+or supplying the API credential. Ordinary macOS tooling checks also compile it
+and exercise invalid-input refusal without an account effect. The fixture binds
+the helper to its source and executable digests, sets the temporary password
+once through the native account API, and separately verifies it as the ordinary
+user before entering it in the unchanged certificate prompt. A signal, timeout
+or missing result remains unknown and is never replayed. These compile and
+fixture checks do not establish that the actual account operation or fresh
+installer journey succeeded.
+
 The installed host must authenticate as the selected application, preserve the
 legacy state, and complete one new real model response. A waiting migration is
 not reported as ready, and **Check progress** is not an activation shortcut.
