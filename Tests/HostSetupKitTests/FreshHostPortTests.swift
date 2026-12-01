@@ -79,6 +79,67 @@ final class FreshHostPortTests: XCTestCase {
         return value
     }
 
+    private func waitFor(_ descriptor: Int32, _ event: Int16) throws {
+        var ready = pollfd(fd: descriptor, events: event, revents: 0)
+        let result = Darwin.poll(&ready, 1, 2_000)
+        guard result > 0 else {
+            throw POSIXError(result == 0 ? .ETIMEDOUT : (POSIXErrorCode(rawValue: errno) ?? .EIO))
+        }
+        guard ready.revents & event != 0 else { throw POSIXError(.EIO) }
+    }
+
+    // Darwin does not expose SO_ACCEPTCONN through getsockopt. Connect only to
+    // this test's owned listener and accept on that exact descriptor instead.
+    private func assertAcceptsOwnedConnection(_ listener: Int32, family: Int32, port: Int) throws {
+        let client = Darwin.socket(family, SOCK_STREAM, 0)
+        guard client >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { _ = Darwin.close(client) }
+        let clientFlags = fcntl(client, F_GETFL)
+        guard clientFlags >= 0, fcntl(client, F_SETFL, clientFlags | O_NONBLOCK) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let connected: Int32
+        if family == AF_INET {
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = in_port_t(port).bigEndian
+            address.sin_addr = in_addr(s_addr: in_addr_t(INADDR_LOOPBACK).bigEndian)
+            connected = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        } else {
+            var address = sockaddr_in6()
+            address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            address.sin6_family = sa_family_t(AF_INET6)
+            address.sin6_port = in_port_t(port).bigEndian
+            address.sin6_addr = in6addr_loopback
+            connected = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        }
+        let connectionError = errno
+        guard connected == 0 || (connected == -1 && connectionError == EINPROGRESS) else {
+            throw POSIXError(POSIXErrorCode(rawValue: connectionError) ?? .EIO)
+        }
+        try waitFor(client, Int16(POLLOUT))
+        let pendingError = try option(client, SO_ERROR)
+        guard pendingError == 0 else { throw POSIXError(POSIXErrorCode(rawValue: pendingError) ?? .EIO) }
+        try waitFor(listener, Int16(POLLIN))
+        let originalFlags = fcntl(listener, F_GETFL)
+        guard originalFlags >= 0, fcntl(listener, F_SETFL, originalFlags | O_NONBLOCK) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = fcntl(listener, F_SETFL, originalFlags) }
+        let accepted = Darwin.accept(listener, nil, nil)
+        guard accepted >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        _ = Darwin.close(accepted)
+    }
+
     func testDefaultPreferenceDoesNotAssumeGlobalPortIsFree() throws {
         var requested: [Int] = []
         XCTAssertEqual(try FreshHostPort.choose(probe: { port in requested.append(port); return port }), 8941)
@@ -96,7 +157,7 @@ final class FreshHostPortTests: XCTestCase {
         defer { original.close() }
         let selected = try FreshHostPort.choose(preferred: original.port)
         XCTAssertNotEqual(selected, original.port)
-        XCTAssertEqual(try option(original.descriptor, SO_ACCEPTCONN), 1)
+        try assertAcceptsOwnedConnection(original.descriptor, family: AF_INET, port: original.port)
         XCTAssertEqual(try FreshHostPort.probe(selected), selected)
     }
 
@@ -111,7 +172,7 @@ final class FreshHostPortTests: XCTestCase {
         releasedIPv4.close()
         let selected = try FreshHostPort.choose(preferred: original.port)
         XCTAssertNotEqual(selected, original.port)
-        XCTAssertEqual(try option(original.descriptor, SO_ACCEPTCONN), 1)
+        try assertAcceptsOwnedConnection(original.descriptor, family: AF_INET6, port: original.port)
         XCTAssertEqual(try FreshHostPort.probe(selected), selected)
     }
 
@@ -122,12 +183,14 @@ final class FreshHostPortTests: XCTestCase {
             XCTAssertGreaterThan(port, 0)
             XCTAssertEqual(sockets.count, 2)
             for descriptor in sockets {
-                XCTAssertEqual(try option(descriptor, SO_REUSEADDR), 1)
+                // Darwin returns the enabled option's mask, not necessarily 1.
+                XCTAssertNotEqual(try option(descriptor, SO_REUSEADDR), 0)
                 XCTAssertEqual(try option(descriptor, SO_REUSEPORT), 0)
-                XCTAssertEqual(try option(descriptor, SO_ACCEPTCONN), 1)
                 XCTAssertEqual(fcntl(descriptor, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC)
             }
-            XCTAssertEqual(try option(sockets[1], IPV6_V6ONLY, level: Int32(IPPROTO_IPV6)), 1)
+            XCTAssertNotEqual(try option(sockets[1], IPV6_V6ONLY, level: Int32(IPPROTO_IPV6)), 0)
+            try assertAcceptsOwnedConnection(sockets[0], family: AF_INET, port: port)
+            try assertAcceptsOwnedConnection(sockets[1], family: AF_INET6, port: port)
             // Either wildcard must reject another live listener at this port.
             for family in [AF_INET, AF_INET6] {
                 XCTAssertThrowsError(try hold(family, port: port)) { error in
