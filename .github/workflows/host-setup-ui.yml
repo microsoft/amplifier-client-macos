@@ -61,6 +61,9 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       AMPLIFIER_HOST_SETUP_UI: '1'
       AMPLIFIER_CONSUMER_UI_DISPOSABLE: '1'
+      # Only this explicitly disposable signed-in runner account may receive
+      # a temporary password for its ordinary visible certificate consent.
+      AMPLIFIER_HOST_SETUP_OS_APPROVAL: ${{ matrix.journey == 'fresh' && '1' || '0' }}
       GH_TOKEN: ${{ github.token }}
       CANDIDATE_RUN: ${{ inputs.candidate_run }}
       CANDIDATE_ATTEMPT: ${{ inputs.candidate_attempt }}
@@ -90,7 +93,9 @@ jobs:
       - name: Check the qualification fixture
         env:
           QUALIFICATION_STATE_OWNER: ${{ github.workspace }}/state-owner
-        run: python3 -m unittest discover -s scripts -p 'test_host_setup_ui.py'
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_host_setup_ui.py'
+          python3 -m unittest discover -s scripts -p 'test_hosted_os_approval.py'
       - name: Use signed Setup, then check a real installed chat
         env:
           # Set this dedicated connection before dispatch. Missing credentials
@@ -103,11 +108,15 @@ jobs:
             --state-owner state-owner --qualification-source "$QUALIFICATION_SOURCE" \
             --legacy-source "$LEGACY_SOURCE" --legacy-version "$LEGACY_VERSION" \
             --output "$RUNNER_TEMP/host-setup-ui/$JOURNEY"
+      - name: Confirm the private OS approval password is removed
+        if: always() && matrix.journey == 'fresh'
+        run: python3 scripts/qualify_host_setup_ui.py cleanup-os-approval --output "$RUNNER_TEMP/host-setup-ui/$JOURNEY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: host-setup-ui-${{ inputs.target }}-${{ matrix.journey }}
           path: |
             ${{ runner.temp }}/host-setup-ui/${{ matrix.journey }}/evidence/result.json
+            ${{ runner.temp }}/host-setup-ui/${{ matrix.journey }}/evidence/os-approval-cleanup.json
             ${{ runner.temp }}/host-setup-ui/${{ matrix.journey }}/evidence/*.png
           if-no-files-found: warn

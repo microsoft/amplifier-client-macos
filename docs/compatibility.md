@@ -13,6 +13,14 @@ an unavailable validator remains a visible connection failure, not an
 "already running" result. This replaces the local dependency on the unshipped
 remote-offer module; it does not qualify remote offers or claim fresh GUI success.
 
+The opt-in hosted fresh-Setup fixture can provision an ephemeral password for
+its disposable signed-in runner account and answer the actual macOS certificate
+trust prompt. It keeps the password outside artifacts, never injects trust or
+changes authorization policy, and removes the private password file even after
+failure. Account disposal belongs to the hosted VM lifecycle; no existing login
+keychain is reset or unlocked. These fixture checks are not a fresh-install pass:
+the selected signed Setup still needs its actual UI, trust, and model result.
+
 The retained local-HTTP addition consumes the explicit
 `network.mode: retained-loopback-http` reply from Unified's setup owner, with a
 numeric loopback origin and port and absent/null CA fields. It preserves an

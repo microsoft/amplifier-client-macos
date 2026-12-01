@@ -24,12 +24,20 @@ import time
 import traceback
 from urllib.parse import urlsplit
 import uuid
+import hosted_os_approval
 
 REPO = 'microsoft/amplifier-client-macos'
 BUNDLE = 'com.microsoft.amplifier.host-setup'
 REGISTRATION = 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist'
 CONTINUITY = ('dataIdentity', 'tlsFingerprint', 'tlsFiles', 'serverSettingsSha256', 'chatIds', 'inputIds',
               'modelSelections', 'stopStates', 'historyDigest')
+# Selected HostSetupRunner: fresh SetupSession unpacks and validates before
+# security starts (two 240s commands). Native leaf checks allow 20s; ordinary
+# command shutdown and contained helper settlement allow 5s. The final 30s is
+# a fixture observation allowance for hashing and main-thread presentation.
+TRUST_PRE_IMPORT_SECONDS = 2 * (240 + 5) + (20 + 5) + 30
+TRUST_IMPORT_SECONDS = 240 + 5
+TRUST_RESULT_SECONDS = 20 + 5 + 30
 
 
 class QualificationFailure(ValueError):
@@ -186,6 +194,41 @@ def owned_file(path):
     return path.read_bytes()
 
 
+def trust_binding():
+    runtime = installed_runtime(Path.home())
+    require(runtime['kind'] == 'consumer', 'Trust observation requires the installed consumer binding')
+    identity = json.loads(owned_file(runtime['home'] / 'config/consumer-network.json'))
+    require(re.fullmatch(r'amplifier-[a-f0-9]{32}\.local', identity.get('stableName', '')),
+            'The local trust identity is unavailable')
+    key = 'local:' + str(runtime['root'])
+    root = Path.home() / 'Library/Application Support/Amplifier Host Setup/Trust' / hashlib.sha256(key.encode()).hexdigest()
+    return {'root': root, 'key': key, 'hostnames': {'localhost', identity['stableName']},
+            'certificateSHA256': hashlib.sha256(owned_file(runtime['home'] / 'config/tls/leaf.crt')).hexdigest()}
+
+
+def trust_progress(binding):
+    """Read the native owner's existing record; never signal its saved PID."""
+    root = binding['root']
+    try:
+        record = json.loads(owned_file(root / 'operation.json'))
+    except FileNotFoundError:
+        return 'not-recorded'
+    require(record.get('schemaVersion') == 1 and record.get('key') == binding['key']
+            and record.get('hostname') in binding['hostnames']
+            and record.get('certificateSHA256') == binding['certificateSHA256']
+            and type(record.get('settled')) is bool,
+            'The observed native trust operation changed identity')
+    try:
+        pid = owned_file(root / 'active.pid').decode('ascii').strip()
+    except FileNotFoundError:
+        return 'recorded-before-import' if record['settled'] else 'import-admitted'
+    if not pid and not record['settled']:
+        return 'import-admitted'  # Native create/write/fsync is not an atomic file publication.
+    require(re.fullmatch(r'[1-9][0-9]{0,9}', pid) and 1 < int(pid) < 2**31,
+            'The native trust child record is invalid')
+    return 'import-child-started'
+
+
 def installed_runtime(home):
     """Read the generated service and saved setup binding, never PATH or cwd."""
     home = Path(home)
@@ -325,6 +368,8 @@ class Journey:
         self.setup_started = False
         self.created_installation = False
         self.connection = self.private / 'connection.json'
+        self.consent = None
+        self.approval_input_pending = False
 
     def run(self, args, *, input=None, timeout=120, check=True):
         self.sequence += 1
@@ -381,6 +426,58 @@ class Journey:
                 'Canonical installation-state fixture did not confirm ' + operation)
         return value
 
+    def approve_os_certificate(self):
+        """Answer only this fresh trial's normal, visible macOS consent prompt."""
+        self.phase = 'native-os-approval'
+        self.consent = hosted_os_approval.Consent(self.private, self.root)
+        binding = trust_binding()
+        started = time.monotonic()
+        deadline = started + TRUST_PRE_IMPORT_SECONDS
+        total_deadline = deadline + TRUST_IMPORT_SECONDS + TRUST_RESULT_SECONDS
+        child_observed = submitted = prompt_closed = False
+        observation = self.report['osApprovalObservation'] = {
+            'preImportBudgetSeconds': TRUST_PRE_IMPORT_SECONDS, 'importBudgetSeconds': TRUST_IMPORT_SECONDS,
+            'resultBudgetSeconds': TRUST_RESULT_SECONDS, 'stages': [], 'outcome': 'unconfirmed'}
+        while time.monotonic() < deadline:
+            progress = trust_progress(binding)
+            if observation.get('lastStage') != progress:
+                observation['lastStage'] = progress
+                if len(observation['stages']) < 8:
+                    observation['stages'].append({'stage': progress, 'elapsedSeconds': round(time.monotonic() - started, 1)})
+            if progress == 'import-child-started' and not child_observed:
+                child_observed = True
+                deadline = min(total_deadline, time.monotonic() + TRUST_IMPORT_SECONDS)
+            prompt = self.consent.inspect()
+            if prompt.get('present'):
+                if submitted:
+                    self.approval_input_pending = True
+                # The native record must name its import child before this
+                # fixture answers the matching OS prompt. Never submit twice.
+                if child_observed and not submitted:
+                    self.approval_input_pending = True
+                    submitted = True
+                    self.report['osApproval'] = self.consent.submit(prompt)
+                time.sleep(.5)
+                continue
+            if submitted:
+                self.approval_input_pending = False
+            if submitted and not prompt_closed:
+                prompt_closed = True
+                self.report['osApproval'].update(hosted_os_approval.cleanup(self.root))
+                deadline = min(total_deadline, time.monotonic() + TRUST_RESULT_SECONDS)
+            current = self.window()
+            available = {b['name'] for b in current.get('buttons', []) if b['enabled']}
+            if 'Open Amplifier' in available:
+                if not submitted:
+                    self.report['osApproval'] = {'normalOSPromptNotRequired': True}
+                observation['outcome'] = 'native-ready'
+                return
+            if available & {'Check connection again', 'Try connection again', 'Check progress'}:
+                observation['outcome'] = 'native-recovery-required'
+                raise QualificationFailure('Native trust requires recovery; do not repeat Enable or OS approval')
+            time.sleep(.5)
+        raise QualificationFailure('Native trust did not confirm within its bounded observation; do not repeat it')
+
     def observe_legacy_baseline(self):
         """Observe the normal script install without changing its connection."""
         home = Path.home()
@@ -422,6 +519,9 @@ class Journey:
     def failure_snapshot(self):
         if not self.setup_started:
             return
+        if getattr(self, 'approval_input_pending', False):
+            self.report['failureSnapshot'] = {'available': False, 'reason': 'OS approval input is unresolved; no AX dump or screenshot'}
+            return
         try:
             value = self.window()
             if value.get('present'):
@@ -431,6 +531,9 @@ class Journey:
             self.report['failureSnapshot'] = {'available': False, 'errorType': type(error).__name__}
 
     def record_error(self, error):
+        if isinstance(error, hosted_os_approval.ApprovalError):
+            self.report['osApprovalFailure'] = error.public_result(
+                getattr(getattr(self, 'consent', None), 'progress', ()))
         self.report['error'] = {'type': type(error).__name__, 'operation': self.sequence,
             'phase': self.phase,
             'message': (public_diagnostic(str(error), secrets=self.redactions, private=self.private)
@@ -551,7 +654,8 @@ class Journey:
             if name == 'Enable secure connection':
                 self.phase = 'native-secure-connection'
                 self.click(name)
-                name, installed = self.wait_button(['Open Amplifier'])
+                self.approve_os_certificate()
+                self.phase = 'native-secure-connection'
                 self.capture('04-secure-connection', self.window('activate'))
             self.phase = 'installed-service-observation'
             observed = self.state('observe')
@@ -588,6 +692,11 @@ class Journey:
 
     def finish(self):
         cleanup = {'ok': True, 'installationAttempted': self.created_installation}
+        try:
+            if getattr(self, 'consent', None) is not None:
+                cleanup['osApproval'] = hosted_os_approval.cleanup(self.root)
+        except Exception as error:
+            cleanup.update(ok=False, osApprovalCleanupErrorType=type(error).__name__)
         try:
             # End only the exact Setup app this fixture opened.
             if self.setup_started:
@@ -667,6 +776,19 @@ class Journey:
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == 'cleanup-os-approval':
+        parser = argparse.ArgumentParser(description='Remove only this hosted trial\'s private OS approval password')
+        parser.add_argument('--output', type=Path, required=True)
+        args = parser.parse_args(sys.argv[2:])
+        root = args.output.resolve()
+        temporary = Path(os.environ['RUNNER_TEMP']).resolve()
+        require(root.is_relative_to(temporary) and root != temporary,
+                'OS approval cleanup requires this runner temporary output')
+        result = hosted_os_approval.cleanup(root)
+        evidence = root / 'evidence'; evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
+        hosted_os_approval.private_json(evidence / 'os-approval-cleanup.json', result)
+        print(json.dumps(result))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--candidate', type=Path, required=True)
     parser.add_argument('--run', type=int, required=True)
