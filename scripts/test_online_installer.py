@@ -20,7 +20,7 @@ class OnlineInstallerTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='amplifier-online-package-test-')
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.bootstrap = self.root / 'bootstrap.pyz'; self.bootstrap.write_bytes(b'synthetic canonical bootstrap')
         self.checksum = MODULE.digest(self.bootstrap)
         self.pins = {target: {'url': 'https://example.com/immutable-python.tar.gz', 'sha256': 'a' * 64,
