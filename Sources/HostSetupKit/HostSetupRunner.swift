@@ -158,6 +158,7 @@ public enum HostSetupRunner {
     public final class SetupSession: @unchecked Sendable {
         private let lock = NSLock()
         private let root: URL
+        private var operationRoot: URL
         private let support: URL?
         private let chooseFreshPort: () throws -> Int
         private let execute: (URL, [String], URL) throws -> (Int32, Data)
@@ -176,6 +177,7 @@ public enum HostSetupRunner {
              chooseFreshPort: @escaping () throws -> Int = { try FreshHostPort.choose() },
              execute: ((URL, [String], URL) throws -> (Int32, Data))? = nil) {
             self.root = destination.resolvingSymlinksInPath()
+            self.operationRoot = self.root
             self.support = support
             self.chooseFreshPort = chooseFreshPort
             self.execute = execute ?? { try run($0, $1, directory: $2) }
@@ -248,11 +250,14 @@ public enum HostSetupRunner {
             let output = try call(request, stage: stage)
             let found = try HostSetupDiscovery(data: output.1, destination: root)
             guard output.0 == 0 || !found.ok else { throw HostSetupError.invalidPackage }
+            operationRoot = URL(fileURLWithPath: found.root, isDirectory: true)
             return found
         }
         public func prepare(_ discovery: HostSetupDiscovery) throws -> HostSetupResult {
             lock.lock(); defer { lock.unlock() }
-            guard [.fresh, .script].contains(discovery.kind), discovery.operation == nil, !attemptedPreparation else {
+            guard ([.fresh, .script].contains(discovery.kind) || discovery.canRepair),
+                  discovery.root == operationRoot.path,
+                  discovery.operation == nil, !attemptedPreparation else {
                 throw HostSetupError.incomplete("Check the existing update’s progress before starting anything else.")
             }
             let (payload, stage) = try preparePayload()
@@ -271,7 +276,9 @@ public enum HostSetupRunner {
             // actual bind; a missing response must never select again or replay.
             attemptedPreparation = true
             let output = try call(request, stage: stage)
-            let result = try HostSetupResult(data: output.1, destination: root)
+            // The selection binds the requested destination; the owner resolves
+            // an existing installation to its verified root in the result.
+            let result = try HostSetupResult(data: output.1, destination: operationRoot)
             if !result.ok, result.operation == nil {
                 throw HostSetupError.incomplete(result.message ?? "Setup could not prepare the update. Your existing installation is kept.")
             }
@@ -294,10 +301,10 @@ public enum HostSetupRunner {
         }
         private func operationCall(_ action: HostSetupOperation.Action, operation: HostSetupOperation) throws -> HostSetupResult {
             lock.lock(); defer { lock.unlock() }
-            guard operation.valid, operation.root == root.path else { throw HostSetupError.invalidPackage }
+            guard operation.valid, operation.root == operationRoot.path else { throw HostSetupError.invalidPackage }
             let (_, stage) = try preparePayload()
             let output = try call(operation.request(action), stage: stage)
-            let result = try HostSetupResult(data: output.1, destination: root)
+            let result = try HostSetupResult(data: output.1, destination: operationRoot)
             guard result.operation == operation, output.0 == 0 || !result.ok else { throw HostSetupError.invalidPackage }
             return result
         }

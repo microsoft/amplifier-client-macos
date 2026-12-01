@@ -29,6 +29,15 @@ certificate fingerprint and canonical constrained-offer validation still apply.
 A completed consumer installation can be discovered outside the default
 destination; its verified root binds the launcher and certificate operation.
 Fresh and script-update operation handles remain bound to the selected destination.
+For a recognized consumer installation, explicit `canRepair` enables repair with
+the same signed payload and prepare/activate/observe/start commands. The prepare
+request retains discovery's original proposed destination and opaque selection;
+the returned actual root binds its result and every later operation. Reopening
+rediscovers an unfinished repair through the canonical service registration,
+including a custom installation location, without a native saved-root store.
+Unified verifies that the bundled version is suitable, retains the installation's
+data and connection, and owns stopping, replacement and recovery. Native discovery
+never starts repair, and an unknown operation never offers another preparation.
 An existing HTTPS origin is retained exactly, and leaf verification uses that
 hostname. This does not create a new address or permit an unqualified trust import.
 
