@@ -222,11 +222,111 @@ class WindowPrivacyTests(unittest.TestCase):
             consent = factory.return_value
             consent.inspect.side_effect = [prompt, {'present': False}]
             consent.submit.return_value = {'normalOSPromptSubmitted': True}
-            journey.approve_os_certificate()
+            with patch.object(fixture, 'trust_binding', return_value={}), \
+                    patch.object(fixture, 'trust_progress', return_value='import-child-started'), \
+                    patch.object(journey, 'window', return_value={'buttons': [{'name': 'Open Amplifier', 'enabled': True}]}), \
+                    patch.object(fixture.time, 'sleep'):
+                journey.approve_os_certificate()
         consent.submit.assert_called_once_with(prompt)
         cleanup.assert_called_once_with(journey.root)
         self.assertFalse(journey.approval_input_pending)
         self.assertTrue(journey.report['osApproval']['passwordFileRemoved'])
+
+
+class TrustObservationTests(unittest.TestCase):
+    def journey(self, *, import_at=None, prompt_at=None, recovery_at=None, succeeds=False):
+        import qualify_host_setup_ui as fixture
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.private = Path('/owned/private'); journey.root = Path('/owned/output'); journey.report = {}
+        clock = [0.0]; submitted = []
+        def patched(*args, **kwargs):
+            item = patch.object(*args, **kwargs)
+            value = item.start(); self.addCleanup(item.stop)
+            return value
+        factory = patched(approval, 'Consent')
+        consent = factory.return_value
+        consent.inspect.side_effect = lambda: {'present': prompt_at is not None and clock[0] >= prompt_at and not submitted}
+        consent.submit.side_effect = lambda prompt: submitted.append(True) or {'normalOSPromptSubmitted': True}
+        patched(approval, 'cleanup', return_value={'passwordFileRemoved': True})
+        patched(fixture, 'trust_binding', return_value={})
+        patched(fixture, 'trust_progress', side_effect=lambda binding: 'import-child-started'
+                if import_at is not None and clock[0] >= import_at else 'recorded-before-import')
+        patched(fixture.time, 'monotonic', side_effect=lambda: clock[0])
+        patched(fixture.time, 'sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        def window():
+            button = 'Open Amplifier' if succeeds and submitted else 'Enable secure connection'
+            if recovery_at is not None and clock[0] >= recovery_at: button = 'Check connection again'
+            return {'buttons': [{'name': button, 'enabled': button != 'Enable secure connection'}]}
+        patched(journey, 'window', side_effect=window)
+        return fixture, journey, consent, clock
+
+    def test_native_validation_can_precede_prompt_beyond_thirty_seconds_without_replay(self):
+        _, journey, consent, clock = self.journey(import_at=45, prompt_at=45, succeeds=True)
+        journey.approve_os_certificate()
+        consent.submit.assert_called_once()
+        self.assertGreater(clock[0], 30)
+        self.assertEqual(journey.report['osApprovalObservation']['outcome'], 'native-ready')
+        self.assertEqual([x['stage'] for x in journey.report['osApprovalObservation']['stages']],
+                         ['recorded-before-import', 'import-child-started'])
+
+    def test_native_recovery_is_terminal_without_second_enable_or_prompt(self):
+        fixture, journey, consent, clock = self.journey(recovery_at=3)
+        with self.assertRaisesRegex(fixture.QualificationFailure, 'requires recovery'):
+            journey.approve_os_certificate()
+        consent.submit.assert_not_called()
+        self.assertEqual(clock[0], 3)
+        self.assertEqual(journey.report['osApprovalObservation']['outcome'], 'native-recovery-required')
+
+    def test_busy_native_preparation_stays_unknown_at_its_bounded_deadline(self):
+        fixture, journey, consent, clock = self.journey()
+        with self.assertRaisesRegex(fixture.QualificationFailure, 'bounded observation'):
+            journey.approve_os_certificate()
+        consent.submit.assert_not_called()
+        self.assertEqual(clock[0], fixture.TRUST_PRE_IMPORT_SECONDS)
+        self.assertEqual(journey.report['osApprovalObservation']['outcome'], 'unconfirmed')
+
+    def test_recorded_import_child_has_its_own_finite_lifetime(self):
+        fixture, journey, consent, clock = self.journey(import_at=10)
+        with self.assertRaises(fixture.QualificationFailure): journey.approve_os_certificate()
+        consent.submit.assert_not_called()
+        self.assertEqual(clock[0], 10 + fixture.TRUST_IMPORT_SECONDS)
+
+    def test_matching_prompt_without_owned_import_record_receives_no_input(self):
+        fixture, journey, consent, _ = self.journey(prompt_at=0)
+        with self.assertRaises(fixture.QualificationFailure): journey.approve_os_certificate()
+        consent.submit.assert_not_called()
+
+    def test_reappeared_prompt_stays_private_and_is_not_submitted_again(self):
+        fixture, journey, consent, clock = self.journey(import_at=0, prompt_at=0)
+        consent.inspect.side_effect = lambda: {'present': clock[0] < .5 or clock[0] >= 1}
+        with self.assertRaises(fixture.QualificationFailure): journey.approve_os_certificate()
+        consent.submit.assert_called_once()
+        self.assertTrue(journey.approval_input_pending)
+        self.assertEqual(journey.report['osApprovalObservation']['outcome'], 'unconfirmed')
+
+    def test_native_record_is_bound_to_exact_installation_and_leaf_without_signaling(self):
+        import qualify_host_setup_ui as fixture
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            binding = {'root': root, 'key': 'local:/owned/installation', 'hostnames': {'localhost'},
+                       'certificateSHA256': 'a' * 64}
+            self.assertEqual(fixture.trust_progress(binding), 'not-recorded')
+            record = {'schemaVersion': 1, 'key': binding['key'], 'hostname': 'localhost',
+                      'certificateSHA256': binding['certificateSHA256'], 'settled': True}
+            (root / 'operation.json').write_text(json.dumps(record))
+            self.assertEqual(fixture.trust_progress(binding), 'recorded-before-import')
+            record['settled'] = False
+            (root / 'operation.json').write_text(json.dumps(record))
+            self.assertEqual(fixture.trust_progress(binding), 'import-admitted')
+            (root / 'active.pid').touch()
+            self.assertEqual(fixture.trust_progress(binding), 'import-admitted')
+            (root / 'active.pid').write_text('42\n')
+            with patch.object(os, 'kill') as signal:
+                self.assertEqual(fixture.trust_progress(binding), 'import-child-started')
+            signal.assert_not_called()
+            record['certificateSHA256'] = 'b' * 64
+            (root / 'operation.json').write_text(json.dumps(record))
+            with self.assertRaises(fixture.QualificationFailure): fixture.trust_progress(binding)
 
 
 @unittest.skipUnless(shutil.which('node'), 'Node checks actual password JXA control flow')
