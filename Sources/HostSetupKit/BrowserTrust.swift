@@ -17,13 +17,26 @@ enum BrowserTrust {
     }
 
     static func userSettings(_ certificate: SecCertificate) throws -> [[String: Any]]? {
+        try settings(certificate, domain: .user)
+    }
+
+    static func settings(_ certificate: SecCertificate, domain: SecTrustSettingsDomain) throws -> [[String: Any]]? {
         var settings: CFArray?
-        let status = SecTrustSettingsCopyTrustSettings(certificate, .user, &settings)
+        let status = SecTrustSettingsCopyTrustSettings(certificate, domain, &settings)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let rows = settings as? [[String: Any]] else {
             throw HostSetupError.trustCheckRequired("macOS could not check this connection's browser trust. Check again before trying another request.")
         }
         return rows
+    }
+
+    static func browserSettings(_ certificate: SecCertificate) throws -> [[String: Any]]? {
+        // Installer can write the approved machine-wide rule. A rule in either
+        // domain is only a candidate: effective leaf/hostname verification below
+        // still honors a user's overriding denial or other trust restriction.
+        let user = try userSettings(certificate) ?? []
+        let admin = try settings(certificate, domain: .admin) ?? []
+        return user + admin
     }
 
     static func compatibleSSLRule(_ row: [String: Any]) -> Bool {
@@ -48,7 +61,7 @@ enum BrowserTrust {
     }
 
     static func ready(root: Data, leaf: URL, hostname: String,
-                      settings: (SecCertificate) throws -> [[String: Any]]? = userSettings,
+                      settings: (SecCertificate) throws -> [[String: Any]]? = browserSettings,
                       verifyLeaf: (URL, String) throws -> Bool) throws -> Bool {
         let exactRoot = try certificate(root)
         guard let rows = try settings(exactRoot), rows.contains(where: compatibleSSLRule) else { return false }

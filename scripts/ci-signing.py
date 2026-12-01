@@ -32,6 +32,10 @@ if sys.argv[1:] == ['cleanup']:
 
 required = ['AMPLIFIER_CERTIFICATE_P12', 'AMPLIFIER_CERTIFICATE_PASSWORD', 'AMPLIFIER_SIGNING_IDENTITY',
             'AMPLIFIER_NOTARY_KEY_P8', 'AMPLIFIER_NOTARY_KEY_ID', 'AMPLIFIER_NOTARY_ISSUER_ID']
+installer_inputs = ['AMPLIFIER_INSTALLER_CERTIFICATE_P12', 'AMPLIFIER_INSTALLER_CERTIFICATE_PASSWORD',
+                    'AMPLIFIER_INSTALLER_SIGNING_IDENTITY']
+if any(os.environ.get(name) for name in installer_inputs):
+    required += installer_inputs
 if any(not os.environ.get(name) for name in required):
     raise SystemExit('Signed releases are enabled but required signing/notarization secrets are missing.')
 if root.exists():
@@ -43,6 +47,7 @@ keychain = str(root / 'release.keychain-db')
 password = secrets.token_urlsafe(48)
 p12 = root / 'certificate.p12'
 p12.write_bytes(base64.b64decode(os.environ['AMPLIFIER_CERTIFICATE_P12'], validate=True)); p12.chmod(0o600)
+installer_p12 = root / 'installer-certificate.p12'
 key = root / 'notary.p8'
 key.write_text(os.environ['AMPLIFIER_NOTARY_KEY_P8']); key.chmod(0o600)
 try:
@@ -50,11 +55,16 @@ try:
     run('security', 'set-keychain-settings', '-lut', '21600', keychain)
     run('security', 'unlock-keychain', '-p', password, keychain)
     run('security', 'import', str(p12), '-k', keychain, '-P', os.environ['AMPLIFIER_CERTIFICATE_PASSWORD'], '-T', '/usr/bin/codesign')
+    if os.environ.get('AMPLIFIER_INSTALLER_CERTIFICATE_P12'):
+        installer_p12.write_bytes(base64.b64decode(os.environ['AMPLIFIER_INSTALLER_CERTIFICATE_P12'], validate=True))
+        installer_p12.chmod(0o600)
+        run('security', 'import', str(installer_p12), '-k', keychain,
+            '-P', os.environ['AMPLIFIER_INSTALLER_CERTIFICATE_PASSWORD'], '-T', '/usr/bin/productbuild', '-T', '/usr/bin/productsign')
     run('security', 'set-key-partition-list', '-S', 'apple-tool:,apple:,codesign:', '-s', '-k', password, keychain)
     run('security', 'list-keychains', '-d', 'user', '-s', keychain, *previous)
     run('xcrun', 'notarytool', 'store-credentials', 'tempo-release', '--keychain', keychain,
         '--key', str(key), '--key-id', os.environ['AMPLIFIER_NOTARY_KEY_ID'], '--issuer', os.environ['AMPLIFIER_NOTARY_ISSUER_ID'])
 finally:
-    p12.unlink(missing_ok=True); key.unlink(missing_ok=True)
+    p12.unlink(missing_ok=True); installer_p12.unlink(missing_ok=True); key.unlink(missing_ok=True)
 with open(os.environ['GITHUB_ENV'], 'a') as output:
     output.write('AMPLIFIER_SIGNING_KEYCHAIN=' + keychain + '\nAMPLIFIER_NOTARY_PROFILE=tempo-release\nAMPLIFIER_REQUIRE_NOTARIZATION=1\n')

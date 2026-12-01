@@ -59,6 +59,12 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
    an uncertain setup outcome never authorizes choosing another port and retrying.
    A complete download stays complete across client updates; the independently
    installed host retains its own update authority.
+   A standard online package may obtain that complete payload through Unified's
+   public channel owner. Recommended is the new-install default; repair preserves
+   the saved channel and update preferences unless explicitly changed. Installer
+   may establish machine-wide SSL trust only for the exact validated, constrained
+   installation CA under administrator approval. User data, private keys and
+   service ownership remain with the confirmed intended account.
    Broken: an unverified update installs, a client update replaces an existing
    host, or a full download requires a package-manager command for first chat.
    Affected: recipients and host operators.
@@ -107,3 +113,7 @@ This is client-owned behavior using unchanged shared CS1/4/5 and DC6 semantics.
 Unified host installer. The native app owns setup presentation; Unified retains
 lifecycle and update authority. Native distribution, certificate and offline
 first-chat qualification remain required before release claims.
+
+2026-12-01: MR4 permits the approved lightweight online package and machine-wide
+local certificate trust. Shared delivery selection and lifecycle ownership stay
+in Unified. Native Installer, trust and browser qualification remain required.

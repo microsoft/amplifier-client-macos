@@ -1,5 +1,19 @@
 # Contract and host compatibility record
 
+## Standard online package candidate (2026-12-01)
+
+The standard package consumes Unified's canonical bootstrap and public
+Experimental/Preview/Recommended channels, preserving the saved choice when
+omitted. It uses `--yes --repair --no-open --json --result-file` and the existing
+setup result, including `network.caCertificate` and DER `caFingerprint`. The
+exact accepted shared revision and bootstrap digest remain required build
+inputs; no paired release is claimed here. Machine-wide trust is a deliberate
+MR4 extension under Installer approval, with unchanged user-owned lifecycle,
+data and private-key boundaries. Existing effective user/admin SSL trust is
+reused and retained origins are not rewritten. Source and packaging tests do
+not establish the [native qualification](online-installation.md) or signing
+credentials needed to distribute the package.
+
 ## Existing consumer repair candidate (2026-12-01)
 
 The native repair action consumes Unified's canonical `canRepair` discovery

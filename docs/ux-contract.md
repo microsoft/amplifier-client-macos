@@ -168,6 +168,13 @@ Quit remains a real quit; this is not a keep-alive service or crash restart loop
 
 ## Connection approval and updates
 
+The standard online package uses Apple Installer and one account-confirmation
+step before setup. Recommended is the new-install default; the ordinary repair
+choice preserves an installed channel and manual update preferences. Name the
+machine-wide local-certificate scope before approval. User data, private keys
+and sign-in startup belong to the confirmed account. A waiting or unconfirmed
+result offers inspection, never an automatic repeated setup or trust operation.
+
 The primary connection action opens browser approval for the entered host and
 shows the comparison code in Tempo. The user signs into that host and explicitly
 approves restricted chat access. Store only the issued credential in Keychain;

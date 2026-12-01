@@ -1,0 +1,87 @@
+# Online Mac package
+
+This implements the approved [MR4](../contracts/mac-connection-release.v1.md)
+direction. It is a source candidate until the exact signed package passes
+native Installer, trust and browser checks. Existing complete-download and
+Sparkle distribution remain separate.
+
+The package uses Apple's ordinary Installer with administrator approval. It
+confirms which signed-in account will own Amplifier, then offers the shared
+Recommended, Preview and Experimental choices. Its default keeps an installed
+choice or uses Recommended for a new installation. Setup and repair preserve
+update preferences, chats, private keys and the sign-in service.
+
+## Ownership and recovery
+
+`PackageInstaller` treats the active GUI account as a candidate until the user
+confirms it. Root retains the exact UID/name/home and invalidates an attempt on
+any observed console-session change. The signed user process runs in that
+account's GUI bootstrap context with a cleared environment. Downloads, Python,
+Unified setup and browser entry run as that user. No launch daemon, root Python,
+copied chats, private-key transport, second updater or preference write is added.
+
+`OnlineBootstrap` runs the exact canonical `amplifier-unified-bootstrap.pyz` with
+`--yes --repair --no-open --json --result-file` in an owned attempt directory.
+The fresh exclusive result file is never reused. Only an explicit channel choice
+is sent; Unified owns saved-channel/default selection, public recipes, runtime
+composition, discovery, adoption, repair and readiness. Results use the existing
+`HostSetupResult` decoder. Waiting/unknown results do not trigger activation
+again. A timeout keeps files that an owner may still be using.
+
+The result's `caCertificate` and DER `caFingerprint` bind public certificate
+bytes in the user process. Existing effective user/admin SSL trust is reused
+read-only, including old HTTPS identities which cannot satisfy new-import
+constraints. Retained origins are not rewritten, and explicit loopback HTTP
+causes no trust action. An untrusted unconstrained legacy CA is left unchanged
+for recovery through the existing connection owner; the installer never rotates
+its keys to make the trust step pass.
+
+Only public material crosses to root. The privileged importer independently
+validates the CA's critical constraints, exact four local names, path-length
+zero, key usage, self-signature, dates and actual server chain. It writes a
+root-owned intent receipt before adding SSL-only admin trust in the System
+keychain. No hostname policy string or broad CA is accepted. The user's actual
+effective leaf/hostname check must pass before browser entry. It does not prove
+that a particular installed browser accepts the connection.
+
+Receipts use a descriptor lock, no-follow opens, owner/mode/link checks and
+durable replacement below the package's root-owned directory. Recovery checks
+actual trust first. Missing trust after an uncertain attempt is attention-only;
+it is never an automatic retry. Explicit administrative `remove-trust
+INSTALLATION_ID` removes only the receipt's exact unchanged admin rule and only
+deletes the keychain entry if this installer added it. It never searches by
+certificate name or removes user trust, private keys or an installation. Removal
+evidence remains. The installed bootstrap stays for repair, but no privileged
+process remains after Installer exits.
+
+## Build and qualification
+
+`scripts/package-online-installer.py` requires a clean exact Unified checkout,
+its canonical pyz and digest, and exact native source. It imports the canonical
+`scripts/package_consumer_bootstrap.py` to validate the pyz inventory and select
+both Mac entries from `packaging/consumer/python/lock.json`. All original notices
+are hash-checked and included. It owns no dependency lock or application version.
+
+The builder signs a universal app with Developer ID Application, creates a
+standard package with `pkgbuild`/`productbuild` and a matching-team Developer ID
+Installer identity, notarizes, staples and assesses the package.
+`ONLINE-INSTALLER.json` binds source, original input/asset hashes and Apple
+submission identity. Its interaction and public-release fields remain false;
+building is not qualification or publication.
+
+The disposable signing-keychain owner accepts the optional complete set
+`AMPLIFIER_INSTALLER_CERTIFICATE_P12`, `AMPLIFIER_INSTALLER_CERTIFICATE_PASSWORD`
+and `AMPLIFIER_INSTALLER_SIGNING_IDENTITY`. These supplement the existing
+Application identity. Missing credentials fail without an unsigned fallback.
+Private certificate/notary inputs are removed in `finally`; the existing
+always-cleanup step removes the temporary keychain. Never print secret values.
+
+Source tests validate synthetic certificate chains, account/command boundaries,
+packaging and signing inputs without importing trust. Disposable native
+qualification must still cover fresh setup and browser/model entry, repair with
+unchanged chats/keys/channel/manual update preference, HTTPS/HTTP retention,
+account switching/cancellation, interrupted-operation observation, and exact
+trust cleanup. ARM64 and Intel execution, actual Installer interaction,
+Developer ID Installer signing, notarization and browser trust are separate
+results. A universal compile or an unsigned package-tool smoke proves none of
+those consumer journeys. No kept Mac is modified to prepare this candidate.

@@ -1,0 +1,138 @@
+#if os(macOS)
+import AppKit
+import Foundation
+import PackageInstallerKit
+import Darwin
+
+private let installedBundle = "/Library/Application Support/Amplifier Installer/Amplifier Installer.app"
+private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Trust")
+
+@MainActor private func alert(_ title: String, _ message: String) {
+    _ = NSApplication.shared
+    let alert = NSAlert(); alert.messageText = title; alert.informativeText = message
+    alert.addButton(withTitle: "OK"); NSApp.activate(ignoringOtherApps: true); alert.runModal()
+}
+
+@MainActor private func userInstall(channel requested: ReleaseChannel?) throws {
+    let account = try PackageAccount.current()
+    let application = NSApplication.shared; application.setActivationPolicy(.regular)
+    let confirmation = NSAlert()
+    confirmation.messageText = "Set up Amplifier for \(account.name)"
+    confirmation.informativeText = "Set up or repair Amplifier for this signed-in account. Your chats, settings and update preferences stay in place. Installer will allow this installation's local secure connection for all users of this Mac."
+    confirmation.addButton(withTitle: "Continue"); confirmation.addButton(withTitle: "Cancel")
+    let channels = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 360, height: 28))
+    channels.addItems(withTitles: ["Keep current choice (Recommended for a new install)", "Recommended", "Preview", "Experimental"])
+    channels.setAccessibilityLabel("Release channel")
+    if let requested { channels.selectItem(at: ReleaseChannel.allCases.firstIndex(of: requested)! + 1) }
+    confirmation.accessoryView = channels; application.activate(ignoringOtherApps: true)
+    guard confirmation.runModal() == .alertFirstButtonReturn else {
+        throw PackageFailure.refused("Installation was cancelled before setup began.")
+    }
+    let channel = channels.indexOfSelectedItem == 0 ? nil : ReleaseChannel.allCases[channels.indexOfSelectedItem - 1]
+    guard try PackageAccount.current() == account, let resources = Bundle.main.resourceURL else {
+        throw PackageFailure.refused("The signed-in account changed before setup began.")
+    }
+    let report = try OnlineBootstrap.install(resources: resources, channel: channel, account: account)
+    try PackageProcess.send(report, to: .standardOutput)
+    let reply = try JSONDecoder().decode(TrustReply.self, from: PackageProcess.readLine(.standardInput, maximum: 8192))
+    guard reply.ok, report.ok else { throw PackageFailure.refused(reply.message) }
+    guard try PackageAccount.current() == account else { throw PackageFailure.refused("The account changed. Open Amplifier normally in the intended account.") }
+    if let trust = report.trust, try !MachineTrust.verifyInstalled(trust) {
+        throw PackageFailure.refused("Amplifier is installed, but this account's secure connection has not been confirmed. The existing installation and trust receipt are kept.")
+    }
+    if report.ready, let launcher = report.launcher {
+        let finish = NSAlert(); finish.messageText = "Amplifier is ready"
+        finish.informativeText = "Open Amplifier in your browser. Your existing chats are in the same place."
+        finish.addButton(withTitle: "Open Amplifier"); finish.addButton(withTitle: "Done")
+        if finish.runModal() == .alertFirstButtonReturn {
+            // The normal installed launcher alone owns browser sign-in.
+            let process = Process(); process.executableURL = URL(fileURLWithPath: launcher); process.arguments = ["open"]
+            process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+            try process.run()
+        }
+    } else { alert("Amplifier is installed", report.message) }
+}
+
+private func privilegedInstall(channel: ReleaseChannel?) throws {
+    guard geteuid() == 0, Bundle.main.bundleURL.path == installedBundle else {
+        throw PackageFailure.refused("Open the signed Amplifier package with Apple Installer.")
+    }
+    let fence = try AccountFence()
+    let executable = installedBundle + "/Contents/MacOS/AmplifierPackageInstaller"
+    let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    process.arguments = fence.account.command(executable: executable, channel: channel)
+    process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+    let output = Pipe(), input = Pipe()
+    process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
+    try fence.check(); try process.run()
+    try output.fileHandleForWriting.close(); try input.fileHandleForReading.close()
+    defer { try? input.fileHandleForWriting.close(); try? output.fileHandleForReading.close() }
+    // This is a direct child created for this Installer attempt, not a recovered
+    // PID. Timeouts preserve the user owner's result; they never signal a host.
+    let received = DispatchSemaphore(value: 0)
+    final class ReplyBox: @unchecked Sendable { var result: Result<Data, Error>? }
+    let box = ReplyBox()
+    DispatchQueue.global().async {
+        box.result = Result { try PackageProcess.readLine(output.fileHandleForReading) }; received.signal()
+    }
+    guard received.wait(timeout: .now() + 2100) == .success, let result = box.result else {
+        throw PackageFailure.refused("Setup has not confirmed completion. Its existing operation is kept; inspect it before another attempt.")
+    }
+    do {
+        let report = try JSONDecoder().decode(UserInstallReport.self, from: result.get())
+        guard report.schemaVersion == 1, report.account == fence.account else {
+            throw PackageFailure.refused("Setup returned a result for another account. No trust change was made.")
+        }
+        try fence.check()
+        guard report.ok else { throw PackageFailure.refused(report.message) }
+        if let trust = report.trust {
+            guard report.ready else { throw PackageFailure.refused("Setup has not confirmed that Amplifier is ready.") }
+            try MachineTrust.install(trust, account: fence.account, directory: trustDirectory)
+        }
+        try PackageProcess.send(TrustReply(ok: true, message: report.message), to: input.fileHandleForWriting)
+    } catch {
+        try? PackageProcess.send(TrustReply(ok: false, message: error.localizedDescription), to: input.fileHandleForWriting)
+        throw error
+    }
+    // Keep Installer's outcome coupled to the user's actual leaf verification.
+    let ended = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in ended.signal() }
+    if process.isRunning, ended.wait(timeout: .now() + 900) != .success {
+        throw PackageFailure.refused("The user has not confirmed the final result. Open Amplifier normally to inspect it.")
+    }
+    guard process.terminationStatus == 0 else { throw PackageFailure.refused("Amplifier's final connection check was not confirmed.") }
+}
+
+@MainActor private func main() throws {
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    if arguments.count == 2, arguments[0] == "remove-trust" {
+        guard geteuid() == 0, Bundle.main.bundleURL.path == installedBundle else {
+            throw PackageFailure.refused("Administrative cleanup must use the installed signed helper.")
+        }
+        let fence = try AccountFence(); try fence.check()
+        try MachineTrust.remove(installationID: arguments[1], account: fence.account, directory: trustDirectory)
+        exit(0)
+    }
+    let channel: ReleaseChannel?
+    if arguments.count == 3, arguments[1] == "--channel", let selected = ReleaseChannel(rawValue: arguments[2]) { channel = selected }
+    else if arguments.count == 1 { channel = nil }
+    else { throw PackageFailure.refused("Open the signed Amplifier package with Apple Installer.") }
+    switch arguments.first {
+    case "install": try privilegedInstall(channel: channel)
+    case "user-install": try userInstall(channel: channel)
+    default: throw PackageFailure.refused("Unknown Installer action.")
+    }
+}
+MainActor.assumeIsolated {
+    do { try main() }
+    catch {
+        if getuid() != 0 { alert("Setup needs attention", error.localizedDescription) }
+        // Only a bounded public explanation reaches Installer's log.
+        fputs(error.localizedDescription + "\n", stderr)
+        exit(1)
+    }
+}
+#else
+import Foundation
+fatalError("Apple Installer requires macOS.")
+#endif

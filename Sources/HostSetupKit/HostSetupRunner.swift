@@ -326,6 +326,18 @@ public enum HostSetupRunner {
             }
         }
     }
+    /// The online package shares this read-only policy for retained HTTPS.
+    /// A failed check never authorizes an import or changes a saved origin.
+    public static func existingBrowserTrust(root: Data, leaf: Data, hostname: String) throws -> Bool {
+        let files = FileManager.default
+        let stage = files.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-Trust-Check-" + UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { if !files.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) { try? files.removeItem(at: stage) } }
+        let certificate = stage.appendingPathComponent("leaf.pem")
+        try privateWrite(leaf, to: certificate)
+        return try BrowserTrust.ready(root: root, leaf: certificate, hostname: hostname, verifyLeaf: verifyBrowserCertificate)
+    }
     struct LocalBrowserMaterial {
         let installationRoot: String
         let home: URL
