@@ -383,9 +383,19 @@ computer switching, native dialogs/files/zoom, default-browser handoff and
 fresh-user-only hidden Tempo. Existing registry, restricted grants, journal and
 notification authority remain unchanged.
 
-Qualification pending: hosted Swift tests and native universal compilation,
-actual signed host login and workspace interaction, managed-local lifecycle
-on a real installed host, new online package composition, public delivery and kept-device adoption.
+Development qualification at `8f92e0a951aaa443e236f5d511c58dc55ff5cf44`,
+[native run 46932667686](https://github.com/microsoft/amplifier-client-macos/actions/runs/46932667686):
+191 Swift cases passed, including actual WebKit cookie isolation and draft
+preservation when switching computers within the same window. The native
+surface checks, universal ARM64/Intel app and Installer compilation, package-tool
+smoke and artifact transfer passed. Release tooling ran 147 cases with one
+existing skip. The earlier `46931973193` failure remains recorded: the lifecycle
+adapter rejected the same canonical path when represented as a directory URL;
+the corrected comparison and explicit regression passed in the final run.
+
+Qualification pending: signed host login and workspace interaction,
+managed-local lifecycle on a real installed host, new online package composition,
+public delivery and kept-device adoption.
 WebKit display capture and external-provider authentication may require the
 browser. No private APIs or cross-browser session transfer are promised.
 
