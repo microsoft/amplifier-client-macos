@@ -21,6 +21,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -182,6 +183,36 @@ class Journey:
             time.sleep(1)
         raise TimeoutError('The original Installer operation has not reached its expected confirmation')
 
+    def browser(self, origin):
+        status = {'timedOut': False, 'exitCode': None}
+        self.report['browserCommand'] = status
+        # Chrome descendants may inherit its output descriptors. Private regular
+        # files let subprocess.run wait for this exact process, without also
+        # waiting for descendant-held pipes to reach EOF. Keep the same timeout
+        # and require the process's successful exit before accepting its DOM.
+        with (tempfile.TemporaryFile(dir=self.private) as output,
+              tempfile.TemporaryFile(dir=self.private) as errors):
+            try:
+                result = subprocess.run([str(CHROME), '--headless=new', '--no-first-run',
+                    '--no-default-browser-check', '--user-data-dir=' + str(self.private / 'chrome'),
+                    '--virtual-time-budget=10000', '--screenshot=' + str(self.output / 'signin.png'),
+                    '--dump-dom', origin], stdout=output, stderr=errors, timeout=60)
+                status['exitCode'] = result.returncode
+            except subprocess.TimeoutExpired:
+                status['timedOut'] = True
+                raise
+            finally:
+                status['stdoutBytesObserved'] = os.fstat(output.fileno()).st_size
+                status['stderrBytesObserved'] = os.fstat(errors.fileno()).st_size
+            require(result.returncode == 0, 'The clean browser process did not exit successfully')
+            require(status['stdoutBytesObserved'] <= 2 * 1024 * 1024,
+                    'The clean browser DOM exceeded the bounded fixture output')
+            # Do not move the shared descriptor offset while a descendant might
+            # still hold it. Raw streams never leave this private temporary file.
+            dom = os.pread(output.fileno(), status['stdoutBytesObserved'], 0).decode('utf-8')
+        check_browser(dom)
+        return dom
+
     def state(self, operation, **extra):
         request = {'schemaVersion': 1, 'operation': operation, 'case': 'online-fresh',
             'privateDirectory': str(self.private), 'installationRoot': str(self.root),
@@ -260,13 +291,10 @@ class Journey:
         network = json.loads(common.owned_file(self.root / 'app/config/consumer-network.json'))
         port = network.get('port'); require(type(port) is int and 1 <= port <= 65535, 'Invalid installed port')
         origin = 'https://localhost:' + str(port)
-        browser = self.run([CHROME, '--headless=new', '--no-first-run', '--no-default-browser-check',
-            '--user-data-dir=' + str(self.private / 'chrome'), '--virtual-time-budget=10000',
-            '--screenshot=' + str(self.output / 'signin.png'), '--dump-dom', origin], timeout=60)
-        check_browser(browser.stdout)
+        dom = self.browser(origin)
         self.report['browser'] = {'normalTLS': True, 'cleanProfile': True, 'signInPage': True,
             'authenticated': False, 'mode': 'installed Chrome headless', 'origin': origin,
-            'domSHA256': hashlib.sha256(browser.stdout.encode()).hexdigest()}
+            'domSHA256': hashlib.sha256(dom.encode()).hexdigest()}
         self.phase = 'real-installed-model'
         with open(self.connection, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as output:
             json.dump(common.connection_input(key, 'gpt-6.2-sol', 'https://api.openai.com/v1'), output)
