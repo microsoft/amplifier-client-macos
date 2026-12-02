@@ -325,7 +325,7 @@ def main():
             '--scripts', scripts, '--component-plist', components, temporary / 'component.pkg')
         (temporary / 'Distribution.xml').write_bytes(distribution(info['CFBundleShortVersionString']))
         resources = temporary / 'resources'; resources.mkdir()
-        (resources / 'welcome.html').write_text('<html><body><h1>Amplifier</h1><p>Set up or repair Amplifier for the signed-in account. Chats, settings, private keys and the sign-in service remain with that account.</p><p>Internet access is required. Recommended is the default for a new installation; repair keeps the existing channel and update preferences unless you choose otherwise.</p><p>Administrator approval allows this installation’s constrained local certificate for all users of this Mac. Confirm the intended account before setup.</p></body></html>')
+        (resources / 'welcome.html').write_text('<html><head><meta charset="utf-8"></head><body><h1>Amplifier</h1><p>Set up or repair Amplifier for the signed-in account. Chats, settings, private keys and the sign-in service remain with that account.</p><p>Internet access is required. Recommended is the default for a new installation; repair keeps the existing channel and update preferences unless you choose otherwise.</p><p>Administrator approval allows this installation’s constrained local certificate for all users of this Mac. Confirm the intended account before setup.</p></body></html>', encoding='utf-8')
         run('productbuild', '--distribution', temporary / 'Distribution.xml', '--resources', resources,
             '--package-path', temporary, '--sign', installer, package)
         run('pkgutil', '--check-signature', package)
