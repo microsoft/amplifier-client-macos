@@ -15,14 +15,31 @@ MainActor.assumeIsolated {
     precondition(application.activationPolicy() == .regular)
     precondition(PackageApplication.shared === application)
 
-    let deadline = Date(timeIntervalSinceNow: 2)
-    while launchNotifications == 0 && Date() < deadline {
-        RunLoop.current.run(until: min(deadline, Date(timeIntervalSinceNow: 0.01)))
+    func modalEntry(waitForLaunch: Bool) {
+        let alert = NSAlert()
+        alert.messageText = "Amplifier installer launch check"
+        alert.addButton(withTitle: "Cancel")
+        let deadline = Date(timeIntervalSinceNow: waitForLaunch ? 2 : 0.05)
+        let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                if (waitForLaunch && launchNotifications != 0) || Date() >= deadline {
+                    precondition(application.modalWindow === alert.window)
+                    application.abortModal()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        defer { timer.invalidate(); alert.window.orderOut(nil) }
+        precondition(alert.runModal() == .abort,
+                     "The owned modal check must end through its bounded cancellation")
     }
+    // Match the Installer's actual entry. A Foundation-only RunLoop does not
+    // dispatch AppKit's application events like NSAlert's modal event loop.
+    modalEntry(waitForLaunch: true)
     precondition(launchNotifications == 1,
-                 "Package modal entry must complete AppKit launch exactly once")
+                 "Package modal entry must complete AppKit launch exactly once; observed \(launchNotifications)")
     precondition(PackageApplication.shared === application)
-    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+    modalEntry(waitForLaunch: false)
     precondition(launchNotifications == 1,
                  "Another package alert must reuse the completed application launch")
     print("PASS: package modal entry completes AppKit launch once and reuses the application")
