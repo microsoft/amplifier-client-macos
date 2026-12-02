@@ -80,7 +80,20 @@ enum WorkspaceChromeMessage {
         return regions.contains(where: { $0.contains(local) }) ? self : nil
     }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 { performDoubleClick() }
+        else { window?.performDrag(with: event) }
+    }
+    func performDoubleClick(defaults: UserDefaults = .standard) {
+        // Honor the system titlebar preference using ordinary AppKit actions.
+        switch defaults.string(forKey: "AppleActionOnDoubleClick") {
+        case "None": break
+        case "Minimize": window?.performMiniaturize(nil)
+        case nil where defaults.bool(forKey: "AppleMiniaturizeOnDoubleClick"):
+            window?.performMiniaturize(nil)
+        default: window?.performZoom(nil)
+        }
+    }
 }
 
 @MainActor final class WorkspaceChrome: NSObject, WKScriptMessageHandler {
@@ -201,10 +214,10 @@ enum WorkspaceChromeMessage {
         guard (port == 0 ? (page.destination.url.scheme == "https" ? 443 : 80) : port)
             == (page.destination.url.port ?? (page.destination.url.scheme == "https" ? 443 : 80)) else { return }
         guard let payload = envelope["payload"] as? [String: Any],
-              let receivedRevision = WorkspaceChromeRect.number(payload["revision"]) else { owner.fallbackChrome(); return }
+              let receivedRevision = WorkspaceChromeRect.number(payload["revision"]) else { invalidate(); return }
         // A layout already in flight during a resize is obsolete, not a new intent.
         guard receivedRevision == Double(revision) else { return }
-        guard let command = WorkspaceChromeMessage.read(payload, geometry: geometry) else { owner.fallbackChrome(); return }
+        guard let command = WorkspaceChromeMessage.read(payload, geometry: geometry) else { invalidate(); return }
         switch command {
         case .layout(let rectangles, let background): owner.integrateChrome(regions: rectangles, background: background)
         case .computers(let anchor): owner.showComputers(anchor: anchor)

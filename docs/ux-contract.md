@@ -229,7 +229,9 @@ use Add for a different origin. Rename changes its local label without reapprova
 Selecting a saved service chooses which computer to manage; it does not change
 the default. **Make Default** explicitly chooses the starting computer for generic
 Open Amplifier and new composers. New Window retains the front window's computer;
-existing drafts and pending replies retain their destination.
+existing drafts and pending replies retain their destination. Adding or editing
+a connection preserves the existing default. The first connection supplies one
+when none exists.
 
 The menu lists every service with its own status. Your chats groups by service,
 and multi-service notice details and desktop notifications include the service

@@ -482,7 +482,7 @@ enum Keychain {
         menu.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
         item.button?.title = ""; menuAttention.isHidden = unread == 0; item.button?.toolTip = detail
-        let services = menu.addItem(withTitle: "Services", action: nil, keyEquivalent: "")
+        let services = menu.addItem(withTitle: "Default Computer", action: nil, keyEquivalent: "")
         let serviceMenu = NSMenu(); serviceMenu.autoenablesItems = false
         for state in orderedConnections {
             let row = serviceMenu.addItem(withTitle: serviceTitle(state) + " · " + state.status + (state.dismissalStatus.map { " · " + $0 } ?? ""), action: #selector(selectService(_:)), keyEquivalent: "")

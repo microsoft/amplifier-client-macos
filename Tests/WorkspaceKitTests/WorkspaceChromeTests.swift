@@ -68,6 +68,27 @@ import ClientCore
         XCTAssertNil(overlay.hitTest(parent.convert(NSPoint(x: 350, y: 200), from: overlay)))
     }
 
+    func testTitlebarDoubleClickUsesNativeActionsAndSystemChoice() {
+        _ = NSApplication.shared
+        let name = "workspace-titlebar-tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let window = TitlebarActionWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let overlay = WorkspaceDragView(frame: window.contentView!.bounds)
+        window.contentView!.addSubview(overlay); defer { window.close() }
+        defaults.set("Maximize", forKey: "AppleActionOnDoubleClick")
+        overlay.performDoubleClick(defaults: defaults)
+        XCTAssertEqual(window.zoomActions, 1); XCTAssertEqual(window.minimizeActions, 0)
+        defaults.set("Minimize", forKey: "AppleActionOnDoubleClick")
+        overlay.performDoubleClick(defaults: defaults)
+        XCTAssertEqual(window.zoomActions, 1); XCTAssertEqual(window.minimizeActions, 1)
+        defaults.set("None", forKey: "AppleActionOnDoubleClick")
+        overlay.performDoubleClick(defaults: defaults)
+        XCTAssertEqual(window.zoomActions, 1); XCTAssertEqual(window.minimizeActions, 1)
+    }
+
     func testActualWebKitHandshakeBindingFallbackAndZoom() async throws {
         _ = NSApplication.shared
         let server = try PresentationServer(); defer { server.stop() }
@@ -108,7 +129,7 @@ import ClientCore
         _ = try await page.evaluateJavaScript("amplifierWindow.postMessage({version:1,type:'layout',revision:\(revision),viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:'#FF0000'})")
         XCTAssertTrue(controller.chromeIntegrated, "Obsolete layouts are ignored after zoom")
         _ = try await page.evaluateJavaScript("amplifierWindow.postMessage({version:1,type:'execute',revision:amplifierWindow.getState().revision})")
-        try await eventually { !controller.chromeIntegrated }
+        try await eventually { !controller.chromeIntegrated && (try await self.state(page)) == nil }
         let draft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
         XCTAssertEqual(draft, "keep this draft")
         XCTAssertEqual(controller.window?.titleVisibility, .visible)
@@ -147,6 +168,12 @@ import ClientCore
         XCTFail("The bounded native presentation condition did not settle")
         throw NSError(domain: "WorkspaceChromeTests", code: 1)
     }
+}
+
+@MainActor private final class TitlebarActionWindow: NSWindow {
+    var zoomActions = 0, minimizeActions = 0
+    override func performZoom(_ sender: Any?) { zoomActions += 1 }
+    override func performMiniaturize(_ sender: Any?) { minimizeActions += 1 }
 }
 
 /// A loopback-only synthetic page exercises WebKit's real frame/content-world

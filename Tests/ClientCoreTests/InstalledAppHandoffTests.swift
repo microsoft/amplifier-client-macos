@@ -69,6 +69,7 @@ final class InstalledAppHandoffTests: XCTestCase {
         local.workspaceProfileID = UUID().uuidString
         registry.replace(local)
         let remote = try registry.registerWorkspace(address: "https://computer.example", name: "Remote")
+        registry.preferredID = remote.id
         let saved = try registry.adoptInstalled(input.installation)
         XCTAssertEqual(saved.id, local.id); XCTAssertEqual(saved.name, "My workspace")
         XCTAssertTrue(saved.paused); XCTAssertEqual(saved.workspaceOnly, local.workspaceOnly)

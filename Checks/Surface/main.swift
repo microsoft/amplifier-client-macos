@@ -610,6 +610,8 @@ MainActor.assumeIsolated {
     var catalog = ServiceRegistry()
     let office = try! catalog.register(address: "https://office.example", name: "Office", reapproved: false)
     let lab = try! catalog.register(address: "http://localhost:8941", name: "Local", reapproved: false)
+    precondition(catalog.preferredID == office.id, "Adding a computer must preserve the existing default")
+    catalog.preferredID = lab.id
     var managed: SettingsWindow!
     var changedIDs: [String] = []
     @MainActor func refreshServices() { managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [office.id: "Ready", lab.id: "Unavailable"]) }
@@ -655,9 +657,11 @@ MainActor.assumeIsolated {
     serviceButtons.first { $0.title == "Use an access token…" }!.performClick(nil)
     serviceButtons.first { $0.title == "Connect" }!.performClick(nil)
     precondition(catalog.services.count == 3 && servicePicker.indexOfSelectedItem == 2 && !addressField.isEnabled)
+    precondition(catalog.preferredID == office.id, "Adding through Settings must not change the default")
     precondition(catalog.services[0].id == office.id && catalog.services[1].id == lab.id)
     nameField.stringValue = "Renamed"; serviceButtons.first { $0.title == "Rename" }!.performClick(nil)
     precondition(catalog.services[2].name == "Renamed" && catalog.services[2].address == "https://third.example")
+    precondition(catalog.preferredID == office.id, "Renaming must not change the default")
     let multiComposer = TempoComposer(chats: [("a", "Office · New chat"), ("b", "Local · New chat")], anchor: window.frame, includesDefaultNewChat: false)
     multiComposer.target.selectItem(at: 1); multiComposer.editor.string = "Unsent draft"
     multiComposer.updateChoices([("a", "Office · New chat"), ("c", "Third · New chat")])

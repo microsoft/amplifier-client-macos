@@ -79,7 +79,7 @@ public struct ServiceRegistry: Codable, Equatable {
             service.hostIdentity = nil
         }
         service.workspaceOnly = false
-        replace(service); preferredID = service.id
+        replace(service); if preferredID == nil { preferredID = services.first?.id }
         return service
     }
     @discardableResult public mutating func registerWorkspace(address: String, name: String,
@@ -92,7 +92,7 @@ public struct ServiceRegistry: Codable, Equatable {
             guard local.origin == service.address else { throw CompanionError.changedService }
             service.managedLocal = local
         }
-        replace(service); preferredID = service.id; return service
+        replace(service); if preferredID == nil { preferredID = services.first?.id }; return service
     }
     /// Successful integrated setup binds the local owner without changing a
     /// saved name, pause choice, preferred computer, web profile or companion.

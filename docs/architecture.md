@@ -27,7 +27,9 @@ world binds messages to the current committed document, origin and revision.
 Only bounded title geometry, opaque background color and opening the native
 saved-computer menu cross this seam. It grants no commands, files, cookies,
 registrations or service authority. Navigation, changed registrations, failed
-renderers and invalid geometry restore the normal titlebar. Older/sign-in pages
+renderers and invalid geometry clear the presentation state and restore the
+normal titlebar. A newly committed document (including ordinary Reload) binds
+and performs its own handshake. Older/sign-in pages
 retain ordinary native menus without another navigation toolbar. Resize and zoom
 clear obsolete drag regions before publishing new geometry; unchanged layouts
 never advance the revision. Fullscreen retains the computer menu without drag
