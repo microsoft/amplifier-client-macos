@@ -137,3 +137,29 @@ trust cleanup. ARM64 and Intel execution, actual Installer interaction,
 Developer ID Installer signing, notarization and browser trust are separate
 results. A universal compile or an unsigned package-tool smoke proves none of
 those consumer journeys. No kept Mac is modified to prepare this candidate.
+
+### Hosted Intel online-package qualification
+
+`online-installer-native.yml` consumes one successful original signed online
+package, without rebuilding it. Its disposable Intel runner uses the ordinary
+Installer engine with the runner's preauthorized `sudo`, then presses the actual
+PackageInstaller account confirmation and completion controls. This proves
+neither a physical Intel Mac nor Apple's administrator-password interface.
+It performs no account-password reset or authorization-policy change.
+
+The fixture checks the exact completed application, generated service and
+installation-owned machine-trust receipt. A new profile in the runner's existing
+Chrome must render the normal HTTPS sign-in page with ordinary certificate
+verification. It does not inject a cookie, submit an invented account password,
+or claim authenticated browser access. The maintained Unified installed-state
+helper separately completes one real OpenAI response, then archives its owned
+chat and removes its temporary connection. Only that step receives the scoped
+API secret; its value never enters command arguments, logs or public evidence.
+
+Normal service removal and the installed native helper's exact `remove-trust`
+operation clean the completed trial. An uncertain Installer remains
+observation-only, with remaining resources assigned to the original disposable
+job lifecycle. A separate always-run step removes only the inode-bound private
+connection file. Only finite results and the credential-free sign-in screenshot
+are uploaded; system installation logs, profile contents and private helper
+files are excluded. Hosted and physical qualification stay separate.
