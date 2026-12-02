@@ -84,7 +84,7 @@ private func normalizedSetupPath(_ path: String) -> Bool {
 }
 
 public struct HostSetupDiscovery {
-    public enum Kind: String { case fresh, script, consumer, blocked }
+    public enum Kind: String, Decodable { case fresh, script, consumer, blocked }
     public let kind: Kind
     public let ok: Bool
     /// Verified installation root, which can differ from the proposed fresh
@@ -168,6 +168,7 @@ public struct HostSetupDiscovery {
 public struct HostSetupResult: Decodable {
     public let schemaVersion: Int
     public let ok: Bool
+    public let kind: HostSetupDiscovery.Kind?
     public let status: String
     public let root: String?
     public let home: String?

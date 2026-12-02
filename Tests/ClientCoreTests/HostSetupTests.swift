@@ -52,6 +52,19 @@ final class HostSetupTests: XCTestCase {
         XCTAssertThrowsError(try HostSetupResult(data: response(registered: NSNull()), destination: destination))
         XCTAssertThrowsError(try HostSetupResult(data: response(), destination: URL(fileURLWithPath: "/private/other")))
     }
+    func testResultRetainsCanonicalInstallationKindWithoutGuessingLegacyState() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
+        XCTAssertNil(try HostSetupResult(data: response(), destination: destination).kind)
+        for kind in ["fresh", "script", "consumer"] {
+            value["kind"] = kind
+            let result = try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination)
+            XCTAssertEqual(result.kind?.rawValue, kind)
+        }
+        for kind in ["legacy" as Any, 1, true, ["consumer"]] {
+            value["kind"] = kind
+            XCTAssertThrowsError(try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination))
+        }
+    }
     func testAcceptedSetupRequiresItsExplicitNormalizedHomeBinding() throws {
         var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
         let invalid: [Any] = [NSNull(), "", "relative/home", "~/home", "/", "/private/../home", "/private/home/", "/private/ho\u{0}me"]

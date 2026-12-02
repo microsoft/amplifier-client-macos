@@ -41,7 +41,13 @@ public enum PackageProcess {
         return process.terminationStatus
     }
     public static func readOwned(_ file: URL, limit: Int) throws -> Data {
+        guard let data = try readOwnedIfPresent(file, limit: limit) else { throw DER.invalid }
+        return data
+    }
+    /// A legacy optional record may be absent. No other refusal becomes absence.
+    static func readOwnedIfPresent(_ file: URL, limit: Int) throws -> Data? {
         let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW)
+        if descriptor < 0, errno == ENOENT { return nil }
         guard descriptor >= 0 else { throw DER.invalid }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         var info = stat()
