@@ -159,6 +159,16 @@ universal package for subsequent ARM64 and Intel Installer/UI qualification;
 the signing workflow performs no installation or trust changes and does not
 set the receipt's interaction or public-release fields to true.
 
+For interactive acceptance, reuse the exact signed package in an isolated Tart
+guest with its own signed-in account. Exercise ordinary Apple Installer and
+certificate approval, native sign-in, and one real chat. Upgrade that same guest
+with the app running: verify Apple's close-app prompt, the installed version,
+and a new reply in the preserved conversation. Keep unsuccessful attempts in the
+record; source tests and signing do not replace this journey. Reuse one verified
+host transfer for guest and physical-device tests. Remove temporary AI connections
+and credentials, then stop or remove the owned guest when its consumers finish.
+A guest result covers its actual architecture, not Intel or the host's desktop.
+
 Source tests validate synthetic certificate chains, account/command boundaries,
 packaging and signing inputs without importing trust. Disposable native
 qualification must still cover fresh setup and browser/model entry, repair with
