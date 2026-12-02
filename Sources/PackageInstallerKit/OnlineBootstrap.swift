@@ -13,6 +13,8 @@ public struct UserInstallReport: Codable {
     public let trust: PublicTrustRequest?
     public let launcher: String?
     public var installation: ManagedLocalInstallation? = nil
+    public var stopped = false
+    public var canOpen: Bool { ok && installation != nil && (ready || stopped) }
 }
 
 public struct TrustReply: Codable {
@@ -99,6 +101,8 @@ public enum OnlineBootstrap {
             throw DER.invalid
         }
         report.installation = try ManagedLocalInstallation(root: root, home: home.path, origin: origin)
+        report.stopped = installed.status == "installed" && installed.service?.requested == false &&
+            installed.service?.registered == true && installed.service?.ready == false
         return report
     }
     private static func browserReport(_ installed: HostSetupResult, account: IntendedAccount,

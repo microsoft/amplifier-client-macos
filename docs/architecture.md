@@ -37,7 +37,12 @@ Use This Mac choice saves that returned root/home/origin on its existing registr
 entry. A local address alone never grants service ownership. Remote-only
 registrations install and start nothing. Existing registrations stay unmanaged.
 Opening an explicitly managed local connection starts it only after observing
-its stopped state; closing a window has no service effect. Quit observes that
+its stopped state. A native opening window appears before that observation and
+shows startup without owning it. Repeated Open brings that same pending window
+forward; closing it leaves the operation running but suppresses its later
+workspace opening. A completed Installer handoff reuses its observation before
+the same installed startup owner revalidates the service. Closing a workspace
+has no service effect. Quit observes that
 same binding, warns before stopping it, and waits for confirmed stop. The current
 host seam exposes no complete active-work snapshot, so the app always warns for
 a running managed service rather than claiming it is idle. Unknown outcomes are
@@ -45,6 +50,10 @@ observed without automatic action replay. Workspace JavaScript gets no service
 bridge. Canonical setup owns new-install sign-in defaults; the app does not infer
 a preference from the observation's `requested` field or change existing ones.
 Full package/installed qualification is separate from this source.
+Use This Mac first opens the single explicitly managed registration, preserving
+its exact root and pause choice. Several managed installations require choosing
+one in Settings. Only an account without a saved managed installation uses the
+package's canonical default; no hostname alias or directory scan selects an owner.
 
 ## Current client
 

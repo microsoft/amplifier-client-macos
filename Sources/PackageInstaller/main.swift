@@ -46,9 +46,11 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
         // The native app rechecks it and alone writes its connection registry.
         try InstalledAppHandoff(installation).save()
     }
-    if report.ready, report.installation != nil {
-        let finish = NSAlert(); finish.messageText = "Amplifier is ready"
-        finish.informativeText = "Amplifier is in Applications. Closing a window keeps work running; Quit stops this Mac’s service after confirmation."
+    if report.canOpen {
+        let finish = NSAlert(); finish.messageText = report.ready ? "Amplifier is ready" : "Amplifier is installed"
+        finish.informativeText = report.ready
+            ? "Amplifier is in Applications. Closing a window keeps work running; Quit stops this Mac’s service after confirmation."
+            : "Open Amplifier to start this Mac’s service. Choose Done to leave it stopped."
         finish.addButton(withTitle: "Open Amplifier"); finish.addButton(withTitle: "Done")
         if finish.runModal() == .alertFirstButtonReturn {
             guard NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Amplifier.app")) else {

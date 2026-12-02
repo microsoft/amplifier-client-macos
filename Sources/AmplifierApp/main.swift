@@ -47,6 +47,7 @@ enum Keychain {
     private let updater = AppUpdater()
     private let workspaces = WorkspaceWindows()
     private var localOperation = false
+    private var startupWindow: WorkspaceStartupWindow?
     private var quitting = false
     private let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Amplifier for Mac/journal.json")
@@ -854,26 +855,33 @@ enum Keychain {
     private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false) {
         guard !service.paused else { showServiceSettings(); return }
         guard let local = service.managedLocal else { workspaces.open(service, newWindow: newWindow); return }
-        guard !localOperation else { return }
+        guard !localOperation else { startupWindow?.show(); return }
         localOperation = true
+        let progress = WorkspaceStartupWindow(); startupWindow = progress; progress.show()
         Task {
-            defer { localOperation = false }
+            defer { localOperation = false; startupWindow = nil; progress.close() }
             do {
                 let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: local.root)) }.value
-                guard observed.installation == local, registry.services.contains(service) else { throw CompanionError.changedService }
-                if !observed.ready {
-                    guard observed.stopped else { throw HostSetupError.incomplete("Amplifier is not ready yet. Check its local service before opening it again.") }
-                    _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value
-                }
-                guard registry.services.contains(service) else { throw CompanionError.changedService }
-                workspaces.open(service, newWindow: newWindow)
-            } catch { showLocalError(error) }
+                try await finishOpening(service, observed: observed, progress: progress, newWindow: newWindow)
+            } catch { if progress.finish() { showLocalError(error) } }
         }
+    }
+    private func finishOpening(_ service: RegisteredService, observed: InstalledHostSnapshot,
+                               progress: WorkspaceStartupWindow, newWindow: Bool = false) async throws {
+        guard let local = service.managedLocal, observed.installation == local,
+              registry.services.contains(service) else { throw CompanionError.changedService }
+        if !observed.ready {
+            guard observed.stopped else { throw HostSetupError.incomplete("Amplifier is not ready yet. Check its local service before opening it again.") }
+            progress.starting()
+            _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value
+        }
+        guard registry.services.contains(service) else { throw CompanionError.changedService }
+        if progress.finish() { workspaces.open(service, newWindow: newWindow) }
     }
     /// Normal application launch/reopen is also the Installer handoff. No
     /// external URL, unverified origin or shared-preferences writer is added.
     private func consumeInstalledComputer(open: Bool) -> Bool {
-        guard !localOperation else { return true }
+        guard !localOperation else { if open { startupWindow?.show() }; return true }
         let pending: InstalledAppHandoff
         do {
             guard let value = try InstalledAppHandoff.pending() else { return false }
@@ -881,12 +889,10 @@ enum Keychain {
         } catch { showLocalError(error); return true }
         guard registryReady else { showLocalError(HostSetupError.incomplete("Saved computers could not be read. Your existing connections are kept.")); return true }
         localOperation = true
+        let progress = open ? WorkspaceStartupWindow() : nil
+        startupWindow = progress; progress?.show()
         Task {
-            var startOnOpen: RegisteredService?
-            defer {
-                localOperation = false
-                if let startOnOpen { openWorkspace(startOnOpen) }
-            }
+            defer { localOperation = false; startupWindow = nil; progress?.close() }
             do {
                 let observed = try await Task.detached {
                     try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: pending.installation.root))
@@ -902,11 +908,11 @@ enum Keychain {
                 // app exits after persistence; setup/service effects never replay.
                 try pending.removeAfterRegistration()
                 connect()
-                if open && !saved.paused {
-                    if observed.ready { workspaces.open(saved) }
-                    else { startOnOpen = saved }
-                } else if open { showServiceSettings() }
-            } catch { showLocalError(error) }
+                if let progress {
+                    if !saved.paused { try await finishOpening(saved, observed: observed, progress: progress) }
+                    else if progress.finish() { showServiceSettings() }
+                }
+            } catch { if progress?.finish() != false { showLocalError(error) } }
         }
         return true
     }
@@ -915,7 +921,11 @@ enum Keychain {
         alert.informativeText = error.localizedDescription; alert.addButton(withTitle: "OK"); alert.runModal()
     }
     @objc private func showLocalComputer() {
-        guard !localOperation else { return }
+        guard !localOperation else { startupWindow?.show(); return }
+        guard registryReady else { showServiceSettings(); return }
+        do {
+            if let saved = try registry.managedWorkspace() { openWorkspace(saved); return }
+        } catch { showServiceSettings(); showLocalError(error); return }
         let root = HostSetupRunner.defaultInstallation
         guard FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("bin/amplifier-unified").path) else {
             let alert = NSAlert(); alert.messageText = "Use Amplifier on this Mac"
