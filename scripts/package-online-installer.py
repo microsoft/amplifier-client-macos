@@ -214,7 +214,7 @@ def distribution(version):
                                        'rootVolumeOnly': 'true', 'hostArchitectures': 'arm64,x86_64'})
     ET.SubElement(document, 'domains', {'enable_anywhere': 'false', 'enable_currentUserHome': 'false',
                                       'enable_localSystem': 'true'})
-    volume = ET.SubElement(document, 'volume-check')
+    volume = ET.SubElement(document, 'volume-check', {'script': 'true'})
     allowed = ET.SubElement(volume, 'allowed-os-versions')
     ET.SubElement(allowed, 'os-version', {'min': minimum})
     ET.SubElement(document, 'welcome', {'file': 'welcome.html', 'mime-type': 'text/html'})

@@ -78,6 +78,7 @@ class OnlineInstallerTests(unittest.TestCase):
         document = ET.fromstring(MODULE.distribution('1.2.3'))
         self.assertEqual(document.find('domains').attrib, {'enable_anywhere': 'false',
             'enable_currentUserHome': 'false', 'enable_localSystem': 'true'})
+        self.assertEqual(document.find('volume-check').attrib, {'script': 'true'})
         self.assertEqual(document.find('volume-check/allowed-os-versions/os-version').attrib,
                          {'min': plistlib.loads((MODULE.ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion']})
         package = document.findall('pkg-ref')[0]
