@@ -46,6 +46,14 @@ Notifications capture their original host and chat. Native file panels, page
 zoom, editing, dialogs and downloads use public AppKit/WebKit APIs. Closing a
 window never stops a service. A normal Dock/app launch opens the workspace;
 login and notification launches remain passive. Existing Tempo state survives.
+Launch classification uses the explicit login-item Apple event or AppKit's
+notification-launch key. AppKit's general nondefault-launch flag does not mean
+background: it also describes
+[restored state](https://developer.apple.com/documentation/appkit/nsapplication/launchisdefaultuserinfokey),
+so it cannot suppress the workspace
+after an ordinary Open from Installer or Applications. The notification delegate
+continues to own its exact chat/reply destination; setup and service startup keep
+their existing owners.
 The new-user default is applied once before creating any client state.
 
 `HostSetupRunner` calls the trusted same-user installed launcher for
