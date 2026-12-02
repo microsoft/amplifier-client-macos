@@ -183,10 +183,10 @@ enum Keychain {
             name: NSWorkspace.didWakeNotification, object: nil)
         updater.start()
         connect()
-        let passiveLaunch = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool == false
-            || NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
-        if consumeInstalledComputer(open: !passiveLaunch) { return }
-        if registry.services.isEmpty && !passiveLaunch {
+        let opensWorkspace = LaunchIntent.opensWorkspace(userInfo: notification.userInfo,
+            appleEvent: NSAppleEventManager.shared().currentAppleEvent)
+        if consumeInstalledComputer(open: opensWorkspace) { return }
+        if registry.services.isEmpty && opensWorkspace {
             if HostSetupRunner.available {
                 hostSetup = HostSetupWindow { [weak self] address in
                     guard let self else { return }
@@ -196,7 +196,7 @@ enum Keychain {
                 }
                 hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
             } else { showLocalComputer() }
-        } else if !passiveLaunch { openHost() }
+        } else if opensWorkspace { openHost() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
