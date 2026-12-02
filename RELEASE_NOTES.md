@@ -4,6 +4,9 @@ Installer now stays responsive after **Continue** and shows progress while
 preparing Amplifier and waiting for macOS approval. This fixes the long
 pressed-button and beachball pause after choosing an update channel.
 
+The workspace header aligns with the Mac window buttons and leaves more room
+for your work.
+
 # Amplifier for Mac 0.1.15
 
 The workspace and Mac window controls share one header that follows your
