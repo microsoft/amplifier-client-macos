@@ -23,6 +23,12 @@ account's GUI bootstrap context with a cleared environment. Downloads, Python,
 Unified setup and browser entry run as that user. No launch daemon, root Python,
 copied chats, private-key transport, second updater or preference write is added.
 
+After **Continue**, `PackageApplication` shows native progress and keeps AppKit's
+modal event loop responsive. One background invocation runs the existing setup,
+report exchange, trust verification and app handoff with the captured account and
+channel. Modal interruptions do not repeat or cancel it. Confirmation and final
+**Open Amplifier** stay on the UI thread; progress adds no setup or trust authority.
+
 `OnlineBootstrap` runs the exact canonical `amplifier-unified-bootstrap.pyz` with
 `--yes --repair --no-open --json --result-file` in an owned attempt directory.
 The fresh exclusive result file is never reused. Only an explicit channel choice

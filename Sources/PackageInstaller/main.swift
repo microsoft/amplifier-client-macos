@@ -30,21 +30,25 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
         throw PackageFailure.refused("Installation was cancelled before setup began.")
     }
     let channel = channels.indexOfSelectedItem == 0 ? nil : ReleaseChannel.allCases[channels.indexOfSelectedItem - 1]
+    confirmation.window.orderOut(nil)
     guard try PackageAccount.current() == account, let resources = Bundle.main.resourceURL else {
         throw PackageFailure.refused("The signed-in account changed before setup began.")
     }
-    let report = try OnlineBootstrap.install(resources: resources, channel: channel, account: account)
-    try PackageProcess.send(report, to: .standardOutput)
-    let reply = try JSONDecoder().decode(TrustReply.self, from: PackageProcess.readLine(.standardInput, maximum: 8192))
-    guard reply.ok, report.ok else { throw PackageFailure.refused(reply.message) }
-    guard try PackageAccount.current() == account else { throw PackageFailure.refused("The account changed. Open Amplifier normally in the intended account.") }
-    if let trust = report.trust, try !MachineTrust.verifyInstalled(trust) {
-        throw PackageFailure.refused("Amplifier is installed, but this account's secure connection has not been confirmed. The existing installation and trust receipt are kept.")
-    }
-    if let installation = report.installation {
-        // The setup choice already authorizes this exact local installation.
-        // The native app rechecks it and alone writes its connection registry.
-        try InstalledAppHandoff(installation).save()
+    let report = try PackageApplication.perform {
+        let report = try OnlineBootstrap.install(resources: resources, channel: channel, account: account)
+        try PackageProcess.send(report, to: .standardOutput)
+        let reply = try JSONDecoder().decode(TrustReply.self, from: PackageProcess.readLine(.standardInput, maximum: 8192))
+        guard reply.ok, report.ok else { throw PackageFailure.refused(reply.message) }
+        guard try PackageAccount.current() == account else { throw PackageFailure.refused("The account changed. Open Amplifier normally in the intended account.") }
+        if let trust = report.trust, try !MachineTrust.verifyInstalled(trust) {
+            throw PackageFailure.refused("Amplifier is installed, but this account's secure connection has not been confirmed. The existing installation and trust receipt are kept.")
+        }
+        if let installation = report.installation {
+            // The setup choice already authorizes this exact local installation.
+            // The native app rechecks it and alone writes its connection registry.
+            try InstalledAppHandoff(installation).save()
+        }
+        return report
     }
     if report.canOpen {
         let finish = NSAlert(); finish.messageText = report.ready ? "Amplifier is ready" : "Amplifier is installed"

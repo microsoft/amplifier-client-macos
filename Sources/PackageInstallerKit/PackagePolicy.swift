@@ -7,7 +7,7 @@ public enum PackageFailure: Error, LocalizedError {
     }
 }
 
-public enum ReleaseChannel: String, CaseIterable, Codable {
+public enum ReleaseChannel: String, CaseIterable, Codable, Sendable {
     case recommended, preview, experimental
 }
 
@@ -42,7 +42,7 @@ public struct BootstrapConfiguration: Codable {
     }
 }
 
-public struct IntendedAccount: Codable, Equatable {
+public struct IntendedAccount: Codable, Equatable, Sendable {
     public let uid: UInt32
     public let gid: UInt32
     public let name: String
@@ -68,7 +68,7 @@ public struct IntendedAccount: Codable, Equatable {
     }
 }
 
-public struct PublicTrustRequest: Codable {
+public struct PublicTrustRequest: Codable, Sendable {
     public let schemaVersion: Int
     public let installationID: String
     public let root: String

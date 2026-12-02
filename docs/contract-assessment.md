@@ -461,3 +461,15 @@ default, then the explicit Make Default action.
 
 Native build/test results and paired signed physical qualification are pending;
 this source assessment does not establish a released user experience.
+
+## Installer Continue responsiveness
+
+The online installer previously performed its download, extraction, bootstrap
+and trust-reply waits synchronously on the UI thread after **Continue**. The
+source correction keeps that sequence in one background invocation while the
+existing package application presents modal progress. Account/channel capture,
+trust authority, unknown-operation handling and final Open remain unchanged.
+The existing native package check now covers event-loop responsiveness while
+synthetic work waits, single invocation, modal interruption, immediate success,
+error propagation and progress cleanup. Native execution and signed Installer
+interaction remain pending; this source change does not qualify them.
