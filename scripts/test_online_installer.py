@@ -61,9 +61,12 @@ class OnlineInstallerTests(unittest.TestCase):
         files = {str(path.relative_to(app)): path for path in app.rglob('*') if path.is_file()}
         self.assertEqual(set(files), {'Contents/Info.plist', 'Contents/MacOS/AmplifierPackageInstaller',
                                      'Contents/Resources/amplifier-unified-bootstrap.pyz', 'Contents/Resources/bootstrap.json',
-                                     'Contents/Resources/Amplifier.icns'})
+                                     'Contents/Resources/Amplifier.icns', 'Contents/Resources/Amplifier-Icon-LICENSE.txt',
+                                     'Contents/Resources/Amplifier-Icon-Source.md'})
         self.assertEqual(MODULE.digest(files['Contents/Resources/Amplifier.icns']),
                          MODULE.digest(MODULE.ROOT / 'Assets/Amplifier.icns'))
+        for name, source in [('Amplifier-Icon-LICENSE.txt', 'LICENSE'), ('Amplifier-Icon-Source.md', 'Assets/README.md')]:
+            self.assertEqual(files['Contents/Resources/' + name].read_bytes(), (MODULE.ROOT / source).read_bytes())
         self.assertEqual(MODULE.digest(files['Contents/Resources/amplifier-unified-bootstrap.pyz']), self.checksum)
         self.assertEqual(files['Contents/MacOS/AmplifierPackageInstaller'].stat().st_mode & 0o777, 0o755)
         self.assertEqual(json.loads(files['Contents/Resources/bootstrap.json'].read_bytes()), config)

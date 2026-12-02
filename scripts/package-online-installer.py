@@ -160,6 +160,8 @@ def stage(root, *, executable, bootstrap, config, version, build):
     shutil.copyfile(executable, binary); binary.chmod(0o755)
     shutil.copyfile(bootstrap, resources / 'amplifier-unified-bootstrap.pyz')
     shutil.copyfile(ROOT / 'Assets/Amplifier.icns', resources / 'Amplifier.icns')
+    shutil.copyfile(ROOT / 'LICENSE', resources / 'Amplifier-Icon-LICENSE.txt')
+    shutil.copyfile(ROOT / 'Assets/README.md', resources / 'Amplifier-Icon-Source.md')
     (resources / 'bootstrap.json').write_text(json.dumps(config, sort_keys=True, indent=2) + '\n')
     info = {'CFBundleIdentifier': IDENTIFIER, 'CFBundleName': 'Amplifier Installer',
             'CFBundleDisplayName': 'Amplifier Installer', 'CFBundleExecutable': binary.name,
