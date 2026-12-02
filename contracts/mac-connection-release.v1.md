@@ -46,6 +46,9 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
    These actions apply only to the named service. An unavailable service cannot
    block healthy services or make their activity disappear. A default selection
    cannot retarget a captured draft, notification reply or saved command.
+   Selecting a computer to manage does not change the default; Make Default is
+   an explicit separate choice. Adding or editing a connection preserves an
+   existing default; the first connection supplies one when none exists.
    Broken: Forget deletes a draft or connection changes retarget an in-flight send.
    Affected: people managing connected devices.
 

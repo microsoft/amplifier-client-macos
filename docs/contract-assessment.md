@@ -445,3 +445,19 @@ the shared connection/delivery promises; no new lifecycle owner is introduced.
 Fourteen packaging checks passed. The new native duplicate-name regression,
 signed corrected package and actual Installer close/relaunch journey still need
 their own results before the corrected download is advertised.
+
+
+## Integrated header and explicit default candidate
+
+MP1/MP5 and MR3 now cover one themed header with native window controls and
+separate management/default selection. The source keeps cached WebKit pages,
+registration-scoped persistent sessions and ordinary native menus. Its isolated
+presentation seam admits only the bound top frame/document/origin/revision and
+bounded geometry. Tests cover the actual loopback WebKit handshake, origin/frame
+isolation, unchanged-layout revisions, zoom, invalid-message fallback and retired
+connections, alongside existing native draft/cookie/menu identity cases. Settings
+surface checks exercise selecting a different computer without changing the
+default, then the explicit Make Default action.
+
+Native build/test results and paired signed physical qualification are pending;
+this source assessment does not establish a released user experience.

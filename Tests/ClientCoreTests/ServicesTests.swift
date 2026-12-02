@@ -31,6 +31,24 @@ final class ServicesTests: XCTestCase {
         let reapproved = try registry.register(address: first.address, name: "Office", reapproved: true)
         XCTAssertNil(reapproved.hostIdentity)
     }
+    func testAddingEditingAndApprovalPreserveTheChosenDefault() throws {
+        var registry = ServiceRegistry()
+        let first = try registry.registerWorkspace(address: "https://first.example", name: "First")
+        XCTAssertEqual(registry.preferredID, first.id)
+        let second = try registry.register(address: "https://second.example", name: "Second", reapproved: false)
+        XCTAssertEqual(registry.preferredID, first.id)
+        registry.preferredID = second.id
+        _ = try registry.registerWorkspace(address: "https://third.example", name: "Third")
+        _ = try registry.registerWorkspace(address: first.address, name: "Edited first")
+        _ = try registry.register(address: first.address, name: "Approved first", reapproved: true)
+        XCTAssertEqual(registry.preferredID, second.id)
+        XCTAssertEqual(registry.services.count, 3)
+        let restored = try ServiceRegistry.load(data: JSONEncoder().encode(registry), legacyAddress: nil, legacyPaused: false)
+        XCTAssertEqual(restored.preferredID, second.id)
+        registry.preferredID = nil
+        _ = try registry.registerWorkspace(address: "https://fourth.example", name: "Fourth")
+        XCTAssertEqual(registry.preferredID, first.id, "Preserve the existing implicit first-computer default")
+    }
     func testDamagedRegistryNeverFallsBackToLegacyOrDropsExistingRegistrations() throws {
         XCTAssertThrowsError(try ServiceRegistry.load(data: Data("bad".utf8), legacyAddress: "https://example.com", legacyPaused: false))
         var registry = ServiceRegistry(); registry.version = 2

@@ -85,6 +85,10 @@ Amplifier.app
    A changed or removed connection retires its old pages instead of retargeting
    them. Native notifications open the exact saved computer and chat.
    Open in Browser uses the person's default browser without copying cookies.
+   The shared web header fills the window title area while standard native
+   buttons and menus remain usable. Unsupported pages retain the ordinary native
+   titlebar. The only web-to-native presentation messages describe bounded title
+   layout or open the existing computer menu, bound to the current document.
    Uploads, downloads, dialogs and editing use public native APIs. No web content
    receives a shell bridge or companion credentials; normal host sign-in and TLS
    verification apply. Browser-only capabilities retain an explicit browser path.

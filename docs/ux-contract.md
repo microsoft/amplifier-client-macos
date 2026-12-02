@@ -226,8 +226,12 @@ Connection settings lists registrations and exposes Add, an optional name,
 browser approval, and per-service Disconnect/Resume/Forget. Adding starts a draft;
 refreshing connection status must not erase it. A registered address is read-only;
 use Add for a different origin. Rename changes its local label without reapproval.
-Selecting a saved service makes it the default for generic Open Amplifier and
-new composers; existing drafts and pending replies retain their destination.
+Selecting a saved service chooses which computer to manage; it does not change
+the default. **Make Default** explicitly chooses the starting computer for generic
+Open Amplifier and new composers. New Window retains the front window's computer;
+existing drafts and pending replies retain their destination. Adding or editing
+a connection preserves the existing default. The first connection supplies one
+when none exists.
 
 The menu lists every service with its own status. Your chats groups by service,
 and multi-service notice details and desktop notifications include the service
@@ -321,3 +325,14 @@ checked against the same preference as Settings: Always visible, On hover, Hidde
 They are directly in the context menu for frequent use, without a submenu.
 Changing this preference preserves expansion and the saved height cap, never marks
 attention read, and does not hide the avatar or alter OS notification permission.
+
+
+## Workspace header
+
+Use one host-themed header, with the standard Mac window buttons and the shared
+client's compact computer picker. That picker opens the existing native saved
+computer menu; it does not expose the registry to the page. New Window, Open in
+Browser, Switch Computer, navigation and zoom remain in ordinary menus. Older
+clients, sign-in and unavailable pages keep the normal native titlebar and menus.
+Full screen and enlarged/narrow layouts retain their normal accessible controls.
+Switching a computer keeps each page's draft, navigation and zoom.

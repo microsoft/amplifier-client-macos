@@ -66,6 +66,7 @@ final class WorkspaceTests: XCTestCase {
         var registry = ServiceRegistry()
         let alias = try registry.registerWorkspace(address: "https://127.0.0.1:8941", name: "This Mac")
         let remote = try registry.registerWorkspace(address: "https://remote.example.test", name: "Remote")
+        registry.preferredID = remote.id
         XCTAssertNil(try registry.managedWorkspace())
         let local = try ManagedLocalInstallation(root: "/example/retained/Amplifier Host",
             home: "/example/retained-state", origin: "https://localhost:8941")

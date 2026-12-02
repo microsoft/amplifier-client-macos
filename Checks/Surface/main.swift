@@ -610,6 +610,8 @@ MainActor.assumeIsolated {
     var catalog = ServiceRegistry()
     let office = try! catalog.register(address: "https://office.example", name: "Office", reapproved: false)
     let lab = try! catalog.register(address: "http://localhost:8941", name: "Local", reapproved: false)
+    precondition(catalog.preferredID == office.id, "Adding a computer must preserve the existing default")
+    catalog.preferredID = lab.id
     var managed: SettingsWindow!
     var changedIDs: [String] = []
     @MainActor func refreshServices() { managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [office.id: "Ready", lab.id: "Unavailable"]) }
@@ -633,8 +635,16 @@ MainActor.assumeIsolated {
     let addressField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Amplifier address" }!
     let nameField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Service name" }!
     precondition(servicePicker.numberOfItems == 2 && !addressField.isEnabled)
+    let makeDefault = serviceButtons.first { $0.accessibilityLabel() == "Make this computer the default" }!
+    precondition(catalog.preferredID == lab.id && !makeDefault.isEnabled)
     servicePicker.selectItem(at: 0); NSApp.sendAction(servicePicker.action!, to: servicePicker.target, from: servicePicker)
-    precondition(catalog.preferredID == office.id && addressField.stringValue == office.address)
+    precondition(catalog.preferredID == lab.id && addressField.stringValue == office.address && makeDefault.isEnabled,
+                 "Inspecting another computer must not change the default destination")
+    refreshServices()
+    precondition(catalog.preferredID == lab.id && servicePicker.indexOfSelectedItem == 0,
+                 "A status refresh preserves the management selection independently of the default")
+    makeDefault.performClick(nil)
+    precondition(catalog.preferredID == office.id && !makeDefault.isEnabled && makeDefault.title == "Default")
     let servicePause = serviceButtons.first { $0.title == "Disconnect" }!
     servicePause.performClick(nil)
     precondition(changedIDs == [office.id] && catalog.services[0].paused && !catalog.services[1].paused)
@@ -643,13 +653,15 @@ MainActor.assumeIsolated {
     addressField.stringValue = "https://third.example"; nameField.stringValue = "Third service"
     refreshServices()
     precondition(addressField.stringValue == "https://third.example" && nameField.stringValue == "Third service" && addressField.isEnabled)
-    precondition(!servicePause.isEnabled && !serviceButtons.first { $0.title == "Forget…" }!.isEnabled)
+    precondition(!servicePause.isEnabled && !serviceButtons.first { $0.title == "Forget…" }!.isEnabled && !makeDefault.isEnabled)
     serviceButtons.first { $0.title == "Use an access token…" }!.performClick(nil)
     serviceButtons.first { $0.title == "Connect" }!.performClick(nil)
     precondition(catalog.services.count == 3 && servicePicker.indexOfSelectedItem == 2 && !addressField.isEnabled)
+    precondition(catalog.preferredID == office.id, "Adding through Settings must not change the default")
     precondition(catalog.services[0].id == office.id && catalog.services[1].id == lab.id)
     nameField.stringValue = "Renamed"; serviceButtons.first { $0.title == "Rename" }!.performClick(nil)
     precondition(catalog.services[2].name == "Renamed" && catalog.services[2].address == "https://third.example")
+    precondition(catalog.preferredID == office.id, "Renaming must not change the default")
     let multiComposer = TempoComposer(chats: [("a", "Office · New chat"), ("b", "Local · New chat")], anchor: window.frame, includesDefaultNewChat: false)
     multiComposer.target.selectItem(at: 1); multiComposer.editor.string = "Unsent draft"
     multiComposer.updateChoices([("a", "Office · New chat"), ("c", "Third · New chat")])

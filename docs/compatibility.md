@@ -224,3 +224,13 @@ existing companion observation only. The selected floor is macOS 26, covering 26
 2026. Persistent isolated profiles use public WebKit APIs. Old OS installations
 must not receive this new app through a compatible-looking Sparkle entry. No new host API or increased
 companion grant is assumed. Existing client identity and private state remain.
+
+
+## Native header presentation candidate
+
+The workspace header consumes version 1 of the web client's
+[native presentation seam](https://github.com/microsoft/amplifier-client-web/blob/main/docs/native-window.md).
+Only current-document layout and native computer-menu presentation cross it;
+older clients retain native title/menu fallback. This is independent of host
+pairing, service control and restricted companion credentials. Paired shared-web
+and signed installed qualification remain separate from native source checks.

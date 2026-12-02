@@ -220,6 +220,8 @@ enum Keychain {
         let file = section("File")
         file.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "n").target = self
         file.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Switch Computer…", action: #selector(switchWorkspaceComputer), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Manage Computers…", action: #selector(showServiceSettings), keyEquivalent: "").target = self
         file.addItem(withTitle: "Use This Mac…", action: #selector(showLocalComputer), keyEquivalent: "").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -234,6 +236,8 @@ enum Keychain {
                                     ("Zoom Out", "zoomOut:", "-"), ("Actual Size", "actualSize:", "0")] {
             view.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
         }
+        view.addItem(withTitle: "Back", action: NSSelectorFromString("goBack"), keyEquivalent: "[")
+        view.addItem(withTitle: "Forward", action: NSSelectorFromString("goForward"), keyEquivalent: "]")
         view.addItem(withTitle: "Show or Hide Tempo", action: #selector(toggleTempo), keyEquivalent: "").target = self
         let window = section("Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -478,7 +482,7 @@ enum Keychain {
         menu.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
         item.button?.title = ""; menuAttention.isHidden = unread == 0; item.button?.toolTip = detail
-        let services = menu.addItem(withTitle: "Services", action: nil, keyEquivalent: "")
+        let services = menu.addItem(withTitle: "Default Computer", action: nil, keyEquivalent: "")
         let serviceMenu = NSMenu(); serviceMenu.autoenablesItems = false
         for state in orderedConnections {
             let row = serviceMenu.addItem(withTitle: serviceTitle(state) + " · " + state.status + (state.dismissalStatus.map { " · " + $0 } ?? ""), action: #selector(selectService(_:)), keyEquivalent: "")
@@ -848,6 +852,7 @@ enum Keychain {
         else if let selected { openWorkspace(selected.registration, newWindow: true) }
         else { showServiceSettings() }
     }
+    @objc private func switchWorkspaceComputer() { workspaces.showComputers() }
     @objc private func openInBrowser() {
         if workspaces.hasVisibleWindow { workspaces.openBrowser() }
         else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
