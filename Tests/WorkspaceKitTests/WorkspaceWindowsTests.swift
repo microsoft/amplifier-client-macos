@@ -34,6 +34,33 @@ import ClientCore
         window.update([service]); XCTAssertTrue(window.retired); XCTAssertTrue(window.webView.isHidden)
         XCTAssertEqual(window.destination, target)
     }
+    func testComputerMenuKeepsDuplicateNamesAndSelectsTheExactRegistration() throws {
+        _ = NSApplication.shared
+        let remote = try RegisteredService(address: "https://remote.example.test", name: "Remote")
+        let first = try RegisteredService(address: "https://127.0.0.1:8941", name: "This Mac")
+        let installed = try RegisteredService(address: "https://localhost:8941", name: "This Mac")
+        let actionName = try RegisteredService(address: "https://named.example.test", name: "Manage Computers…")
+        let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: installed))
+        defer { controller.close() }
+        let services = [remote, first, installed, actionName]
+        controller.update(services)
+        let controls = try XCTUnwrap(controller.window?.contentView?.subviews.compactMap { $0 as? NSStackView }.first)
+        let menu = try XCTUnwrap(controls.views.compactMap { $0 as? NSPopUpButton }.first)
+
+        XCTAssertEqual(menu.itemArray.compactMap { $0.representedObject as? String }, services.map(\.id))
+        XCTAssertEqual(menu.numberOfItems, services.count + 2)
+        XCTAssertEqual(menu.item(at: 1)?.title, "This Mac — " + first.address)
+        XCTAssertEqual(menu.item(at: 2)?.title, "This Mac — " + installed.address)
+        XCTAssertEqual(menu.selectedItem?.representedObject as? String, installed.id)
+        XCTAssertEqual(menu.selectedItem?.title, "This Mac — " + installed.address)
+        XCTAssertNil(menu.lastItem?.representedObject)
+        XCTAssertEqual(menu.lastItem?.title, "Manage Computers…")
+
+        controller.update([installed, actionName, remote, first])
+        XCTAssertEqual(menu.selectedItem?.representedObject as? String, installed.id)
+        XCTAssertEqual(menu.indexOfSelectedItem, 0)
+        XCTAssertEqual(controller.destination.serviceID, installed.id)
+    }
     func testSwitchKeepsEachComputersDraftInTheSameWindow() async throws {
         _ = NSApplication.shared
         let (first, target) = try destination()

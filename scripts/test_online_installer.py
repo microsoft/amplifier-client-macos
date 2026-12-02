@@ -84,6 +84,14 @@ class OnlineInstallerTests(unittest.TestCase):
         package = document.findall('pkg-ref')[0]
         self.assertEqual(package.attrib['onConclusion'], 'None')
         self.assertEqual(package.text, 'component.pkg')
+        # Apple's schema combines same-ID references; the archive URL and
+        # normal close requirement must be in separate references.
+        references = document.findall('pkg-ref')
+        self.assertEqual(len(references), 2)
+        self.assertEqual(references[1].attrib, {'id': package.attrib['id']})
+        self.assertIsNone(references[1].text)
+        self.assertEqual([app.attrib for app in references[1].findall('must-close/app')],
+                         [{'id': 'com.microsoft.amplifier.macos'}])
         scripts = self.root / 'scripts'; MODULE.installer_scripts(scripts)
         for path in scripts.iterdir():
             subprocess.run(['/bin/sh', '-n', str(path)], check=True)

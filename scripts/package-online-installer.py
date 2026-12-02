@@ -205,7 +205,8 @@ exec '/Library/Application Support/Amplifier Installer/Amplifier Installer.app/C
 
 
 def distribution(version):
-    minimum = plistlib.loads((ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion']
+    app_info = plistlib.loads((ROOT / 'Info.plist').read_bytes())
+    minimum = app_info['LSMinimumSystemVersion']
     if not isinstance(minimum, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', minimum):
         raise ValueError('Use the native app minimum supported macOS version')
     document = ET.Element('installer-gui-script', {'minSpecVersion': '2'})
@@ -224,6 +225,11 @@ def distribution(version):
     ET.SubElement(choice, 'pkg-ref', {'id': IDENTIFIER})
     ET.SubElement(document, 'pkg-ref', {'id': IDENTIFIER, 'version': version,
                                       'onConclusion': 'None'}).text = 'component.pkg'
+    # Let Apple Installer own normal app closure before replacement. Otherwise
+    # opening the installed path can reuse an older running same-ID companion.
+    closing = ET.SubElement(document, 'pkg-ref', {'id': IDENTIFIER})
+    applications = ET.SubElement(closing, 'must-close')
+    ET.SubElement(applications, 'app', {'id': app_info['CFBundleIdentifier']})
     return ET.tostring(document, encoding='utf-8', xml_declaration=True)
 
 
