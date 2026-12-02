@@ -1,0 +1,106 @@
+name: Qualify original online Mac package on Intel
+run-name: Online Mac package ${{ inputs.candidate_run }} on Intel
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_run:
+        description: Exact successful online-installer-candidate original
+        required: true
+        type: string
+      candidate_attempt:
+        description: Original successful attempt
+        required: true
+        default: '1'
+        type: string
+      artifact:
+        description: Exact amplifier-online-installer-macos artifact ID
+        required: true
+        type: string
+      native_source:
+        description: Exact signed package native source
+        required: true
+        type: string
+      bootstrap_source:
+        description: Exact original Unified bootstrap source
+        required: true
+        type: string
+      bootstrap_sha256:
+        description: Exact original public bootstrap digest
+        required: true
+        type: string
+      qualification_source:
+        description: Exact Unified source owning the maintained state helper
+        required: true
+        type: string
+      expected_version:
+        description: Expected current public Recommended application (observe, never override selection)
+        required: true
+        type: string
+      expected_source:
+        description: Exact expected public application source
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native-intel:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'microsoft/amplifier-client-macos'
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      AMPLIFIER_HOST_SETUP_UI: '1'
+      AMPLIFIER_CONSUMER_UI_DISPOSABLE: '1'
+      GH_TOKEN: ${{ github.token }}
+      CANDIDATE_RUN: ${{ inputs.candidate_run }}
+      CANDIDATE_ATTEMPT: ${{ inputs.candidate_attempt }}
+      CANDIDATE_ARTIFACT: ${{ inputs.artifact }}
+      NATIVE_SOURCE: ${{ inputs.native_source }}
+      BOOTSTRAP_SOURCE: ${{ inputs.bootstrap_source }}
+      BOOTSTRAP_SHA256: ${{ inputs.bootstrap_sha256 }}
+      QUALIFICATION_SOURCE: ${{ inputs.qualification_source }}
+      EXPECTED_VERSION: ${{ inputs.expected_version }}
+      EXPECTED_SOURCE: ${{ inputs.expected_source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/amplifier-unified
+          ref: ${{ inputs.qualification_source }}
+          path: state-owner
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Check the bounded online package fixture
+        run: python3 -B -m unittest discover -s scripts -p 'test_online_installer_native.py'
+      - name: Install the exact signed package and verify trust, browser entry and real model
+        env:
+          CONSUMER_QUALIFICATION_OPENAI_API_KEY: ${{ secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY }}
+        run: |
+          python3 -B scripts/qualify_online_installer.py \
+            --candidate-run "$CANDIDATE_RUN" --candidate-attempt "$CANDIDATE_ATTEMPT" \
+            --artifact "$CANDIDATE_ARTIFACT" --native-source "$NATIVE_SOURCE" \
+            --bootstrap-source "$BOOTSTRAP_SOURCE" --bootstrap-sha256 "$BOOTSTRAP_SHA256" \
+            --qualification-source "$QUALIFICATION_SOURCE" --state-owner state-owner \
+            --expected-version "$EXPECTED_VERSION" --expected-source "$EXPECTED_SOURCE" \
+            --target darwin-x86_64 --output "$RUNNER_TEMP/online-installer-native"
+      - name: Remove only the exact private connection file
+        if: always()
+        run: python3 -B scripts/qualify_online_installer.py cleanup-private --output "$RUNNER_TEMP/online-installer-native"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: online-installer-native-intel
+          path: |
+            ${{ runner.temp }}/online-installer-native/result.json
+            ${{ runner.temp }}/online-installer-native/private-cleanup-result.json
+            ${{ runner.temp }}/online-installer-native/signin.png
+          if-no-files-found: warn

@@ -1,0 +1,128 @@
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import qualify_online_installer as fixture
+
+
+class OriginalPackageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        folder = self.root / 'online-installer'; folder.mkdir()
+        evidence = self.root / 'online-installer-evidence'; evidence.mkdir()
+        self.package = folder / 'Amplifier-Installer.pkg'; self.package.write_bytes(b'original signed fixture')
+        self.args = SimpleNamespace(artifact=42, native_source='a' * 40,
+            bootstrap_source='b' * 40, bootstrap_sha256='c' * 64)
+        self.original = {'source': self.args.bootstrap_source, 'bootstrapSHA256': self.args.bootstrap_sha256}
+        selected = evidence / 'selected-original.json'; selected.write_text(json.dumps(self.original))
+        self.receipt = {'schemaVersion': 1, 'kind': 'amplifier-online-installer-macos',
+            'nativeSource': self.args.native_source, 'bootstrapSource': self.args.bootstrap_source,
+            'bootstrapSHA256': self.args.bootstrap_sha256, 'architectures': ['arm64', 'x86_64'],
+            'signed': True, 'notarized': True, 'notaryRequest': 'original-notary',
+            'bootstrapOriginal': self.original, 'bootstrapOriginalSHA256': fixture.common.sha(selected),
+            'asset': {'name': self.package.name, 'size': self.package.stat().st_size,
+                      'sha256': fixture.common.sha(self.package)}}
+        (folder / 'NOTARY.json').write_text(json.dumps({'status': 'Accepted', 'id': 'original-notary'}))
+        self.proof = {'artifactId': 42, 'source': self.args.native_source}
+        self.write()
+
+    def write(self):
+        (self.root / 'online-installer/ONLINE-INSTALLER.json').write_text(json.dumps(self.receipt))
+
+    def test_accepts_original_universal_package_and_bootstrap_binding(self):
+        self.assertEqual(fixture.check_candidate(self.root, self.proof, self.args)[1], self.package)
+
+    def test_refuses_source_notary_architecture_and_original_substitution(self):
+        for field, changed in [('nativeSource', 'd' * 40), ('bootstrapSource', 'd' * 40),
+            ('bootstrapSHA256', 'd' * 64), ('signed', False), ('notarized', False),
+            ('notaryRequest', 'another'), ('architectures', ['arm64']),
+            ('bootstrapOriginalSHA256', 'd' * 64)]:
+            with self.subTest(field=field):
+                old = copy.deepcopy(self.receipt)
+                self.receipt[field] = changed; self.write()
+                with self.assertRaises(ValueError):
+                    fixture.check_candidate(self.root, self.proof, self.args)
+                self.receipt = old
+        self.write()
+        with self.assertRaises(ValueError):
+            fixture.check_candidate(self.root, dict(self.proof, artifactId=43), self.args)
+
+    def test_refuses_changed_signed_bytes(self):
+        self.package.write_bytes(b'other signed candidate')
+        with self.assertRaises(ValueError):
+            fixture.check_candidate(self.root, self.proof, self.args)
+
+
+class JourneyBoundaryTests(unittest.TestCase):
+    def test_clean_browser_requires_actual_login_form_not_interstitial(self):
+        page = '<form method="post" action="/login?next=%2F"><input name="username"><input name="password" type="password"></form>'
+        fixture.check_browser(page)
+        for other in ['<h1>Privacy error</h1>', page + 'ERR_CERT_AUTHORITY_INVALID',
+                      page + 'chrome-error://chromewebdata/', page.replace('/login', '/other'),
+                      page.replace('name="password"', 'name="something"')]:
+            with self.subTest(page=other), self.assertRaises(ValueError):
+                fixture.check_browser(other)
+
+    def test_fresh_binding_refuses_retained_home_or_other_source(self):
+        root = Path('/Users/runner/Library/Application Support/Amplifier')
+        args = SimpleNamespace(target='darwin-x86_64', expected_version='1.2.3', expected_source='a' * 40)
+        record = {'phase': 'complete', 'root': str(root), 'home': str(root / 'app'),
+            'launcher': str(root / 'bin/amplifier-unified'), 'bootstrap': str(root / 'bootstrap/python'),
+            'target': args.target, 'version': args.expected_version, 'revision': args.expected_source}
+        fixture.check_installed(record, root, args)
+        for change in [{'paths': {'home': '/Users/runner/.amplifier-unified'}},
+                       {'home': '/Users/runner/.amplifier-unified'}, {'revision': 'b' * 40},
+                       {'target': 'darwin-aarch64'}, {'phase': 'preparing'}]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                fixture.check_installed(dict(record, **change), root, args)
+
+    def test_kept_host_refused_before_any_directory_effect(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(Path, 'mkdir') as mkdir:
+            with self.assertRaises(ValueError):
+                fixture.Journey(SimpleNamespace())
+            mkdir.assert_not_called()
+
+    def test_incomplete_original_installation_never_enters_cleanup_effects(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            journey = fixture.Journey.__new__(fixture.Journey)
+            journey.output = Path(temporary); journey.private = Path(temporary)
+            journey.connection = Path(temporary) / 'connection.json'
+            journey.root = Path(temporary) / 'install'
+            journey.installer = SimpleNamespace(poll=lambda: None)
+            journey.initialized = True; journey.installation_started = True
+            journey.report = {'ok': False}
+            with (patch.object(journey, 'state') as state, patch.object(journey, 'run') as run,
+                  patch.dict(os.environ, {'RUNNER_TEMP': str(Path(temporary).parent)})):
+                journey.finish()
+            state.assert_not_called(); run.assert_not_called()
+            self.assertTrue(journey.report['cleanup']['installerStillRunning'])
+
+
+class PrivateCleanupTests(unittest.TestCase):
+    def test_removes_only_same_inode_and_refuses_link(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / 'home'; home.mkdir()
+            output = Path(temporary) / 'result'; output.mkdir()
+            directory = home / 'Library/Caches/AmplifierOnlineQualification' / ('a' * 32)
+            directory.mkdir(parents=True)
+            path = directory / 'connection.json'; path.write_text('private fixture'); path.chmod(0o600)
+            info = path.stat()
+            (output / 'private-cleanup.json').write_text(json.dumps({'path': str(path),
+                'uid': info.st_uid, 'device': info.st_dev, 'inode': info.st_ino}))
+            with patch.object(Path, 'home', return_value=home), patch.dict(os.environ, {'RUNNER_TEMP': temporary}):
+                alias = directory / 'alias'; os.link(path, alias)
+                with self.assertRaises(ValueError): fixture.cleanup_private(output)
+                self.assertTrue(path.exists()); alias.unlink()
+                fixture.cleanup_private(output)
+                self.assertFalse(path.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

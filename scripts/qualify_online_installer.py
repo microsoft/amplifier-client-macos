@@ -1,0 +1,341 @@
+"""One fresh online-package journey in an explicitly disposable hosted Mac.
+
+Uses the real signed package and Installer engine. Hosted sudo is preauthorized;
+this does not prove Apple's administrator-password UI or physical Intel hardware.
+The clean browser proves normal TLS and the sign-in page, without authenticating
+as the runner. The canonical installed fixture separately proves a real model.
+No account password, authorization policy or browser credential is changed.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+import qualify_host_setup_ui as common
+
+REPOSITORY = 'microsoft/amplifier-client-macos'
+BUNDLE = 'com.microsoft.amplifier.online-installer'
+INSTALLED = Path('/Library/Application Support/Amplifier Installer')
+EXECUTABLE = INSTALLED / 'Amplifier Installer.app/Contents/MacOS/AmplifierPackageInstaller'
+CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+
+
+class Refusal(ValueError):
+    """A fixed fixture-authored explanation, safe for its finite report."""
+
+
+def require(value, message):
+    if not value:
+        raise Refusal(message)
+
+
+def check_candidate(folder, proof, args):
+    receipt = json.loads((folder / 'online-installer/ONLINE-INSTALLER.json').read_bytes())
+    notary = json.loads((folder / 'online-installer/NOTARY.json').read_bytes())
+    package = folder / 'online-installer/Amplifier-Installer.pkg'
+    require(proof['artifactId'] == args.artifact
+            and proof['source'] == args.native_source
+            and receipt.get('schemaVersion') == 1
+            and receipt.get('kind') == 'amplifier-online-installer-macos'
+            and receipt.get('nativeSource') == args.native_source
+            and receipt.get('bootstrapSource') == args.bootstrap_source
+            and receipt.get('bootstrapSHA256') == args.bootstrap_sha256
+            and receipt.get('architectures') == ['arm64', 'x86_64']
+            and receipt.get('signed') is True and receipt.get('notarized') is True
+            and notary.get('status') == 'Accepted'
+            and notary.get('id') == receipt.get('notaryRequest'),
+            'The original signed package selection changed')
+    selected = folder / 'online-installer-evidence/selected-original.json'
+    original = json.loads(selected.read_bytes())
+    require(receipt.get('bootstrapOriginal') == original
+            and receipt.get('bootstrapOriginalSHA256') == common.sha(selected)
+            and original.get('source') == args.bootstrap_source
+            and original.get('bootstrapSHA256') == args.bootstrap_sha256,
+            'The original bootstrap selection changed')
+    require(not package.is_symlink() and package.is_file()
+            and receipt.get('asset') == {'name': package.name, 'size': package.stat().st_size,
+                                          'sha256': common.sha(package)},
+            'The original signed package bytes changed')
+    return receipt, package
+
+
+def check_installed(record, root, args):
+    require(record.get('phase') == 'complete' and record.get('root') == str(root)
+            and record.get('home') == str(root / 'app')
+            and record.get('launcher') == str(root / 'bin/amplifier-unified')
+            and record.get('bootstrap') == str(root / 'bootstrap/python')
+            and record.get('target') == args.target
+            and record.get('version') == args.expected_version
+            and record.get('revision') == args.expected_source,
+            'The fresh installation differs from the selected public application')
+    # This is a fresh case, never an adoption of an existing shared home.
+    require(record.get('paths') in (None, {k: str(root / n) for k, n in
+            [('home', 'app'), ('shared', 'shared'), ('ownership', 'ownership'), ('workspace', 'workspace')]}),
+            'Fresh setup retained another installation data root')
+
+
+def check_browser(dom):
+    require('chrome-error://' not in dom and 'ERR_CERT_' not in dom
+            and re.search(r'<form\b[^>]*action=["\']/login(?:\?[^"\']*)?["\']', dom)
+            and re.search(r'<input\b[^>]*name=["\']password["\']', dom)
+            and re.search(r'<input\b[^>]*name=["\']username["\']', dom),
+            'The clean browser did not render the normal trusted sign-in page')
+
+
+class Journey:
+    def __init__(self, args):
+        console_uid = Path('/dev/console').stat().st_uid if sys.platform == 'darwin' else 0
+        common.hosted_guard(os.environ, sys.platform, os.getuid(), Path.home(),
+                            pwd.getpwuid(os.getuid()).pw_dir, console_uid)
+        require(pwd.getpwuid(os.getuid()).pw_name == 'runner' and os.getuid() == 501
+                and Path.home() == Path('/Users/runner'), 'Use the original disposable hosted runner account')
+        self.args = args
+        self.output = args.output.resolve()
+        temporary = Path(os.environ['RUNNER_TEMP']).resolve()
+        require(self.output.is_relative_to(temporary) and self.output != temporary,
+                'Keep evidence in this hosted job temporary directory')
+        self.output.mkdir(mode=0o700, parents=True, exist_ok=False)
+        self.private = Path.home() / 'Library/Caches/AmplifierOnlineQualification' / uuid.uuid4().hex
+        self.private.mkdir(mode=0o700, parents=True, exist_ok=False)
+        self.connection = self.private / 'connection.json'
+        self.root = Path.home() / 'Library/Application Support/Amplifier'
+        self.installer = None
+        self.installation_started = False
+        self.initialized = False
+        self.registration_sha256 = None
+        self.phase = 'preflight'
+        self.report = {'schemaVersion': 1, 'ok': False, 'target': args.target,
+            'physicalHardware': False, 'adminApproval': 'hosted preauthorized sudo',
+            'administratorPasswordUITested': False, 'browserAuthenticated': False,
+            'startedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+
+    def run(self, command, *, input=None, timeout=60, check=True):
+        result = subprocess.run([str(x) for x in command], input=input, text=True,
+                                capture_output=True, timeout=timeout)
+        require(not check or result.returncode == 0,
+                f'{self.phase} command did not complete (exit {result.returncode})')
+        return result
+
+    def window(self, action='inspect', button='', pid=None):
+        # Read only the one public native confirmation, never SecurityAgent.
+        result = json.loads(self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
+            BUNDLE, action, button, str(pid or '')], input=common.JXA, timeout=20).stdout)
+        if result.get('pid'):
+            actual = self.run(['/bin/ps', '-p', str(result['pid']), '-o', 'comm=']).stdout.strip()
+            require(actual == str(EXECUTABLE), 'The native confirmation process changed')
+        return result
+
+    def wait_button(self, name, *, title, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            require(self.installer.poll() is None, 'Installer exited before its native confirmation')
+            view = self.window()
+            self.report['lastNativeWindow'] = {k: view.get(k) for k in ('present', 'pid', 'title', 'buttons', 'texts')}
+            require('Setup needs attention' not in view.get('texts', []),
+                    'The original native Setup reported that attention is needed')
+            if view.get('present') and any(b['name'] == name and b['enabled'] for b in view['buttons']):
+                require(title in view.get('texts', []), 'The native confirmation is for another operation')
+                self.report.setdefault('nativeWindows', []).append({'title': title, 'button': name, 'pid': view['pid']})
+                return view
+            time.sleep(1)
+        raise TimeoutError('The original Installer operation has not reached its expected confirmation')
+
+    def state(self, operation, **extra):
+        request = {'schemaVersion': 1, 'operation': operation, 'case': 'online-fresh',
+            'privateDirectory': str(self.private), 'installationRoot': str(self.root),
+            'expectedVersion': self.args.expected_version, 'expectedRevision': self.args.expected_source,
+            **extra}
+        result = self.run([self.root / 'bootstrap/python/bin/python3.13', '-B', '-I',
+            self.args.state_owner / 'tests/fixtures/consumer_macos_ui_state.py'],
+            input=json.dumps(request), timeout=900)
+        value = json.loads(result.stdout)
+        require(value.get('schemaVersion') == 1 and value.get('ok') is True,
+                'The canonical installed helper did not confirm ' + operation)
+        return value
+
+    def trust_receipt(self):
+        network = json.loads(common.owned_file(self.root / 'app/config/consumer-network.json'))
+        identity = network.get('installationId')
+        require(isinstance(identity, str) and re.fullmatch('[a-f0-9]{32}', identity), 'Invalid installed network identity')
+        value = json.loads(self.run(['sudo', '-n', '/bin/cat', INSTALLED / 'Trust' / (identity + '.json')]).stdout)
+        require(value.get('installationID') == identity and value.get('uid') == os.getuid()
+                and value.get('root') == str(self.root) and value.get('home') == str(self.root / 'app'),
+                'The saved trust belongs to another installation')
+        return identity, {k: value[k] for k in ('installationID', 'phase', 'owned', 'derSHA256')}
+
+    def execute(self, key):
+        a = self.args
+        common.hosted_guard(os.environ, sys.platform, os.getuid(), Path.home(),
+                            pwd.getpwuid(os.getuid()).pw_dir, Path('/dev/console').stat().st_uid)
+        arch = {'arm64': 'aarch64', 'x86_64': 'x86_64'}.get(platform.machine())
+        require(a.target == 'darwin-' + str(arch), 'This runner has the wrong architecture')
+        require(not any(os.path.lexists(p) for p in [self.root, INSTALLED,
+            Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist',
+            Path.home() / '.amplifier-unified', Path.home() / '.amplifier']),
+            'This runner already contains an installation; keep it unchanged')
+        require(CHROME.is_file(), 'This runner lacks the existing Chrome browser')
+        common.preflight_state_owner(a.state_owner, a.qualification_source, self.run)
+        require(bool(key), 'The scoped configured API key is missing')
+        self.run(['sudo', '-n', 'true'])
+        package_owner = common.module(Path(__file__).with_name('package-online-installer.py'))
+        handoff = package_owner.shared_module(a.state_owner, a.qualification_source, 'consumer_release_handoff')
+        folder = self.output / 'original'
+        proof = handoff.Github().artifact(REPOSITORY,
+            {'runId': str(a.candidate_run), 'attempt': a.candidate_attempt, 'source': a.native_source},
+            workflows=['online-installer-candidate.yml'], name='amplifier-online-installer-macos', destination=folder)
+        metadata, package = check_candidate(folder, proof, a)
+        self.report.update(original=proof, package=metadata['asset'], nativeSource=a.native_source)
+        self.phase = 'native-package-verification'
+        for command in [['pkgutil', '--check-signature', package], ['xcrun', 'stapler', 'validate', package],
+                        ['spctl', '--assess', '--type', 'install', '--verbose=2', package]]:
+            self.run(command, timeout=90)
+        self.report['signatureStapleGatekeeper'] = True
+        self.phase = 'native-package-install'
+        # No raw system install log is read or uploaded. The child outputs stay
+        # private to this disposable job; even an error report exposes no values.
+        self.installer = subprocess.Popen(['sudo', '-n', '/usr/sbin/installer', '-pkg', str(package), '-target', '/'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.installation_started = True
+        view = self.wait_button('Continue', title='Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name, seconds=90)
+        self.window('click', 'Continue', view['pid'])
+        self.phase = 'native-package-ready'
+        view = self.wait_button('Done', title='Amplifier is ready', seconds=1800)
+        self.window('click', 'Done', view['pid'])
+        require(self.installer.wait(timeout=30) == 0, 'The original Installer did not confirm success')
+        self.report['installerCompleted'] = True
+        record = json.loads(common.owned_file(self.root / 'consumer-installation.json'))
+        check_installed(record, self.root, a)
+        observed = self.state('observe')
+        require(observed.get('authenticated') is True and observed.get('consumer') is True
+                and observed.get('serviceReady') is True, 'The installed service is not authenticated and ready')
+        self.report['installed'] = {k: observed.get(k) for k in ('authenticated', 'consumer', 'serviceReady', 'version', 'revision')}
+        registration = Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist'
+        self.registration_sha256 = hashlib.sha256(common.owned_file(registration)).hexdigest()
+        identity, receipt = self.trust_receipt()
+        require(receipt['phase'] == 'installed', 'The native trust import is not confirmed')
+        self.report['trust'] = receipt
+        self.phase = 'clean-browser-signin'
+        network = json.loads(common.owned_file(self.root / 'app/config/consumer-network.json'))
+        port = network.get('port'); require(type(port) is int and 1 <= port <= 65535, 'Invalid installed port')
+        origin = 'https://localhost:' + str(port)
+        browser = self.run([CHROME, '--headless=new', '--no-first-run', '--no-default-browser-check',
+            '--user-data-dir=' + str(self.private / 'chrome'), '--virtual-time-budget=10000',
+            '--screenshot=' + str(self.output / 'signin.png'), '--dump-dom', origin], timeout=60)
+        check_browser(browser.stdout)
+        self.report['browser'] = {'normalTLS': True, 'cleanProfile': True, 'signInPage': True,
+            'authenticated': False, 'mode': 'installed Chrome headless', 'origin': origin,
+            'domSHA256': hashlib.sha256(browser.stdout.encode()).hexdigest()}
+        self.phase = 'real-installed-model'
+        with open(self.connection, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as output:
+            json.dump(common.connection_input(key, 'gpt-6.2-sol', 'https://api.openai.com/v1'), output)
+        info = self.connection.lstat()
+        (self.output / 'private-cleanup.json').write_text(json.dumps({'path': str(self.connection),
+            'uid': info.st_uid, 'device': info.st_dev, 'inode': info.st_ino}) + '\n')
+        nonce = 'AMPLIFIER-ONLINE-' + uuid.uuid4().hex.upper()
+        self.initialized = True
+        model = self.state('initialize', connectionFile=str(self.connection), nonce=nonce)
+        self.report['model'] = common.check_model(model, nonce)
+        self.report['ok'] = True
+
+    def finish(self):
+        cleanup = {'privateConnectionRemoved': False, 'serviceRemoved': False, 'trustRemoved': False,
+                   'remainingFiles': 'disposed by original GitHub-hosted job lifecycle',
+                   'guestDisposalObservedByThisProcess': False}
+        live = self.installer is not None and self.installer.poll() is None
+        cleanup['installerStillRunning'] = live
+        try:
+            if not live and self.initialized:
+                cleanup['model'] = self.state('cleanup')
+            if self.installation_started and not live and (self.root / 'consumer-installation.json').is_file():
+                record = json.loads(common.owned_file(self.root / 'consumer-installation.json'))
+                check_installed(record, self.root, self.args)
+                registration = Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist'
+                require(self.registration_sha256 is not None and
+                        hashlib.sha256(common.owned_file(registration)).hexdigest() == self.registration_sha256,
+                        'The owned service changed before cleanup')
+                self.run([self.root / 'bin/amplifier-unified', 'service', 'uninstall'], timeout=45)
+                cleanup['serviceRemoved'] = not (Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist').exists()
+                identity, receipt = self.trust_receipt()
+                if receipt['phase'] == 'installed':
+                    self.run(['sudo', '-n', EXECUTABLE, 'remove-trust', identity], timeout=45)
+                    cleanup['trustRemoved'] = self.trust_receipt()[1]['phase'] == 'removed'
+        except Exception as error:
+            cleanup['errorType'] = type(error).__name__
+        finally:
+            try:
+                cleanup_private(self.output)
+            except Exception as error:
+                cleanup['privateCleanupErrorType'] = type(error).__name__
+            cleanup['privateConnectionRemoved'] = not self.connection.exists()
+        self.report['cleanup'] = cleanup
+        self.report['ok'] = (self.report['ok'] and not live and cleanup['privateConnectionRemoved']
+                             and cleanup['serviceRemoved'] and cleanup['trustRemoved'])
+        self.report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        (self.output / 'result.json').write_text(json.dumps(self.report, indent=2) + '\n')
+
+
+def main():
+    if sys.argv[1:2] == ['cleanup-private']:
+        parser = argparse.ArgumentParser(description='Remove only this job\'s exact private connection file')
+        parser.add_argument('--output', type=Path, required=True)
+        args = parser.parse_args(sys.argv[2:])
+        cleanup_private(args.output)
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('candidate-run', 'candidate-attempt', 'artifact'):
+        parser.add_argument('--' + name, type=int, required=True)
+    for name in ('native-source', 'bootstrap-source', 'bootstrap-sha256', 'qualification-source',
+                 'expected-version', 'expected-source', 'target'):
+        parser.add_argument('--' + name, required=True)
+    parser.add_argument('--state-owner', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    key = os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', '')
+    journey = Journey(args)
+    try:
+        journey.execute(key)
+    except Exception as error:
+        journey.report['failure'] = {'phase': journey.phase, 'errorType': type(error).__name__}
+        if isinstance(error, Refusal):
+            journey.report['failure']['reason'] = str(error)
+    finally:
+        del key
+        journey.finish()
+    # Only finite status reaches logs. No helper stdout or raw system logs.
+    print(json.dumps({'ok': journey.report['ok'], 'failure': journey.report.get('failure')}))
+    return 0 if journey.report['ok'] else 1
+
+
+def cleanup_private(output):
+    temporary = Path(os.environ['RUNNER_TEMP']).resolve()
+    output = output.resolve()
+    require(output.is_relative_to(temporary) and output != temporary, 'Cleanup output is outside this job')
+    marker = output / 'private-cleanup.json'
+    if not marker.exists():
+        return
+    record = json.loads(common.owned_file(marker))
+    path = Path(record['path'])
+    require(path.parent.parent == Path.home() / 'Library/Caches/AmplifierOnlineQualification'
+            and re.fullmatch('[a-f0-9]{32}', path.parent.name) and path.name == 'connection.json',
+            'The private cleanup path differs from this fixture')
+    if os.path.lexists(path):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077 and (info.st_uid, info.st_dev, info.st_ino)
+                == (record['uid'], record['device'], record['inode']), 'The private connection file changed owner')
+        path.unlink()
+    (output / 'private-cleanup-result.json').write_text(json.dumps({'connectionFileAbsent': True}) + '\n')
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
