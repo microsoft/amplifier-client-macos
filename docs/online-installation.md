@@ -61,6 +61,15 @@ certificate name or removes user trust, private keys or an installation. Removal
 evidence remains. The installed bootstrap stays for repair, but no privileged
 process remains after Installer exits.
 
+Security's trust-setting readback includes the policy name that it derives from
+the SSL policy. The exact-rule reader accepts that `sslServer` name, still
+requiring only SSL-server trust-root with no extra restrictions or permissions.
+The existing receipt retains the native setter's status for diagnosis; that
+number never authorizes another trust request. The opt-in `machine_trust_roundtrip`
+case in `checks.yml` exercises the actual importer/readback/remover on a disposable
+hosted Intel Mac, preserving bounded native statuses and rule shape. It uses no
+model, password or signed-package rebuild and does not prove Installer interaction.
+
 ## Build and qualification
 
 `scripts/package-online-installer.py` requires a clean exact Unified checkout,

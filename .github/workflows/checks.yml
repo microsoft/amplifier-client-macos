@@ -4,10 +4,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      machine_trust_roundtrip:
+        description: Only the bounded no-model trust roundtrip on a disposable Intel Mac
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.machine_trust_roundtrip
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -56,3 +62,31 @@ jobs:
           test -s Amplifier-macOS.dmg
           test -s Amplifier-macOS.zip
           test -s BUILD-INFO.json
+  machine-trust:
+    if: github.event_name == 'workflow_dispatch' && inputs.machine_trust_roundtrip
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Compile the production trust owner and bounded native check
+        run: |
+          swiftc Sources/PackageInstallerKit/PackagePolicy.swift \
+            Sources/PackageInstallerKit/CertificateShape.swift \
+            Sources/PackageInstallerKit/RootReceiptStore.swift \
+            Sources/PackageInstallerKit/MachineTrust.swift \
+            Checks/MachineTrust/main.swift -o "$RUNNER_TEMP/machine-trust-check"
+      - name: Verify and remove only the exact synthetic machine trust
+        run: |
+          sudo -n /usr/bin/env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+            AMPLIFIER_MACHINE_TRUST_CHECK=1 "$RUNNER_TEMP/machine-trust-check" \
+            "$GITHUB_WORKSPACE/Tests/PackageInstallerKitTests/Fixtures" \
+            "$RUNNER_TEMP/machine-trust-result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: machine-trust-roundtrip-intel
+          path: ${{ runner.temp }}/machine-trust-result.json
+          if-no-files-found: warn
