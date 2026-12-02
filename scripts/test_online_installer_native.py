@@ -142,7 +142,7 @@ class JourneyBoundaryTests(unittest.TestCase):
     def test_model_proof_precedes_browser_and_cleanup_survives_either_failure(self):
         for outcome in ('success', 'browser-timeout', 'model-error'):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
-                base = Path(temporary); home = base / 'home'; home.mkdir()
+                base = Path(temporary).resolve(); home = base / 'home'; home.mkdir()
                 output = base / 'result'; output.mkdir()
                 private = home / 'Library/Caches/AmplifierOnlineQualification' / ('a' * 32)
                 private.mkdir(mode=0o700, parents=True)
