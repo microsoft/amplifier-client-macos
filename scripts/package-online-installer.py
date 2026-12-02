@@ -159,9 +159,11 @@ def stage(root, *, executable, bootstrap, config, version, build):
     binary.parent.mkdir(parents=True); resources.mkdir()
     shutil.copyfile(executable, binary); binary.chmod(0o755)
     shutil.copyfile(bootstrap, resources / 'amplifier-unified-bootstrap.pyz')
+    shutil.copyfile(ROOT / 'Assets/Amplifier.icns', resources / 'Amplifier.icns')
     (resources / 'bootstrap.json').write_text(json.dumps(config, sort_keys=True, indent=2) + '\n')
     info = {'CFBundleIdentifier': IDENTIFIER, 'CFBundleName': 'Amplifier Installer',
             'CFBundleDisplayName': 'Amplifier Installer', 'CFBundleExecutable': binary.name,
+            'CFBundleIconFile': 'Amplifier.icns',
             'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version,
             'CFBundleVersion': build, 'LSMinimumSystemVersion': '13.0', 'NSHighResolutionCapable': True}
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
@@ -277,6 +279,7 @@ def main():
         temporary = Path(temporary)
         app = stage(temporary / 'root', executable=executable, bootstrap=args.bootstrap, config=config,
                     version=info['CFBundleShortVersionString'], build=info['CFBundleVersion'])
+        run(sys.executable, ROOT / 'scripts/package-app-icon.py', app, ROOT / 'Assets/Amplifier.icns')
         for name, notice_source in notices.items():
             destination = app / 'Contents/Resources/Python Notices' / name
             destination.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(notice_source, destination)
