@@ -66,7 +66,8 @@ public struct ServiceRegistry: Codable, Equatable {
     public func managedWorkspace() throws -> RegisteredService? {
         let managed = services.filter { $0.managedLocal != nil }
         guard managed.count <= 1 else {
-            throw HostSetupError.incomplete("More than one local installation is saved. Choose the computer you want to open in Settings.")
+            throw NSError(domain: "Amplifier.InstalledComputer", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "More than one local installation is saved. Choose the computer you want to open in Settings."])
         }
         return managed.first
     }
