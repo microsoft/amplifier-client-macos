@@ -1,7 +1,9 @@
 #if os(macOS)
 import AppKit
+import Carbon
 import ClientCore
 import HostSetupKit
+import WorkspaceKit
 import CryptoKit
 import Darwin
 import Security
@@ -43,6 +45,9 @@ enum Keychain {
     // App-owned connection and delivery state is shared by every native surface.
     private let defaults = UserDefaults.standard
     private let updater = AppUpdater()
+    private let workspaces = WorkspaceWindows()
+    private var localOperation = false
+    private var quitting = false
     private let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Amplifier for Mac/journal.json")
     private var journal = Journal()
@@ -83,7 +88,10 @@ enum Keychain {
     private var bubblesOpen = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        ClientFirstRun.apply(defaults, existingFiles: FileManager.default.fileExists(atPath: journalURL.path))
+        NSApp.setActivationPolicy(.regular)
+        installApplicationMenu()
+        workspaces.manageConnections = { [weak self] in self?.showServiceSettings() }
         do {
             try FileManager.default.createDirectory(at: journalURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -174,7 +182,10 @@ enum Keychain {
             name: NSWorkspace.didWakeNotification, object: nil)
         updater.start()
         connect()
-        if registry.services.isEmpty {
+        let passiveLaunch = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool == false
+            || NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if consumeInstalledComputer(open: !passiveLaunch) { return }
+        if registry.services.isEmpty && !passiveLaunch {
             if HostSetupRunner.available {
                 hostSetup = HostSetupWindow { [weak self] address in
                     guard let self else { return }
@@ -183,8 +194,50 @@ enum Keychain {
                     else { self.settings?.showConnection() }
                 }
                 hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
-            } else { showSettings() }
+            } else { showLocalComputer() }
+        } else if !passiveLaunch { openHost() }
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if consumeInstalledComputer(open: true) { return false }
+        if !flag { openHost() }
+        return false
+    }
+    private func installApplicationMenu() {
+        let root = NSMenu()
+        func section(_ title: String) -> NSMenu {
+            let item = root.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title); item.submenu = menu; return menu
         }
+        let app = section("Amplifier")
+        app.addItem(withTitle: "About Amplifier", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide Amplifier", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Quit Amplifier", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let file = section("File")
+        file.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "n").target = self
+        file.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Use This Mac…", action: #selector(showLocalComputer), keyEquivalent: "").target = self
+        file.addItem(.separator())
+        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let edit = section("Edit")
+        for (title, action, key) in [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"),
+                                    ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+                                    ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+            edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        let view = section("View")
+        for (title, action, key) in [("Reload", "reloadPage:", "r"), ("Zoom In", "zoomIn:", "+"),
+                                    ("Zoom Out", "zoomOut:", "-"), ("Actual Size", "actualSize:", "0")] {
+            view.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        view.addItem(withTitle: "Show or Hide Tempo", action: #selector(toggleTempo), keyEquivalent: "").target = self
+        let window = section("Window")
+        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        NSApp.windowsMenu = window; NSApp.mainMenu = root
     }
     func applicationWillTerminate(_ notification: Notification) {
         for connection in orderedConnections { connection.stop() }
@@ -230,8 +283,8 @@ enum Keychain {
         }
         guard connections[state.registration.id] === state, state.owns(client) else { return }
         if state.registration.hostIdentity == nil {
-            var record = state.registration; record.hostIdentity = value.hostIdentity
-            var next = registry; next.replace(record)
+            var next = registry
+            guard let record = next.identify(state.registration.id, hostIdentity: value.hostIdentity) else { return }
             do { try saveRegistry(next); state.registration = record }
             catch { state.stop(); state.status = error.localizedDescription; rebuildMenu(); return }
         }
@@ -347,7 +400,9 @@ enum Keychain {
                     if isNew { deliverNotificationReply(entry) }
                 } catch { status = error.localizedDescription; rebuildMenu() }
             } else if response.actionIdentifier != UNNotificationDismissActionIdentifier {
-                if let url = try? Endpoint(endpoint).chatURL(sessionID) { WebAppOpener.open(url) }
+                if let service = registry.service(address: endpoint), service.hostIdentity == hostID {
+                    workspaces.open(service, chat: sessionID)
+                }
             }
         }
     }
@@ -400,6 +455,7 @@ enum Keychain {
     }
     private func rebuildMenu() {
         guard item != nil else { return }
+        workspaces.update(registry.services)
         updateSettingsServices()
         let menu = NSMenu()
         let attention = online.flatMap { state in
@@ -411,12 +467,15 @@ enum Keychain {
         let work = online.reduce(0) { $0 + ($1.latest?.workingCount ?? 0) }
         let unavailable = orderedConnections.filter { !$0.connected && !$0.registration.paused }.count
         let bubbleCount = activityRows().count
-        let detail = connected ? "\(bubbleCount) chat\(bubbleCount == 1 ? "" : "s") · \(work) working" + (unavailable > 0 ? " · \(unavailable) unavailable" : "") : "No services connected"
+        let workspaceOnly = registry.services.filter { $0.workspaceOnly == true && !$0.paused }.count
+        let detail = connected ? "\(bubbleCount) chat\(bubbleCount == 1 ? "" : "s") · \(work) working" + (unavailable > 0 ? " · \(unavailable) unavailable" : "") : (workspaceOnly > 0 ? "\(workspaceOnly) computers · Tempo not enabled" : "No services connected")
         sprite.update(connected: connected, connecting: connecting, working: work, items: attention, scope: "services")
         menu.addItem(withTitle: detail, action: nil, keyEquivalent: "").isEnabled = false
         let compose = menu.addItem(withTitle: "New message…", action: #selector(newMessage), keyEquivalent: "n")
         compose.target = self; compose.isEnabled = connected
         menu.addItem(withTitle: "Open Amplifier", action: #selector(openHost), keyEquivalent: "o").target = self
+        menu.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
         item.button?.title = ""; menuAttention.isHidden = unread == 0; item.button?.toolTip = detail
         let services = menu.addItem(withTitle: "Services", action: nil, keyEquivalent: "")
         let serviceMenu = NSMenu(); serviceMenu.autoenablesItems = false
@@ -762,7 +821,7 @@ enum Keychain {
     private func open(_ target: ServiceTarget) {
         guard let state = connections[target.serviceID], state.connected,
               target.matches(service: state.registration, hostIdentity: state.latest?.hostIdentity) else { return }
-        WebAppOpener.open(target.url)
+        workspaces.open(state.registration, chat: target.sessionID)
     }
     @objc private func retry(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
@@ -772,16 +831,157 @@ enum Keychain {
     @objc private func openReplyChat(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
               let entry = journal.replies.first(where: { $0.id == id }),
-              let url = try? Endpoint(entry.endpoint).chatURL(entry.sessionID) else { return }
-        WebAppOpener.open(url)
+              let service = registry.service(address: entry.endpoint), service.hostIdentity == entry.hostIdentity else { return }
+        workspaces.open(service, chat: entry.sessionID)
     }
     @objc private func openChat(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? ServiceTarget else { return }
         open(target)
     }
     @objc private func openHost() {
-        if let selected { WebAppOpener.open(selected.registration.endpoint.url, focusExisting: true) }
+        if let selected { openWorkspace(selected.registration) }
         else { showServiceSettings() }
+    }
+    @objc private func newWorkspace() {
+        if workspaces.hasVisibleWindow { workspaces.newWindow() }
+        else if let selected { openWorkspace(selected.registration, newWindow: true) }
+        else { showServiceSettings() }
+    }
+    @objc private func openInBrowser() {
+        if workspaces.hasVisibleWindow { workspaces.openBrowser() }
+        else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
+    }
+    private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false) {
+        guard !service.paused else { showServiceSettings(); return }
+        guard let local = service.managedLocal else { workspaces.open(service, newWindow: newWindow); return }
+        guard !localOperation else { return }
+        localOperation = true
+        Task {
+            defer { localOperation = false }
+            do {
+                let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: local.root)) }.value
+                guard observed.installation == local, registry.services.contains(service) else { throw CompanionError.changedService }
+                if !observed.ready {
+                    guard observed.stopped else { throw HostSetupError.incomplete("Amplifier is not ready yet. Check its local service before opening it again.") }
+                    _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value
+                }
+                guard registry.services.contains(service) else { throw CompanionError.changedService }
+                workspaces.open(service, newWindow: newWindow)
+            } catch { showLocalError(error) }
+        }
+    }
+    /// Normal application launch/reopen is also the Installer handoff. No
+    /// external URL, unverified origin or shared-preferences writer is added.
+    private func consumeInstalledComputer(open: Bool) -> Bool {
+        guard !localOperation else { return true }
+        let pending: InstalledAppHandoff
+        do {
+            guard let value = try InstalledAppHandoff.pending() else { return false }
+            pending = value
+        } catch { showLocalError(error); return true }
+        guard registryReady else { showLocalError(HostSetupError.incomplete("Saved computers could not be read. Your existing connections are kept.")); return true }
+        localOperation = true
+        Task {
+            var startOnOpen: RegisteredService?
+            defer {
+                localOperation = false
+                if let startOnOpen { openWorkspace(startOnOpen) }
+            }
+            do {
+                let observed = try await Task.detached {
+                    try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: pending.installation.root))
+                }.value
+                guard observed.installation == pending.installation, observed.ready || observed.stopped else {
+                    throw HostSetupError.incomplete("This Mac’s installation changed. Check it in Settings; setup will not run again automatically.")
+                }
+                var next = registry
+                let saved = try next.adoptInstalled(pending.installation)
+                try saveRegistry(next)
+                guard defaults.synchronize() else { throw HostSetupError.incomplete("The computer could not be saved. Open Amplifier again to finish connecting it; setup will not run again.") }
+                // Retrying only this local registration is idempotent if the
+                // app exits after persistence; setup/service effects never replay.
+                try pending.removeAfterRegistration()
+                connect()
+                if open && !saved.paused {
+                    if observed.ready { workspaces.open(saved) }
+                    else { startOnOpen = saved }
+                } else if open { showServiceSettings() }
+            } catch { showLocalError(error) }
+        }
+        return true
+    }
+    private func showLocalError(_ error: Error) {
+        let alert = NSAlert(); alert.messageText = "Amplifier needs attention"
+        alert.informativeText = error.localizedDescription; alert.addButton(withTitle: "OK"); alert.runModal()
+    }
+    @objc private func showLocalComputer() {
+        guard !localOperation else { return }
+        let root = HostSetupRunner.defaultInstallation
+        guard FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("bin/amplifier-unified").path) else {
+            let alert = NSAlert(); alert.messageText = "Use Amplifier on this Mac"
+            alert.informativeText = "Set up this Mac, or connect to a computer that already runs Amplifier."
+            alert.addButton(withTitle: "Set Up This Mac"); alert.addButton(withTitle: "Another Computer"); alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                let installer = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Amplifier Installer.app")
+                if FileManager.default.fileExists(atPath: installer.path) { NSWorkspace.shared.open(installer) }
+                else { NSWorkspace.shared.open(URL(string: "https://microsoft.github.io/amplifier/")!) }
+            case .alertSecondButtonReturn: showServiceSettings(); settings?.enterAddress()
+            default: break
+            }
+            return
+        }
+        localOperation = true
+        Task {
+            defer { localOperation = false }
+            do {
+                let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: root) }.value
+                guard observed.ready || observed.stopped else { throw HostSetupError.incomplete("This Mac's Amplifier is not ready. Open its installer to check it.") }
+                let alert = NSAlert(); alert.messageText = "Use this Mac's Amplifier?"
+                alert.informativeText = "Open Amplifier to start its local service. Closing a window keeps work running. Quitting Amplifier stops the service after confirmation. Your chats and settings stay in place."
+                alert.addButton(withTitle: "Use This Mac"); alert.addButton(withTitle: "Another Computer"); alert.addButton(withTitle: "Cancel")
+                let answer = alert.runModal()
+                if answer == .alertSecondButtonReturn { showServiceSettings(); settings?.enterAddress(); return }
+                guard answer == .alertFirstButtonReturn else { return }
+                let local = observed.installation
+                if observed.stopped { _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value }
+                var next = registry
+                let saved = try next.registerWorkspace(address: local.origin, name: "This Mac", local: local)
+                try saveRegistry(next); connect(); workspaces.open(saved)
+            } catch { showLocalError(error) }
+        }
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let installations = registry.services.compactMap(\.managedLocal)
+        guard !installations.isEmpty else { return .terminateNow }
+        guard !quitting, !localOperation else { return .terminateCancel }
+        quitting = true
+        Task {
+            var confirmed = false
+            defer { quitting = false; sender.reply(toApplicationShouldTerminate: confirmed) }
+            do {
+                var running: [ManagedLocalInstallation] = []
+                for installation in installations {
+                    let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: installation.root)) }.value
+                    guard observed.installation == installation, observed.ready || observed.stopped else { throw CompanionError.changedService }
+                    if observed.ready { running.append(installation) }
+                }
+                if !running.isEmpty {
+                    // Companion visibility is filtered and can be stale. Until
+                    // the installed owner exposes active work, never call it idle.
+                    let alert = NSAlert(); alert.messageText = "Quit Amplifier and stop this Mac?"
+                    alert.informativeText = "Any work still running on this Mac will be interrupted. Your chats are kept. Other computers keep running."
+                    alert.addButton(withTitle: "Keep Running"); alert.addButton(withTitle: "Quit and Stop")
+                    guard alert.runModal() == .alertSecondButtonReturn else { return }
+                    for installation in running {
+                        guard registry.services.contains(where: { $0.managedLocal == installation }) else { throw CompanionError.changedService }
+                        _ = try await Task.detached { try HostSetupRunner.service(.stop, installation: installation) }.value
+                    }
+                }
+                confirmed = true
+            } catch { showLocalError(error) }
+        }
+        return .terminateLater
     }
     @objc private func chooseBrowserProfile() {
         if let selected { WebAppOpener.chooseProfile(for: selected.registration.endpoint.url) }
@@ -857,17 +1057,22 @@ enum Keychain {
                                 defer { client.cancelRequests() }
                                 try await client.verifyHostIdentity(identity)
                                 guard self.registry.services.contains(saved), !saved.paused else { throw CompanionError.changedService }
-                            }, openSaved: { saved in
+                            }, openSaved: { [weak self] saved in
                                 // Opening a verified saved destination does not retarget a
                                 // composer, registration, credential or pending reply.
-                                WebAppOpener.open(saved.endpoint.url, focusExisting: true)
+                                self?.workspaces.open(saved)
                             }, manual: { [weak self] in self?.settings?.enterAddress() }) { [weak self] origin in
                             self?.settings?.connectLocalHost(origin)
                         }
                     }
                     self.hostConnection?.showWindow(nil)
                     self.hostConnection?.window?.makeKeyAndOrderFront(nil)
-                } : nil, pair: { address, showCode in
+                } : nil, openWorkspace: { [weak self] address, name in
+                    guard let self else { return }
+                    var next = self.registry
+                    let service = try next.registerWorkspace(address: address, name: name)
+                    try self.saveRegistry(next); self.connect(); self.openWorkspace(service)
+                }, useThisMac: { [weak self] in self?.showLocalComputer() }, pair: { address, showCode in
                     let endpoint = try Endpoint(address)
                     var random = [UInt8](repeating: 0, count: 32)
                     guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw PairingError.unavailable }
@@ -907,7 +1112,7 @@ enum Keychain {
                 })
         }
         updateSettingsServices()
-        if !connected { settings?.showConnection() }
+        if registry.services.isEmpty { settings?.showConnection() }
         settings?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -920,5 +1125,5 @@ MainActor.assumeIsolated {
     withExtendedLifetime(controller) { app.run() }
 }
 #else
-print("Amplifier for Mac requires macOS 13 or later.")
+print("Amplifier for Mac requires macOS 26 or later.")
 #endif

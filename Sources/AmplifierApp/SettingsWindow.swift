@@ -32,7 +32,7 @@ enum ConnectionAction { case pause, resume, forget }
     private var swatches: [NSButton] = []
     private let finish = NSSegmentedControl(labels: ["Clear", "Dark"], trackingMode: .selectOne, target: nil, action: nil)
     private let noticeVisibility = NSSegmentedControl(labels: NoticeVisibility.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
-    private let paneNames = ["Appearance", "Notifications", "Connection", "Tempo"]
+    private let paneNames = ["Appearance", "Notifications", "Computers", "Tempo"]
     private let paneIcons = ["paintpalette", "bell", "network", "list.bullet"]
     private var serviceHeadingsToggle: NSSwitch?
     private var previewCache: [String: NSImage] = [:]
@@ -45,6 +45,8 @@ enum ConnectionAction { case pause, resume, forget }
     private var manualControls: [NSView] = []
     private let manageDevices: ((String) throws -> Void)?
     private let guidedConnection: (() -> Void)?
+    private let openWorkspace: ((String, String) throws -> Void)?
+    private let useThisMac: (() -> Void)?
     private let pair: ((String, @escaping (String) -> Void) async throws -> String)?
     private let connect: (String, String, String) throws -> Void
     private let connectionAction: ((ConnectionAction, String) throws -> Void)?
@@ -52,10 +54,11 @@ enum ConnectionAction { case pause, resume, forget }
     private let forgetButton = NSButton(title: "Forget…", target: nil, action: nil)
 
     init(defaults: UserDefaults, recoveryPath: String?, artwork: @escaping (String, String, String) -> NSImage?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
         self.defaults = defaults; self.artwork = artwork
         self.selectService = selectService; self.renameService = renameService
         self.guidedConnection = guidedConnection
+        self.openWorkspace = openWorkspace; self.useThisMac = useThisMac
         self.preferenceChanged = preferenceChanged; self.connect = connect; self.connectionAction = connectionAction; self.pair = pair; self.manageDevices = manageDevices
         let window = EditingWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 508),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -171,7 +174,11 @@ enum ConnectionAction { case pause, resume, forget }
         refreshLoginItem()
 
         let connection = page("connection")
-        connection.addSubview(label("Your Amplifier services", y: 436))
+        connection.addSubview(label("Your computers", y: 436))
+        if useThisMac != nil {
+            let local = NSButton(title: "Use This Mac…", target: self, action: #selector(openLocalComputer))
+            local.frame = NSRect(x: 340, y: 430, width: 152, height: 28); connection.addSubview(local)
+        }
         connection.addSubview(label("See activity from all your services. Select one to manage it or make it your default for new chats.", y: 398, secondary: true))
         servicePicker.frame = NSRect(x: 0, y: 362, width: 390, height: 28)
         servicePicker.target = self; servicePicker.action = #selector(chooseService)
@@ -192,12 +199,16 @@ enum ConnectionAction { case pause, resume, forget }
         pairingButton.frame = NSRect(x: 0, y: 244, width: 210, height: 32)
         pairingButton.bezelStyle = .rounded; pairingButton.target = self; pairingButton.action = #selector(beginPairing)
         connection.addSubview(pairingButton)
-        if guidedConnection != nil {
+        if openWorkspace != nil {
+            let open = NSButton(title: "Open Workspace", target: self, action: #selector(openSelectedWorkspace))
+            open.frame = NSRect(x: 0, y: 244, width: 210, height: 32); connection.addSubview(open)
+            pairingButton.title = "Enable Tempo…"; pairingButton.frame.origin.x = 246
+        } else if guidedConnection != nil {
             let file = NSButton(title: "Find a computer…", target: self, action: #selector(openConnectionFile))
             file.frame = NSRect(x: 232, y: 244, width: 260, height: 32); file.bezelStyle = .rounded
             connection.addSubview(file)
         }
-        connection.addSubview(label("Approve this Mac in that service’s browser. Other connections stay active.", y: 202, secondary: true))
+        connection.addSubview(label(openWorkspace == nil ? "Approve this Mac in that service’s browser. Other connections stay active." : "Sign in normally in the workspace. Tempo uses separate device approval.", y: 202, secondary: true))
         manualButton.frame = NSRect(x: 16, y: 174, width: 210, height: 28)
         manualButton.isBordered = false; manualButton.alignment = .left; manualButton.contentTintColor = .linkColor
         manualButton.target = self; manualButton.action = #selector(toggleManual)
@@ -246,6 +257,11 @@ enum ConnectionAction { case pause, resume, forget }
         if recoveryPath != nil { showConnection() }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @objc private func openLocalComputer() { useThisMac?() }
+    @objc private func openSelectedWorkspace() {
+        do { try openWorkspace?(address.stringValue, serviceName.stringValue); didRegister(address.stringValue); result.stringValue = "" }
+        catch { result.textColor = .systemRed; result.stringValue = error.localizedDescription }
+    }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {
         if let catalogError {
             result.stringValue = catalogError; result.textColor = .systemRed

@@ -19,9 +19,9 @@
     <key>CFBundleVersion</key>
     <string>13</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>26.0</string>
     <key>LSUIElement</key>
-    <true/>
+    <false/>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
@@ -31,6 +31,10 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Find nearby Amplifier computers so you can choose one without entering an address.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Use your microphone for audio you choose to send in Amplifier.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Use your camera when you choose to share video in Amplifier.</string>
     <key>NSBonjourServices</key>
     <array><string>_amplifier-web._tcp</string></array>
 </dict>

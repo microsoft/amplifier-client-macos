@@ -31,6 +31,9 @@ import Foundation
                       makeClient: @escaping (Endpoint, String, String) -> HostClient = { HostClient(endpoint: $0, token: $1, clientID: $2) }) {
         stop()
         guard !registration.paused else { return }
+        guard registration.workspaceOnly != true else {
+            status = "Workspace · Tempo not enabled"; onChange?(); return
+        }
         connecting = true; status = "Connecting…"; onChange?()
         let ticket = generation, address = registration.address
         poll = Task { [weak self] in

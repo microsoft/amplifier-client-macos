@@ -596,7 +596,7 @@ MainActor.assumeIsolated {
     precondition((cards + swatches).allSatisfy { !$0.isBordered && $0.bezelColor == nil }, "Content choices should not be prominent glass tiles")
     precondition(settings.window!.toolbar!.items.count == 4 && !settings.window!.toolbar!.allowsUserCustomization)
     settings.showConnection()
-    precondition(settings.window!.title == "Connection" && preferences.integer(forKey: "settingsPane") == 2)
+    precondition(settings.window!.title == "Computers" && preferences.integer(forKey: "settingsPane") == 2)
     let connectionButtons = tabs.tabViewItems[2].view!.subviews.compactMap { $0 as? NSButton }
     let pause = connectionButtons.first { $0.title == "Disconnect" }!
     pause.performClick(nil)
@@ -670,7 +670,7 @@ MainActor.assumeIsolated {
                  "Unavailable send must complete and preserve an editable draft, not depend on a fixed animation delay")
     print("PASS: independent service selection/pause/add/rename; polling preserves drafts; unavailable compose retains exact destination and text")
     let reopened = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: {_ in}, connect: {_,_,_ in})
-    precondition(reopened.window!.title == "Connection", "Restore last settings pane")
+    precondition(reopened.window!.title == "Computers", "Restore last settings pane")
     preferences.removeObject(forKey: "endpoint"); preferences.set(0, forKey: "settingsPane")
     let catalogOnlySettings = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in }, connect: { _, _, _ in })
     catalogOnlySettings.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [:])

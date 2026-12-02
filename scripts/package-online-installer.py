@@ -167,7 +167,7 @@ def stage(root, *, executable, bootstrap, config, version, build):
             'CFBundleDisplayName': 'Amplifier Installer', 'CFBundleExecutable': binary.name,
             'CFBundleIconFile': 'Amplifier.icns',
             'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version,
-            'CFBundleVersion': build, 'LSMinimumSystemVersion': '13.0', 'NSHighResolutionCapable': True}
+            'CFBundleVersion': build, 'LSMinimumSystemVersion': plistlib.loads((ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion'], 'NSHighResolutionCapable': True}
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     for path in root.rglob('*'):
         if path.is_dir():
@@ -176,6 +176,13 @@ def stage(root, *, executable, bootstrap, config, version, build):
             path.chmod(0o644)
     return app
 
+
+def package_components(root, bundles):
+    return plistlib.dumps([
+        {'RootRelativeBundlePath': str(Path(value).relative_to(root)),
+         'BundleIsRelocatable': False, 'BundleHasStrictIdentifier': True,
+         'BundleOverwriteAction': 'upgrade'} for value in bundles
+    ])
 
 def installer_scripts(directory):
     directory = Path(directory); directory.mkdir()
@@ -198,12 +205,18 @@ exec '/Library/Application Support/Amplifier Installer/Amplifier Installer.app/C
 
 
 def distribution(version):
+    minimum = plistlib.loads((ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion']
+    if not isinstance(minimum, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', minimum):
+        raise ValueError('Use the native app minimum supported macOS version')
     document = ET.Element('installer-gui-script', {'minSpecVersion': '2'})
     ET.SubElement(document, 'title').text = 'Amplifier'
     ET.SubElement(document, 'options', {'customize': 'never', 'require-scripts': 'true',
                                        'rootVolumeOnly': 'true', 'hostArchitectures': 'arm64,x86_64'})
     ET.SubElement(document, 'domains', {'enable_anywhere': 'false', 'enable_currentUserHome': 'false',
                                       'enable_localSystem': 'true'})
+    volume = ET.SubElement(document, 'volume-check', {'script': 'true'})
+    allowed = ET.SubElement(volume, 'allowed-os-versions')
+    ET.SubElement(allowed, 'os-version', {'min': minimum})
     ET.SubElement(document, 'welcome', {'file': 'welcome.html', 'mime-type': 'text/html'})
     outline = ET.SubElement(document, 'choices-outline')
     ET.SubElement(outline, 'line', {'choice': 'bootstrap'})
@@ -261,6 +274,9 @@ def main():
     selected_original_receipt = (selected_original(args.original_selection, source=args.bootstrap_source,
                                                   checksum=args.bootstrap_sha256) if args.original_selection else None)
     application, installer, profile = signing(os.environ)
+    desktop_spec = importlib.util.spec_from_file_location('online_desktop_staging', ROOT / 'scripts/stage-desktop-app.py')
+    desktop = importlib.util.module_from_spec(desktop_spec); desktop_spec.loader.exec_module(desktop)
+    desktop.validate_updates(os.environ, required=True)
     if args.output.exists():
         parser.error('Output already exists; do not replace an earlier package')
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
@@ -269,12 +285,13 @@ def main():
     info = plistlib.loads((ROOT / 'Info.plist').read_bytes())
     def run(*command):
         subprocess.run([str(value) for value in command], cwd=ROOT, check=True)
-    run('swift', 'build', '-c', 'release', '--arch', 'arm64', '--arch', 'x86_64', '--product', 'AmplifierPackageInstaller')
+    run('swift', 'build', '-c', 'release', '--arch', 'arm64', '--arch', 'x86_64')
     binaries = Path(subprocess.check_output(['swift', 'build', '-c', 'release', '--arch', 'arm64', '--arch', 'x86_64', '--show-bin-path'], cwd=ROOT, text=True).strip())
     executable = binaries / 'AmplifierPackageInstaller'
     architectures = subprocess.check_output(['lipo', '-archs', executable], text=True).split()
-    if set(architectures) != {'arm64', 'x86_64'}:
-        raise ValueError('The installer must support both Mac architectures')
+    if set(architectures) != {'arm64', 'x86_64'} or set(subprocess.check_output(
+            ['lipo', '-archs', binaries / 'Amplifier'], text=True).split()) != {'arm64', 'x86_64'}:
+        raise ValueError('The installer and workspace must support both Mac architectures')
     args.output.mkdir(parents=True)
     package = args.output / 'Amplifier-Installer.pkg'
     with tempfile.TemporaryDirectory(prefix='amplifier-online-package-') as temporary:
@@ -287,10 +304,19 @@ def main():
             destination.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(notice_source, destination)
         run('codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', application, app)
         run('codesign', '--verify', '--deep', '--strict', app)
+        workspace = temporary / 'root/Applications/Amplifier.app'
+        run(sys.executable, ROOT / 'scripts/stage-desktop-app.py', '--require-updates', '--app', workspace,
+            '--binaries', binaries, '--framework',
+            ROOT / '.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework')
+        run('bash', ROOT / 'sign-app.sh', workspace)
+        # Both bundles have fixed product-owned locations. Apple Installer must
+        # not relocate the app into an old download or another user's folder.
+        components = temporary / 'components.plist'
+        components.write_bytes(package_components(temporary / 'root', [app, workspace]))
         scripts = temporary / 'scripts'; installer_scripts(scripts)
         run('pkgbuild', '--root', temporary / 'root', '--identifier', IDENTIFIER,
             '--version', info['CFBundleShortVersionString'], '--ownership', 'recommended', '--install-location', '/',
-            '--scripts', scripts, temporary / 'component.pkg')
+            '--scripts', scripts, '--component-plist', components, temporary / 'component.pkg')
         (temporary / 'Distribution.xml').write_bytes(distribution(info['CFBundleShortVersionString']))
         resources = temporary / 'resources'; resources.mkdir()
         (resources / 'welcome.html').write_text('<html><body><h1>Amplifier</h1><p>Set up or repair Amplifier for the signed-in account. Chats, settings, private keys and the sign-in service remain with that account.</p><p>Internet access is required. Recommended is the default for a new installation; repair keeps the existing channel and update preferences unless you choose otherwise.</p><p>Administrator approval allows this installation’s constrained local certificate for all users of this Mac. Confirm the intended account before setup.</p></body></html>')
@@ -314,6 +340,7 @@ def main():
                'bootstrapSource': args.bootstrap_source, 'bootstrapSHA256': args.bootstrap_sha256,
                'pythonLockSHA256': digest(args.unified_checkout / 'packaging/consumer/python/lock.json'),
                'architectures': sorted(architectures),
+               'workspaceApplication': '/Applications/Amplifier.app',
                'version': info['CFBundleShortVersionString'], 'build': info['CFBundleVersion'],
                'asset': {'name': package.name, 'sha256': digest(package), 'size': package.stat().st_size},
                'notaryRequest': result['id'], 'signed': True, 'notarized': True,

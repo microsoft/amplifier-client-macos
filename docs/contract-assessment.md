@@ -158,10 +158,13 @@ fixes need targeted checks; changed readiness claims need matching evidence.
 
 ## Future direction, separate from preview defects
 
-Embedded workspace, additional OS capabilities and device execution are **Not yet**.
-They follow [the roadmap](roadmap.md) and shared DSK4/5, with approved bridge/grant
-boundaries before implementation. Windows follows shared DSK3 and must produce
-its own platform contracts and DJ1–DJ7 evidence; Mac results are not Windows passes.
+The released companion preview has no embedded workspace. The native workspace
+and integrated online package are now source candidates, recorded below with
+separate evidence and remaining installed-journey qualification. Additional OS
+capabilities and device execution remain future work; they follow [the roadmap](roadmap.md)
+and shared DSK4/5. The workspace exposes no privileged JavaScript bridge. Each
+other platform must supply its own implementation and evidence; Mac results do
+not establish Windows or Linux acceptance.
 
 ## Updating the record
 
@@ -373,3 +376,52 @@ alive. Normal completion, retained unknown state, completed-trust recovery,
 changed offers, concurrent windows and explicit settled retry also passed.
 The 30 release-tool tests passed. No OS certificate prompt was answered in
 these tests, and earlier signed containers do not include this newer fix.
+
+
+## Native workspace implementation (2026-12-02)
+
+MP5 now adopts the approved native-window direction. The current source adds
+host-scoped WebKit profiles, window-local navigation, deliberate multiwindow and
+computer switching, native dialogs/files/zoom, default-browser handoff and
+fresh-user-only hidden Tempo. Existing registry, restricted grants, journal and
+notification authority remain unchanged.
+
+Development qualification at `8f92e0a951aaa443e236f5d511c58dc55ff5cf44`,
+[native run 46932667686](https://github.com/microsoft/amplifier-client-macos/actions/runs/46932667686):
+191 Swift cases passed, including actual WebKit cookie isolation and draft
+preservation when switching computers within the same window. The native
+surface checks, universal ARM64/Intel app and Installer compilation, package-tool
+smoke and artifact transfer passed. Release tooling ran 147 cases with one
+existing skip. The earlier `46931973193` failure remains recorded: the lifecycle
+adapter rejected the same canonical path when represented as a directory URL;
+the corrected comparison and explicit regression passed in the final run.
+
+Qualification pending: signed host login and workspace interaction,
+managed-local lifecycle on a real installed host, new online package composition,
+public delivery and kept-device adoption.
+WebKit display capture and external-provider authentication may require the
+browser. No private APIs or cross-browser session transfer are promised.
+
+
+The source now supports browser-only registrations without companion approval;
+Tempo pairing remains optional and restricted. Explicit local adoption binds the
+canonical installed root/home/origin. Start and Quit use the installed launcher,
+not another service manager. A running managed service always gets a Quit and
+Stop confirmation because the existing observation does not expose full work
+state. Local lifecycle fixtures are synthetic and do not qualify a kept service.
+
+## Integrated online native-app package candidate (2026-12-02)
+
+The online package now includes `/Applications/Amplifier.app`, assembled by the
+same desktop owner as the ZIP/DMG. Successful setup hands its exact installed
+owner to the app's existing registry on launch/reopen. The user does not repeat
+Use This Mac or companion pairing. Existing account preferences and connections
+are preserved, while the original installer owns service startup and trust.
+
+Portable staging/packaging checks and Swift handoff tests cover the source. The
+native check packages and expands the real compiled app and Installer without
+installing them. This does not establish signed distribution, an installed
+workspace/model journey, a startup preference API, or remote private-CA discovery
+in the thin app. Guided remote trust still requires the existing full-payload
+validator; thin-app users retain ordinary address entry and browser handoff.
+No shared host API or kept installation is changed by this candidate.

@@ -5,6 +5,47 @@ Shared promises and reviewed API references are indexed in
 [MP/MR](../contracts/README.md). This document describes implementation choices,
 not a separate authority for attention, permissions or recovery.
 
+## Workspace windows
+
+`WorkspaceKit` presents the host-served UI in public `WKWebView` windows.
+`ServiceRegistry` stays the only connection catalog. A profile identifier derives
+from its saved registration, origin and approval generation;
+public WebKit persistent profiles isolate cookies even for different ports on
+the same hostname. Several windows of that identity share the profile. Browser-only registrations need no companion token. Adding Tempo retains the
+workspace session; observing a different authenticated host rotates the
+profile. No native API token or browser cookie is copied into it; the host handles
+normal sign-in.
+The workspace cannot execute native commands. Top-level navigation stays on its
+connection. Deliberate external links and Open in Browser use the default browser;
+an external redirect offers that handoff instead of launching it silently.
+
+Switching computers changes the current window, caching each computer's page
+with its draft, navigation and zoom intact. New Window creates an independent
+page. Removed, disconnected-by-choice or changed identities retire their old
+pages without affecting the other computers in that window. Inactive pages
+cannot present dialogs, popups or external-browser requests.
+Notifications capture their original host and chat. Native file panels, page
+zoom, editing, dialogs and downloads use public AppKit/WebKit APIs. Closing a
+window never stops a service. A normal Dock/app launch opens the workspace;
+login and notification launches remain passive. Existing Tempo state survives.
+The new-user default is applied once before creating any client state.
+
+`HostSetupRunner` calls the trusted same-user installed launcher for
+`--consumer-setup-observe` and ordinary `service start/stop --json`. The installed
+owner validates installation binding and authenticated health. The explicit
+Use This Mac choice saves that returned root/home/origin on its existing registry
+entry. A local address alone never grants service ownership. Remote-only
+registrations install and start nothing. Existing registrations stay unmanaged.
+Opening an explicitly managed local connection starts it only after observing
+its stopped state; closing a window has no service effect. Quit observes that
+same binding, warns before stopping it, and waits for confirmed stop. The current
+host seam exposes no complete active-work snapshot, so the app always warns for
+a running managed service rather than claiming it is idle. Unknown outcomes are
+observed without automatic action replay. Workspace JavaScript gets no service
+bridge. Canonical setup owns new-install sign-in defaults; the app does not infer
+a preference from the observation's `requested` field or change existing ones.
+Full package/installed qualification is separate from this source.
+
 ## Current client
 
 The Swift package separates the shared client, native app and setup presentation. `ClientCore` owns endpoint validation,
@@ -158,16 +199,22 @@ The official icon is compiled into the main app bundle; avatar artwork resides
 in the generated `AmplifierMac_AmplifierApp.bundle`. Both are signed with the app.
 Release signing includes nested Sparkle code before signing the containing app.
 
-## Future workspace seam
+## Native workspace and installation
 
-The first integrated workspace can render the shared web client in a native
-window. A single connection/navigation owner coordinates workspace, composer,
-notifications and Tempo. An embedded page must not reach arbitrary native APIs:
-allowlist app origins and bridge operations, bind requests to the current
-navigation and capability grants, and reject untrusted frames/content. Define
-web/native version negotiation, sign-in, downloads, file pickers and window reuse
-before qualifying this as a complete client. None of that workspace bridge ships
-in the initial companion-focused preview.
+`WorkspaceKit` renders the host-served web client in native windows. The app's
+one saved-computer registry serves workspace navigation, Tempo and notifications.
+Each registration keeps its own persistent WebKit session, and each window keeps
+its views and drafts when switching computers. Normal host sign-in needs no
+companion grant. External navigation offers the ordinary browser; the page has
+no privileged JavaScript bridge or native credential injection.
+
+The online package includes this app and the existing native Installer. Unified's
+bootstrap/installed launcher remains the setup, repair and service owner. A
+private transient setup input binds the exact installed root/home/origin to the
+registry after observation; the installer never writes app preferences. The
+[online package](online-installation.md) describes handoff and signing. Source,
+native checks, signed distribution and actual installed journeys have separate
+results in the [assessment](contract-assessment.md).
 
 ## Alternate origins: proposed next boundary
 

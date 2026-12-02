@@ -2,6 +2,7 @@
 import Foundation
 import CryptoKit
 import ClientCore
+import Darwin
 
 /// Native first-run adapter. Unified's installed setup owns all host lifecycle
 /// decisions. This adapter never resolves packages or replaces a host itself.
@@ -42,6 +43,59 @@ public enum HostSetupRunner {
     }
     static var destination: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Amplifier Host", isDirectory: true)
+    }
+    public static var defaultInstallation: URL {
+        if available { return destination }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Amplifier", isDirectory: true)
+    }
+    public enum ServiceCommand: String, Sendable { case start, stop, restart }
+
+    private static func installedLauncher(_ root: URL) throws -> URL {
+        guard root.isFileURL, root.path != "/", root.standardizedFileURL.path == root.path else { throw HostSetupError.invalidPackage }
+        let launcher = root.appendingPathComponent("bin/amplifier-unified")
+        for url in [root, root.appendingPathComponent("bin"), launcher] {
+            var value = stat()
+            guard lstat(url.path, &value) == 0, value.st_uid == getuid(), value.st_mode & 0o022 == 0,
+                  value.st_mode & S_IFMT == (url == launcher ? S_IFREG : S_IFDIR) else { throw HostSetupError.invalidPackage }
+        }
+        guard FileManager.default.isExecutableFile(atPath: launcher.path) else { throw HostSetupError.invalidPackage }
+        return launcher
+    }
+    /// This is only a transport to the installed lifecycle owner. No launchd
+    /// parsing, task registration, control-token reading or PID signaling.
+    public static func observeInstalled(at root: URL) throws -> InstalledHostSnapshot {
+        let launcher = try installedLauncher(root)
+        return try installedCall(root: root) { stage in
+            let (code, data) = try run(launcher, ["--consumer-setup-observe"], directory: stage, timeout: 30)
+            guard code == 0 else { throw HostSetupError.incomplete("This Mac's Amplifier could not be checked. Open its installer to repair it.") }
+            return try InstalledHostSnapshot(data: data, root: root)
+        }
+    }
+    public static func service(_ command: ServiceCommand, installation: ManagedLocalInstallation) throws -> InstalledHostSnapshot {
+        let root = URL(fileURLWithPath: installation.root, isDirectory: true)
+        let before = try observeInstalled(at: root)
+        guard before.installation == installation, before.registered else { throw CompanionError.changedService }
+        if command == .start && before.ready || command == .stop && before.stopped { return before }
+        guard before.ready || before.stopped else {
+            throw HostSetupError.incomplete("Amplifier is still changing state. Check its status before trying again.")
+        }
+        return try installedCall(root: root) { stage in
+            let (code, _) = try run(try installedLauncher(root), ["service", command.rawValue, "--json"], directory: stage, timeout: 90)
+            let after = try observeInstalled(at: root)
+            guard after.installation == installation else { throw CompanionError.changedService }
+            guard code == 0, (command == .stop ? after.stopped : after.ready) else {
+                throw HostSetupError.incomplete("Amplifier has not confirmed the change. Check its status; the action will not be repeated automatically.")
+            }
+            return after
+        }
+    }
+    private static func installedCall<T>(root: URL, operation: (URL) throws -> T) throws -> T {
+        let files = FileManager.default
+        let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Service-" + UUID().uuidString)
+        try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { if !files.fileExists(atPath: stage.appendingPathComponent("keep-for-recovery").path) { try? files.removeItem(at: stage) } }
+        return try operation(stage)
     }
     private static func hash(_ file: URL) throws -> String {
         let input = try FileHandle(forReadingFrom: file); defer { try? input.close() }

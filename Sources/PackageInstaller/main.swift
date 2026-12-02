@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 import PackageInstallerKit
+import ClientCore
 import Darwin
 
 private let installedBundle = "/Library/Application Support/Amplifier Installer/Amplifier Installer.app"
@@ -40,15 +41,19 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
     if let trust = report.trust, try !MachineTrust.verifyInstalled(trust) {
         throw PackageFailure.refused("Amplifier is installed, but this account's secure connection has not been confirmed. The existing installation and trust receipt are kept.")
     }
-    if report.ready, let launcher = report.launcher {
+    if let installation = report.installation {
+        // The setup choice already authorizes this exact local installation.
+        // The native app rechecks it and alone writes its connection registry.
+        try InstalledAppHandoff(installation).save()
+    }
+    if report.ready, report.installation != nil {
         let finish = NSAlert(); finish.messageText = "Amplifier is ready"
-        finish.informativeText = "Open Amplifier in your browser. Your existing chats are in the same place."
+        finish.informativeText = "Amplifier is in Applications. Closing a window keeps work running; Quit stops this Mac’s service after confirmation."
         finish.addButton(withTitle: "Open Amplifier"); finish.addButton(withTitle: "Done")
         if finish.runModal() == .alertFirstButtonReturn {
-            // The normal installed launcher alone owns browser sign-in.
-            let process = Process(); process.executableURL = URL(fileURLWithPath: launcher); process.arguments = ["open"]
-            process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
-            try process.run()
+            guard NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Amplifier.app")) else {
+                throw PackageFailure.refused("Amplifier is installed. Open it from Applications when you are ready.")
+            }
         }
     } else { alert("Amplifier is installed", report.message) }
 }

@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "AmplifierMac", platforms: [.macOS(.v13)],
+    name: "AmplifierMac", platforms: [.macOS("26.0")],
     products: [.executable(name: "Amplifier", targets: ["AmplifierApp"]),
                .executable(name: "AmplifierHostSetup", targets: ["HostSetupApp"]),
                .executable(name: "AmplifierPackageInstaller", targets: ["PackageInstaller"])],
@@ -14,15 +14,17 @@ let package = Package(
     ],
     targets: [
         .target(name: "ClientCore"),
+        .target(name: "WorkspaceKit", dependencies: ["ClientCore"]),
         .target(name: "HostProcess"),
         .target(name: "PackageInstallerKit", dependencies: ["HostSetupKit", "ClientCore"]),
         .executableTarget(name: "PackageInstaller", dependencies: ["PackageInstallerKit"]),
         .target(name: "HostSetupKit", dependencies: ["ClientCore", "HostProcess"]),
         .executableTarget(name: "HostSetupApp", dependencies: ["HostSetupKit", "ClientCore"]),
-        .executableTarget(name: "AmplifierApp", dependencies: ["ClientCore", "HostSetupKit", .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS]))],
+        .executableTarget(name: "AmplifierApp", dependencies: ["ClientCore", "HostSetupKit", "WorkspaceKit", .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS]))],
                           resources: [.copy("Resources")],
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"], .when(platforms: [.macOS]))]),
         .testTarget(name: "ClientCoreTests", dependencies: ["ClientCore"]),
+        .testTarget(name: "WorkspaceKitTests", dependencies: ["WorkspaceKit", "ClientCore"]),
         .testTarget(name: "HostSetupKitTests", dependencies: ["HostSetupKit", "ClientCore"]),
         .testTarget(name: "PackageInstallerKitTests", dependencies: ["PackageInstallerKit", "ClientCore"], resources: [.copy("Fixtures")])
     ])

@@ -12,6 +12,7 @@ public struct UserInstallReport: Codable {
     public let message: String
     public let trust: PublicTrustRequest?
     public let launcher: String?
+    public var installation: ManagedLocalInstallation? = nil
 }
 
 public struct TrustReply: Codable {
@@ -92,6 +93,16 @@ public enum OnlineBootstrap {
     }
     static func connectionReport(_ installed: HostSetupResult, account: IntendedAccount,
         existingBrowserTrust: (Data, Data, String) throws -> Bool = HostSetupRunner.existingBrowserTrust) throws -> UserInstallReport {
+        var report = try browserReport(installed, account: account, existingBrowserTrust: existingBrowserTrust)
+        guard let root = installed.root, let home = installed.homeDirectory, let origin = installed.network?.origin,
+              installed.launcher == URL(fileURLWithPath: root).appendingPathComponent("bin/amplifier-unified").path else {
+            throw DER.invalid
+        }
+        report.installation = try ManagedLocalInstallation(root: root, home: home.path, origin: origin)
+        return report
+    }
+    private static func browserReport(_ installed: HostSetupResult, account: IntendedAccount,
+        existingBrowserTrust: (Data, Data, String) throws -> Bool) throws -> UserInstallReport {
         guard installed.ready else {
             return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: false,
                 message: installed.message ?? "Amplifier is installed and stopped. Start it normally when you are ready.",

@@ -13,7 +13,8 @@ pairing, observation, command and chat-link specifications.
 ## What it is
 
 ```text
-Entered HTTPS host -> browser approval + comparison code -> restricted credential
+Saved HTTPS connection -> workspace sign-in -> isolated WebKit session
+Optional Tempo -> browser approval + comparison code -> restricted credential
   -> macOS Keychain -> native attachment -> bounded observation / explicit send
 Local reply intent -> durable journal -> host receipt / saved uncertain intent
 Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
@@ -21,8 +22,10 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
 
 ## The promises
 
-1. **MR1 — Protect the approved connection.** Use Unified's browser approval seam
-   and macOS Keychain. Failed/cancelled approval preserves the saved connection;
+1. **MR1 — Protect the approved connection.** Workspace connections use normal
+   host sign-in in their isolated WebKit profile; saving one grants no native
+   companion or service authority. Optional Tempo uses Unified's browser approval
+   seam and macOS Keychain. Failed/cancelled approval preserves the saved connection;
    the disclosed manual-token fallback retains its broader authority.
    Register services independently; adding one preserves the others. Scope
    credentials, health, retries and observations to the exact service. Migrate
@@ -69,9 +72,15 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
    host, or a full download requires a package-manager command for first chat.
    Affected: recipients and host operators.
 
-5. **MR5 — Lifecycle stays user controlled.** Login startup is opt-in through
-   SMAppService and reflects actual OS state. Hiding Tempo follows DC5; Quit is a
-   real quit. Updates respect the user's check/install choices.
+5. **MR5 — Lifecycle stays user controlled.** Native-app login startup is opt-in
+   through SMAppService and reflects actual OS state. The installed service's
+   sign-in default is on only for a new local installation; existing choices stay.
+   Hiding Tempo or closing a workspace leaves work running. Quit stops only a
+   local installation explicitly managed through this app, using its installed
+   lifecycle owner and an informed confirmation if work may still be active.
+   Remote-only connections own no local service. Existing saved local addresses
+   do not silently acquire service ownership. Unknown effects are observed, not
+   automatically replayed. Updates respect the person's check/install choices.
    Broken: opening settings enables login startup or Quit starts a keep-alive loop.
    Affected: people controlling what runs on their Mac.
 
@@ -117,3 +126,7 @@ first-chat qualification remain required before release claims.
 2026-12-01: MR4 permits the approved lightweight online package and machine-wide
 local certificate trust. Shared delivery selection and lifecycle ownership stay
 in Unified. Native Installer, trust and browser qualification remain required.
+
+2026-12-02: MR1 and MR5 adopt browser-only registration and explicit managed-local
+lifecycle under the common Amplifier product contracts. Existing credentials,
+remote authority and sign-in preferences remain intact.

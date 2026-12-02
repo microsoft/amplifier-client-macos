@@ -47,6 +47,11 @@
       "optional": true,
       "relation": "contains",
       "to": "setup"
+    },
+    {
+      "from": "app",
+      "relation": "contains",
+      "to": "workspace"
     }
   ],
   "nodes": [
@@ -81,16 +86,21 @@
       "id": "setup",
       "kind": "internal",
       "label": "Optional shared host setup (draft)"
+    },
+    {
+      "id": "workspace",
+      "kind": "internal",
+      "label": "WorkspaceKit: isolated host-served windows"
     }
   ],
   "notes": [
-    "Integrated workspace and device-control capability are future seams, not current map nodes.",
+    "Native workspace source is under qualification. Source, signed installation, publication and physical acceptance are distinct.",
     "Native client IDs, restricted pairing and private reply journals remain client-owned; canonical attention and work remain host-owned.",
-    "The client process does not embed an agent runtime. Client-only downloads connect to an existing host; a full package can carry Unified’s unchanged host archive and invoke its existing installer after an explicit local-setup choice.",
+    "The client process does not embed an agent runtime. Client-only downloads connect to an existing host; a full package can carry Unified\u2019s unchanged host archive and invoke its existing installer after an explicit local-setup choice.",
     "HostSetupKit is shared by the optional full client and a standalone Host Setup template. Unified composes the template into its host-only installer and owns host service, update and rollback; the template itself is not an installer release.",
     "The reviewed native setup implementation is a draft. Signed full-package publication, OS trust and complete native installation/update acceptance remain separate from compilation or source tests."
   ],
-  "purpose": "Keep Amplifier close through menu-bar activity, quick chat, notifications and optional Tempo.",
+  "purpose": "Use Amplifier workspaces in native Mac windows, with notifications, quick chat and optional Tempo.",
   "ref": "0561008ec058a5884bf844f1309524fba75e1424",
   "repository": "microsoft/amplifier-client-macos",
   "roles": [
@@ -102,7 +112,7 @@
     "label": "Download Amplifier for Mac",
     "url": "https://github.com/microsoft/amplifier-client-macos/releases"
   },
-  "summary": "A native Mac companion that connects to Unified; optional full packaging reuses the separately owned Unified host installer.",
+  "summary": "The Amplifier Mac application presents host-served workspaces and optional Tempo, reusing the separately owned host installer and lifecycle.",
   "supports_roles": [
     "Conversation"
   ],

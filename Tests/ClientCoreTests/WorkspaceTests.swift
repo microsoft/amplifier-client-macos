@@ -1,0 +1,99 @@
+import XCTest
+@testable import ClientCore
+
+final class WorkspaceTests: XCTestCase {
+    func service(_ address: String = "https://example.test:8941", identity: String = "host-one") throws -> RegisteredService {
+        var value = try RegisteredService(address: address, name: "Work")
+        value.hostIdentity = identity
+        return value
+    }
+    func testOriginAndPortAreExactButRoutesStayInWorkspace() throws {
+        let destination = try WorkspaceDestination(service: service())
+        for address in ["https://example.test:8941/?chat=one", "https://example.test:8941/login"] {
+            XCTAssertTrue(destination.contains(URL(string: address)!))
+        }
+        for address in ["https://example.test:8942/", "http://example.test:8941/", "https://example.test.evil:8941/", "https://user@example.test:8941/", "file:///tmp/work"] {
+            XCTAssertFalse(destination.contains(URL(string: address)!))
+        }
+        let standard = try WorkspaceDestination(service: service("https://example.test"))
+        XCTAssertTrue(standard.contains(URL(string: "https://example.test:443/route")!))
+    }
+    func testWindowIdentityCannotFollowChangedHostOrDefault() throws {
+        var first = try service()
+        let original = try WorkspaceDestination(service: first)
+        XCTAssertTrue(original.matches(first))
+        XCTAssertEqual(original.profileKey, try WorkspaceDestination(service: first).profileKey)
+        first.hostIdentity = "replacement"
+        XCTAssertFalse(original.matches(first))
+        first.workspaceProfileID = UUID().uuidString
+        XCTAssertNotEqual(original.profileKey, try WorkspaceDestination(service: first).profileKey)
+        first.hostIdentity = "host-one"; first.paused = true
+        XCTAssertFalse(original.matches(first))
+        XCTAssertThrowsError(try WorkspaceDestination(service: first))
+        XCTAssertFalse(original.matches(nil))
+        XCTAssertFalse(original.matches(try service("https://another.example.test")))
+    }
+    func testBrowserOnlyConnectionNeedsNoCompanionApproval() throws {
+        var registry = ServiceRegistry()
+        let saved = try registry.registerWorkspace(address: "https://example.test", name: "Work")
+        XCTAssertEqual(saved.workspaceOnly, true)
+        XCTAssertNil(saved.hostIdentity)
+        let before = try WorkspaceDestination(service: saved)
+        let paired = try registry.register(address: saved.address, name: saved.name, reapproved: true)
+        XCTAssertEqual(paired.workspaceOnly, false)
+        XCTAssertEqual(before.profileKey, try WorkspaceDestination(service: paired).profileKey)
+        var known = paired; known.hostIdentity = "first-host"; registry.replace(known)
+        _ = try registry.register(address: known.address, name: known.name, reapproved: true)
+        let same = registry.identify(known.id, hostIdentity: "first-host")!
+        XCTAssertEqual(before.profileKey, try WorkspaceDestination(service: same).profileKey)
+        _ = try registry.register(address: known.address, name: known.name, reapproved: true)
+        let reapproved = registry.identify(known.id, hostIdentity: "another-host")!
+        XCTAssertNotEqual(before.profileKey, try WorkspaceDestination(service: reapproved).profileKey)
+        XCTAssertFalse(before.matches(reapproved))
+    }
+    func testRemoteRegistrationDoesNotAcquireLocalServiceOwnership() throws {
+        var registry = ServiceRegistry()
+        let local = try ManagedLocalInstallation(root: "/example/installed", home: "/example/state", origin: "https://localhost:8941")
+        XCTAssertThrowsError(try registry.registerWorkspace(address: "https://remote.example", name: "", local: local))
+        let remote = try registry.registerWorkspace(address: "https://remote.example", name: "")
+        XCTAssertNil(remote.managedLocal)
+        let saved = try registry.registerWorkspace(address: local.origin, name: "This Mac", local: local)
+        XCTAssertEqual(saved.managedLocal, local)
+        let reloaded = try ServiceRegistry.load(data: JSONEncoder().encode(registry), legacyAddress: nil, legacyPaused: false)
+        XCTAssertEqual(reloaded.services, registry.services)
+    }
+    @MainActor func testBrowserOnlyEntryDoesNotReadCredentialsOrAttachCompanion() async throws {
+        var registry = ServiceRegistry()
+        let saved = try registry.registerWorkspace(address: "https://example.test", name: "Work")
+        let connection = ServiceConnection(saved)
+        var credentialsRead = false
+        connection.start(clientID: "synthetic", token: { _ in credentialsRead = true; return "unexpected" })
+        await Task.yield()
+        XCTAssertFalse(credentialsRead)
+        XCTAssertNil(connection.client)
+        XCTAssertFalse(connection.connecting)
+        connection.stop()
+    }
+    func testOnlyDeliberateExternalLinksOpenBrowser() throws {
+        let destination = try WorkspaceDestination(service: service())
+        let external = URL(string: "https://login.example.test/")!
+        XCTAssertEqual(WorkspaceNavigation.decide(external, destination: destination, userInitiated: false), .refuse)
+        XCTAssertEqual(WorkspaceNavigation.decide(external, destination: destination, userInitiated: true), .browser)
+        for text in ["javascript:alert(1)", "file:///private/data", "amplifier:control", "https://user:password@example.test/"] {
+            XCTAssertEqual(WorkspaceNavigation.decide(URL(string: text)!, destination: destination, userInitiated: true), .refuse)
+        }
+    }
+    func testNewDefaultPreservesExistingTempoPreferences() {
+        for (file, old, hidden) in [(false, false, true), (true, false, false), (false, true, false)] {
+            let name = "workspace-tests." + UUID().uuidString
+            let defaults = UserDefaults(suiteName: name)!
+            defer { defaults.removePersistentDomain(forName: name) }
+            if old { defaults.set(Data(), forKey: ServiceRegistry.defaultsKey) }
+            ClientFirstRun.apply(defaults, existingFiles: file)
+            XCTAssertEqual(defaults.bool(forKey: "hideTempo"), hidden)
+            defaults.set(!hidden, forKey: "hideTempo")
+            ClientFirstRun.apply(defaults, existingFiles: true)
+            XCTAssertEqual(defaults.bool(forKey: "hideTempo"), !hidden)
+        }
+    }
+}
