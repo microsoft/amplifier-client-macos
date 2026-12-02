@@ -158,10 +158,13 @@ fixes need targeted checks; changed readiness claims need matching evidence.
 
 ## Future direction, separate from preview defects
 
-Embedded workspace, additional OS capabilities and device execution are **Not yet**.
-They follow [the roadmap](roadmap.md) and shared DSK4/5, with approved bridge/grant
-boundaries before implementation. Windows follows shared DSK3 and must produce
-its own platform contracts and DJ1–DJ7 evidence; Mac results are not Windows passes.
+The released companion preview has no embedded workspace. The native workspace
+and integrated online package are now source candidates, recorded below with
+separate evidence and remaining installed-journey qualification. Additional OS
+capabilities and device execution remain future work; they follow [the roadmap](roadmap.md)
+and shared DSK4/5. The workspace exposes no privileged JavaScript bridge. Each
+other platform must supply its own implementation and evidence; Mac results do
+not establish Windows or Linux acceptance.
 
 ## Updating the record
 

@@ -199,16 +199,22 @@ The official icon is compiled into the main app bundle; avatar artwork resides
 in the generated `AmplifierMac_AmplifierApp.bundle`. Both are signed with the app.
 Release signing includes nested Sparkle code before signing the containing app.
 
-## Future workspace seam
+## Native workspace and installation
 
-The first integrated workspace can render the shared web client in a native
-window. A single connection/navigation owner coordinates workspace, composer,
-notifications and Tempo. An embedded page must not reach arbitrary native APIs:
-allowlist app origins and bridge operations, bind requests to the current
-navigation and capability grants, and reject untrusted frames/content. Define
-web/native version negotiation, sign-in, downloads, file pickers and window reuse
-before qualifying this as a complete client. None of that workspace bridge ships
-in the initial companion-focused preview.
+`WorkspaceKit` renders the host-served web client in native windows. The app's
+one saved-computer registry serves workspace navigation, Tempo and notifications.
+Each registration keeps its own persistent WebKit session, and each window keeps
+its views and drafts when switching computers. Normal host sign-in needs no
+companion grant. External navigation offers the ordinary browser; the page has
+no privileged JavaScript bridge or native credential injection.
+
+The online package includes this app and the existing native Installer. Unified's
+bootstrap/installed launcher remains the setup, repair and service owner. A
+private transient setup input binds the exact installed root/home/origin to the
+registry after observation; the installer never writes app preferences. The
+[online package](online-installation.md) describes handoff and signing. Source,
+native checks, signed distribution and actual installed journeys have separate
+results in the [assessment](contract-assessment.md).
 
 ## Alternate origins: proposed next boundary
 

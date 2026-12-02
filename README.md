@@ -8,7 +8,7 @@ computer keeps its own sign-in. Open another window or use your default browser.
 the workspace in a browser. Native workspace checks, integrated local lifecycle,
 and signed delivery are tracked in the [assessment](docs/contract-assessment.md).
 
-## Install
+## Released companion preview
 
 Download `Amplifier-macOS.dmg` from
 [Releases](https://github.com/microsoft/amplifier-client-macos/releases).
@@ -33,8 +33,9 @@ code; cross-compilation does not establish an Intel runtime check. Hardware and 
 [release readiness](docs/release-readiness.md).
 
 Your host must support browser device approval and the companion API. Obtain
-its address and access from its owner. The app never installs or updates a
-server. Older compatible hosts can use a manual access token under disclosure;
+its address and access from its owner. This released companion preview does not
+install a host. The integrated online-package source includes the workspace app
+and delegates setup, repair and host updates to Unified's installed owner. Older compatible hosts can use a manual access token under disclosure;
 that fallback grants full host authority and should not be shared for setup.
 Browser approval provides restricted chat access. See [connection and privacy](docs/connection-and-privacy.md).
 
@@ -58,8 +59,10 @@ activity establishes a quiet baseline on first connection. You can include all
 chats, show ongoing work, or opt into login startup in Settings.
 
 **Check for Updates…** uses the signed public update channel in official builds.
-Automatic checks are optional. Quit stops the client; work already accepted by
-its host continues. [Uninstall and connection controls](docs/connection-and-privacy.md#disconnect-and-uninstall)
+Automatic checks are optional. In the released companion preview, Quit stops
+only the client. In the integrated app source, closing a window keeps work
+running; Quit asks before stopping an explicitly managed local installation.
+Remote and separately owned hosts continue running. [Uninstall and connection controls](docs/connection-and-privacy.md#disconnect-and-uninstall)
 explain what stays on your Mac and how to revoke host access.
 
 ## Direction

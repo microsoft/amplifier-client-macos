@@ -97,6 +97,8 @@ Both archive and online-package builds use `stage-desktop-app.py` for the same
 native executable, resources, icon, Sparkle framework and source metadata. The
 package builds both universal executables once, signs the Installer and workspace
 inside-out with the existing signing owner, and prevents bundle relocation.
+The embedded workspace uses the existing signed Sparkle feed/public key from the
+normal app release; host and channel updates remain with the installed service.
 The builder signs with Developer ID Application, creates a
 standard package with `pkgbuild`/`productbuild` and a matching-team Developer ID
 Installer identity, notarizes, staples and assesses the package.

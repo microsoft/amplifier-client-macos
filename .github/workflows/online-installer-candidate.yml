@@ -100,6 +100,8 @@ jobs:
         env:
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
           AMPLIFIER_INSTALLER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_INSTALLER_SIGNING_IDENTITY }}
+          AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
+          AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
           ORIGINAL_BOOTSTRAP: ${{ steps.original.outputs.bootstrap }}
           ORIGINAL_SELECTION: ${{ steps.original.outputs.selection }}
         run: |

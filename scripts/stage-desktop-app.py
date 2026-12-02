@@ -5,6 +5,7 @@ copies already-built native inputs and configures the existing Sparkle policy.
 """
 import argparse
 import json
+import importlib.util
 import os
 from pathlib import Path
 import plistlib
@@ -15,9 +16,20 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def stage(app, *, binaries, framework, source, environment=None):
+def validate_updates(environment, *, required):
+    spec = importlib.util.spec_from_file_location('desktop_update_configuration', ROOT / 'configure-updates.py')
+    owner = importlib.util.module_from_spec(spec); spec.loader.exec_module(owner)
+    result = owner.configuration(environment.get('AMPLIFIER_UPDATE_FEED_URL', ''),
+                                 environment.get('AMPLIFIER_UPDATE_PUBLIC_KEY', ''))
+    if required and not result:
+        raise ValueError('The consumer app requires its existing signed update feed and public key')
+    return result
+
+
+def stage(app, *, binaries, framework, source, environment=None, require_updates=False):
     app, binaries, framework = Path(app), Path(binaries), Path(framework)
     environment = dict(os.environ if environment is None else environment)
+    validate_updates(environment, required=require_updates)
     if app.exists() or app.is_symlink():
         raise ValueError('App staging already exists; preserve its previous owner')
     if not re.fullmatch('[a-f0-9]{40}', source):
@@ -57,9 +69,11 @@ def main():
     parser.add_argument('--binaries', type=Path, required=True)
     parser.add_argument('--framework', type=Path, required=True)
     parser.add_argument('--metadata-directory', type=Path)
+    parser.add_argument('--require-updates', action='store_true')
     args = parser.parse_args()
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    metadata = stage(args.app, binaries=args.binaries, framework=args.framework, source=source)
+    metadata = stage(args.app, binaries=args.binaries, framework=args.framework, source=source,
+                     require_updates=args.require_updates)
     if args.metadata_directory:
         args.metadata_directory.mkdir(parents=True, exist_ok=True)
         (args.metadata_directory / 'BUILD-INFO.json').write_text(json.dumps(metadata, indent=2) + '\n')

@@ -205,12 +205,18 @@ exec '/Library/Application Support/Amplifier Installer/Amplifier Installer.app/C
 
 
 def distribution(version):
+    minimum = plistlib.loads((ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion']
+    if not isinstance(minimum, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', minimum):
+        raise ValueError('Use the native app minimum supported macOS version')
     document = ET.Element('installer-gui-script', {'minSpecVersion': '2'})
     ET.SubElement(document, 'title').text = 'Amplifier'
     ET.SubElement(document, 'options', {'customize': 'never', 'require-scripts': 'true',
                                        'rootVolumeOnly': 'true', 'hostArchitectures': 'arm64,x86_64'})
     ET.SubElement(document, 'domains', {'enable_anywhere': 'false', 'enable_currentUserHome': 'false',
                                       'enable_localSystem': 'true'})
+    volume = ET.SubElement(document, 'volume-check')
+    allowed = ET.SubElement(volume, 'allowed-os-versions')
+    ET.SubElement(allowed, 'os-version', {'min': minimum})
     ET.SubElement(document, 'welcome', {'file': 'welcome.html', 'mime-type': 'text/html'})
     outline = ET.SubElement(document, 'choices-outline')
     ET.SubElement(outline, 'line', {'choice': 'bootstrap'})
@@ -268,6 +274,9 @@ def main():
     selected_original_receipt = (selected_original(args.original_selection, source=args.bootstrap_source,
                                                   checksum=args.bootstrap_sha256) if args.original_selection else None)
     application, installer, profile = signing(os.environ)
+    desktop_spec = importlib.util.spec_from_file_location('online_desktop_staging', ROOT / 'scripts/stage-desktop-app.py')
+    desktop = importlib.util.module_from_spec(desktop_spec); desktop_spec.loader.exec_module(desktop)
+    desktop.validate_updates(os.environ, required=True)
     if args.output.exists():
         parser.error('Output already exists; do not replace an earlier package')
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
@@ -296,7 +305,7 @@ def main():
         run('codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', application, app)
         run('codesign', '--verify', '--deep', '--strict', app)
         workspace = temporary / 'root/Applications/Amplifier.app'
-        run(sys.executable, ROOT / 'scripts/stage-desktop-app.py', '--app', workspace,
+        run(sys.executable, ROOT / 'scripts/stage-desktop-app.py', '--require-updates', '--app', workspace,
             '--binaries', binaries, '--framework',
             ROOT / '.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework')
         run('bash', ROOT / 'sign-app.sh', workspace)

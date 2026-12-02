@@ -78,6 +78,8 @@ class OnlineInstallerTests(unittest.TestCase):
         document = ET.fromstring(MODULE.distribution('1.2.3'))
         self.assertEqual(document.find('domains').attrib, {'enable_anywhere': 'false',
             'enable_currentUserHome': 'false', 'enable_localSystem': 'true'})
+        self.assertEqual(document.find('volume-check/allowed-os-versions/os-version').attrib,
+                         {'min': plistlib.loads((MODULE.ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion']})
         package = document.findall('pkg-ref')[0]
         self.assertEqual(package.attrib['onConclusion'], 'None')
         self.assertEqual(package.text, 'component.pkg')
@@ -240,7 +242,9 @@ class OnlineInstallerTests(unittest.TestCase):
         config = MODULE.configuration(self.bootstrap, self.checksum, self.pins)
         environment = {'AMPLIFIER_SIGNING_IDENTITY': 'Developer ID Application: Example (ABCDEFGHIJ)',
                        'AMPLIFIER_INSTALLER_SIGNING_IDENTITY': 'Developer ID Installer: Example (ABCDEFGHIJ)',
-                       'AMPLIFIER_NOTARY_PROFILE': 'owned-profile'}
+                       'AMPLIFIER_NOTARY_PROFILE': 'owned-profile',
+                       'AMPLIFIER_UPDATE_FEED_URL': 'https://example.com/appcast.xml',
+                       'AMPLIFIER_UPDATE_PUBLIC_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}
         def output(command, **kwargs):
             if command[:3] == ['git', 'rev-parse', 'HEAD']:
                 return 'b' * 40 + '\n'
@@ -287,6 +291,7 @@ class OnlineInstallerTests(unittest.TestCase):
                 self.assertEqual(receipt['workspaceApplication'], '/Applications/Amplifier.app')
                 assembly = [c for c in commands if len(c) > 1 and str(c[1]).endswith('/stage-desktop-app.py')]
                 self.assertEqual(len(assembly), 1)
+                self.assertIn('--require-updates', assembly[0])
                 self.assertTrue(str(assembly[0][assembly[0].index('--app') + 1]).endswith('/root/Applications/Amplifier.app'))
                 sign = [c for c in commands if len(c) > 1 and str(c[1]).endswith('/sign-app.sh')]
                 self.assertEqual(len(sign), 1)

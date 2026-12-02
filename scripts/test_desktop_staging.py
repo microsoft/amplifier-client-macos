@@ -11,6 +11,18 @@ OWNER = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(OWNER)
 
 
 class DesktopStagingTests(unittest.TestCase):
+    def test_signed_consumer_app_requires_the_existing_update_configuration(self):
+        self.assertEqual(OWNER.validate_updates({}, required=False), {})
+        with self.assertRaises(ValueError):
+            OWNER.validate_updates({}, required=True)
+        feed = {'AMPLIFIER_UPDATE_FEED_URL': 'https://example.com/appcast.xml'}
+        with self.assertRaises(ValueError):
+            OWNER.validate_updates(feed, required=True)
+        config = OWNER.validate_updates({**feed,
+            'AMPLIFIER_UPDATE_PUBLIC_KEY': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}, required=True)
+        self.assertEqual(config['SUFeedURL'], feed['AMPLIFIER_UPDATE_FEED_URL'])
+        self.assertTrue(config['SURequireSignedFeed'])
+
     def test_archive_and_online_package_share_complete_native_app_layout(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
