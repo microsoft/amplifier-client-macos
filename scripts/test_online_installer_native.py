@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -136,6 +138,99 @@ class OriginalPackageTests(unittest.TestCase):
 
 
 class JourneyBoundaryTests(unittest.TestCase):
+    def browser_journey(self, temporary):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.private = Path(temporary); journey.output = Path(temporary)
+        journey.report = {}
+        return journey
+
+    def test_browser_waits_for_exit_without_waiting_for_inherited_descriptors(self):
+        dom = '<form action="/login"><input name="username"><input name="password"></form>'
+        with tempfile.TemporaryDirectory() as temporary:
+            journey = self.browser_journey(temporary)
+            ready, release, done = [Path(temporary) / name for name in ('ready', 'release', 'done')]
+            child = f'''from pathlib import Path
+import time
+Path({str(ready)!r}).write_text('ready')
+deadline = time.monotonic() + 5
+while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+Path({str(done)!r}).write_text('done')
+'''
+            parent = f'''from pathlib import Path
+import subprocess, sys, time
+subprocess.Popen([sys.executable, '-B', '-c', {child!r}])
+print({dom!r}, flush=True)
+deadline = time.monotonic() + 3
+while not Path({str(ready)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+assert Path({str(ready)!r}).exists()
+'''
+            original_run = subprocess.run
+            streams = []
+            def run(command, **kwargs):
+                self.assertEqual(command, [str(fixture.CHROME), '--headless=new', '--no-first-run',
+                    '--no-default-browser-check', '--user-data-dir=' + str(journey.private / 'chrome'),
+                    '--virtual-time-budget=10000', '--screenshot=' + str(journey.output / 'signin.png'),
+                    '--dump-dom', 'https://localhost:8765'])
+                self.assertEqual(kwargs['timeout'], 60)
+                self.assertNotIn('capture_output', kwargs)
+                streams.extend([kwargs['stdout'], kwargs['stderr']])
+                for stream in streams:
+                    self.assertEqual(os.fstat(stream.fileno()).st_mode & 0o777, 0o600)
+                return original_run([sys.executable, '-B', '-c', parent], **kwargs)
+            try:
+                with patch.object(fixture.subprocess, 'run', side_effect=run):
+                    self.assertEqual(journey.browser('https://localhost:8765'), dom + '\n')
+                self.assertTrue(ready.exists())
+                self.assertFalse(done.exists(), 'A descendant still holds the descriptors after parent exit')
+                self.assertEqual(journey.report['browserCommand'], {'timedOut': False, 'exitCode': 0,
+                    'stdoutBytesObserved': len(dom) + 1, 'stderrBytesObserved': 0})
+                self.assertTrue(all(stream.closed for stream in streams))
+            finally:
+                release.touch()
+                deadline = time.monotonic() + 5
+                while ready.exists() and not done.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(not ready.exists() or done.exists(), 'The owned descendant did not settle')
+
+    def test_browser_timeout_remains_failed_without_retaining_private_streams(self):
+        private = b'private credential and browser diagnostic'
+        with tempfile.TemporaryDirectory() as temporary:
+            journey = self.browser_journey(temporary)
+            streams = []
+            def run(command, **kwargs):
+                streams.extend([kwargs['stdout'], kwargs['stderr']])
+                for stream in streams:
+                    stream.write(private); stream.flush()
+                self.assertEqual(kwargs['timeout'], 60)
+                raise subprocess.TimeoutExpired(command, 60, output=private, stderr=private)
+            with patch.object(fixture.subprocess, 'run', side_effect=run):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    journey.browser('https://localhost:8765')
+            self.assertEqual(journey.report, {'browserCommand': {'timedOut': True, 'exitCode': None,
+                'stdoutBytesObserved': len(private), 'stderrBytesObserved': len(private)}})
+            self.assertTrue(all(stream.closed for stream in streams))
+            self.assertEqual(list(Path(temporary).iterdir()), [])
+
+    def test_browser_requires_successful_exit_and_bounded_valid_login_dom(self):
+        dom = b'<form action="/login"><input name="username"><input name="password"></form>'
+        cases = [(7, dom), (0, b'<h1>Privacy error</h1>'),
+                 (0, dom + b'ERR_CERT_AUTHORITY_INVALID'), (0, dom + b' ' * (2 * 1024 * 1024))]
+        for code, output in cases:
+            with self.subTest(code=code, size=len(output)), tempfile.TemporaryDirectory() as temporary:
+                journey = self.browser_journey(temporary)
+                def run(command, **kwargs):
+                    kwargs['stdout'].write(output); kwargs['stdout'].flush()
+                    kwargs['stderr'].write(b'private error'); kwargs['stderr'].flush()
+                    return SimpleNamespace(returncode=code)
+                with patch.object(fixture.subprocess, 'run', side_effect=run):
+                    with self.assertRaises(fixture.Refusal):
+                        journey.browser('https://localhost:8765')
+                self.assertEqual(journey.report, {'browserCommand': {'timedOut': False, 'exitCode': code,
+                    'stdoutBytesObserved': len(output), 'stderrBytesObserved': len(b'private error')}})
+                self.assertEqual(list(Path(temporary).iterdir()), [])
+
     def test_failed_native_commands_report_only_fixed_role_and_exit_code(self):
         private = 'PRIVATE-CREDENTIAL-AND-PATH-' * 1000
         commands = [(['/bin/ps', '-p', '87654321', '-o', 'comm='], None,
