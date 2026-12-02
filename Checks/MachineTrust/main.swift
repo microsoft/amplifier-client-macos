@@ -30,7 +30,7 @@ func observe(_ certificate: SecCertificate) -> [String: Any] {
     guard status == errSecSuccess, let rows = raw as? [[String: Any]] else { return view }
     view["rowCount"] = rows.count
     view["exactRule"] = MachineTrust.exactRule(rows)
-    let allowed: Set<String> = [kSecTrustSettingsPolicy as String, kSecTrustSettingsPolicyName as String,
+    let allowed: Set<String> = [kSecTrustSettingsPolicy as String, MachineTrust.policyNameKey,
         kSecTrustSettingsResult as String, kSecTrustSettingsPolicyString as String,
         kSecTrustSettingsApplication as String, kSecTrustSettingsAllowedError as String,
         kSecTrustSettingsKeyUsage as String]
@@ -41,7 +41,7 @@ func observe(_ certificate: SecCertificate) -> [String: Any] {
             item["result"] = number.intValue
             item["resultIsBoolean"] = CFGetTypeID(number as CFTypeRef) == CFBooleanGetTypeID()
         }
-        if let name = row[kSecTrustSettingsPolicyName as String] {
+        if let name = row[MachineTrust.policyNameKey] {
             item["policyName"] = name as? String == "sslServer" ? "sslServer" : "other"
             item["policyNameIsString"] = name is String
         }

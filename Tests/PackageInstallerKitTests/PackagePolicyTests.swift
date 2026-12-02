@@ -86,12 +86,12 @@ final class MachineTrustTests: XCTestCase {
         let rule: [String: Any] = [kSecTrustSettingsPolicy as String: SecPolicyCreateSSL(true, nil),
                                   kSecTrustSettingsResult as String: 1]
         XCTAssertTrue(MachineTrust.exactRule([rule]))
-        let normalized = rule.merging([kSecTrustSettingsPolicyName as String: "sslServer"]) { _, new in new }
+        let normalized = rule.merging([MachineTrust.policyNameKey: "sslServer"]) { _, new in new }
         XCTAssertTrue(MachineTrust.exactRule([normalized]))
         XCTAssertFalse(MachineTrust.exactRule([])); XCTAssertFalse(MachineTrust.exactRule([rule, rule]))
         let changes: [[String: Any]] = [[kSecTrustSettingsResult as String: 3],
             [kSecTrustSettingsResult as String: true],
-            [kSecTrustSettingsPolicyName as String: "sslClient"], [kSecTrustSettingsPolicyName as String: 1],
+            [MachineTrust.policyNameKey: "sslClient"], [MachineTrust.policyNameKey: 1],
             [kSecTrustSettingsPolicy as String: SecPolicyCreateSSL(false, nil)],
             [kSecTrustSettingsPolicy as String: SecPolicyCreateBasicX509()],
             [kSecTrustSettingsPolicyString as String: "localhost"], [kSecTrustSettingsApplication as String: "other"],

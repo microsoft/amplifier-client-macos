@@ -5,6 +5,8 @@ import Security
 import Darwin
 
 public enum MachineTrust {
+    // Security returns this key, but its symbol is not in the public Swift SDK.
+    static let policyNameKey = "kSecTrustSettingsPolicyName"
     public static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -63,8 +65,8 @@ public enum MachineTrust {
         let required: Set<String> = [kSecTrustSettingsPolicy as String, kSecTrustSettingsResult as String]
         // Security persists the name from SecPolicy and includes it on readback.
         // It is part of the SSL-server rule, not an additional trust permission.
-        guard Set(row.keys) == required || Set(row.keys) == required.union([kSecTrustSettingsPolicyName as String]) else { return false }
-        if let name = row[kSecTrustSettingsPolicyName as String], name as? String != "sslServer" { return false }
+        guard Set(row.keys) == required || Set(row.keys) == required.union([policyNameKey]) else { return false }
+        if let name = row[policyNameKey], name as? String != "sslServer" { return false }
         guard
               let result = row[kSecTrustSettingsResult as String] as? NSNumber,
               CFGetTypeID(result as CFTypeRef) != CFBooleanGetTypeID(), result.intValue == 1,
