@@ -19,7 +19,7 @@ import ClientCore
         defer { first.close(); second.close() }
         XCTAssertTrue(first.webView.configuration.websiteDataStore.isPersistent)
         XCTAssertEqual(first.webView.configuration.websiteDataStore.identifier, second.webView.configuration.websiteDataStore.identifier)
-        var replaced = service; replaced.hostIdentity = "different-host"
+        var replaced = service; replaced.hostIdentity = "different-host"; replaced.workspaceProfileID = UUID().uuidString
         let replacement = try WorkspaceDestination(service: replaced)
         XCTAssertNotEqual(WorkspaceWindow.profileIdentifier(target), WorkspaceWindow.profileIdentifier(replacement))
         XCTAssertNotEqual(first.webView, second.webView)

@@ -25,12 +25,38 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(original.profileKey, try WorkspaceDestination(service: first).profileKey)
         first.hostIdentity = "replacement"
         XCTAssertFalse(original.matches(first))
+        first.workspaceProfileID = UUID().uuidString
         XCTAssertNotEqual(original.profileKey, try WorkspaceDestination(service: first).profileKey)
         first.hostIdentity = "host-one"; first.paused = true
         XCTAssertFalse(original.matches(first))
         XCTAssertThrowsError(try WorkspaceDestination(service: first))
         XCTAssertFalse(original.matches(nil))
         XCTAssertFalse(original.matches(try service("https://another.example.test")))
+    }
+    func testBrowserOnlyConnectionNeedsNoCompanionApproval() throws {
+        var registry = ServiceRegistry()
+        let saved = try registry.registerWorkspace(address: "https://example.test", name: "Work")
+        XCTAssertEqual(saved.workspaceOnly, true)
+        XCTAssertNil(saved.hostIdentity)
+        let before = try WorkspaceDestination(service: saved)
+        let paired = try registry.register(address: saved.address, name: saved.name, reapproved: true)
+        XCTAssertEqual(paired.workspaceOnly, false)
+        XCTAssertEqual(before.profileKey, try WorkspaceDestination(service: paired).profileKey)
+        var known = paired; known.hostIdentity = "first-host"; registry.replace(known)
+        let reapproved = try registry.register(address: known.address, name: known.name, reapproved: true)
+        XCTAssertNotEqual(before.profileKey, try WorkspaceDestination(service: reapproved).profileKey)
+        XCTAssertFalse(before.matches(reapproved))
+    }
+    func testRemoteRegistrationDoesNotAcquireLocalServiceOwnership() throws {
+        var registry = ServiceRegistry()
+        let local = try ManagedLocalInstallation(root: "/example/installed", home: "/example/state", origin: "https://localhost:8941")
+        XCTAssertThrowsError(try registry.registerWorkspace(address: "https://remote.example", name: "", local: local))
+        let remote = try registry.registerWorkspace(address: "https://remote.example", name: "")
+        XCTAssertNil(remote.managedLocal)
+        let saved = try registry.registerWorkspace(address: local.origin, name: "This Mac", local: local)
+        XCTAssertEqual(saved.managedLocal, local)
+        let reloaded = try ServiceRegistry.load(data: JSONEncoder().encode(registry), legacyAddress: nil, legacyPaused: false)
+        XCTAssertEqual(reloaded.services, registry.services)
     }
     func testOnlyDeliberateExternalLinksOpenBrowser() throws {
         let destination = try WorkspaceDestination(service: service())

@@ -30,10 +30,10 @@ import ClientCore
         controller.webView.load(URLRequest(url: url)); controller.show()
     }
     public func openBrowser() {
-        if let active = windows.first(where: { $0.window?.isKeyWindow == true }) { active.openBrowser(nil) }
+        if let active = windows.first(where: { $0.window?.isKeyWindow == true }) ?? windows.last(where: { $0.window?.isVisible == true }) { active.openBrowser(nil) }
     }
     public func newWindow() {
-        if let active = windows.first(where: { $0.window?.isKeyWindow == true }),
+        if let active = windows.first(where: { $0.window?.isKeyWindow == true }) ?? windows.last(where: { $0.window?.isVisible == true }),
            let service = services.first(where: { active.destination.matches($0) }) { open(service, newWindow: true) }
         else { manageConnections?() }
     }
@@ -131,6 +131,7 @@ import ClientCore
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func show() { showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
     func update(_ services: [RegisteredService]) {
+        guard registrations != services || !valid else { return }
         registrations = services
         valid = !retired && destination.matches(services.first { $0.id == destination.serviceID })
         computer.removeAllItems()
@@ -182,7 +183,7 @@ import ClientCore
         }
     }
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        decisionHandler(response.canShowMIMEType ? .allow : .download)
+        decisionHandler(!valid ? .cancel : (response.canShowMIMEType ? .allow : .download))
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { if valid { message("") } }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

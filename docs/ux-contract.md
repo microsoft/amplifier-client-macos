@@ -22,7 +22,9 @@ requirement or acceptance checklist here is not a statement that it has passed.
 
 Tempo is the optional desktop companion. Application settings, connections,
 notifications and updates belong to Amplifier. Hiding Tempo preserves those
-services; quitting Amplifier stops the client.
+services. Closing a workspace leaves work running. Quit stops an explicitly
+managed local service after confirmation; remote and separately owned services
+remain running. An old saved local address does not silently gain management.
 
 ## Direct choices
 

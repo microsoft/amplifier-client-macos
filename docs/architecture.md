@@ -9,10 +9,12 @@ not a separate authority for attention, permissions or recovery.
 
 `WorkspaceKit` presents the host-served UI in public `WKWebView` windows.
 `ServiceRegistry` stays the only connection catalog. A profile identifier derives
-from its saved registration, origin and authenticated durable host identity;
+from its saved registration, origin and approval generation;
 public WebKit persistent profiles isolate cookies even for different ports on
-the same hostname. Several windows of that identity share the profile. No native
-API token or browser cookie is copied into it; the host handles normal sign-in.
+the same hostname. Several windows of that identity share the profile. Browser-only registrations need no companion token. Adding Tempo retains the
+workspace session; explicitly reapproving an already identified host rotates the
+profile. No native API token or browser cookie is copied into it; the host handles
+normal sign-in.
 The workspace cannot execute native commands. Top-level navigation stays on its
 connection. Deliberate external links and Open in Browser use the default browser;
 an external redirect offers that handoff instead of launching it silently.
@@ -25,9 +27,21 @@ window never stops a service. A normal Dock/app launch opens the workspace;
 login and notification launches remain passive. Existing Tempo state survives.
 The new-user default is applied once before creating any client state.
 
-The installed-host lifecycle adapter remains the owner of start/stop/readiness;
-workspace JavaScript gets no service bridge. Full setup/managed-local adoption
-is qualified separately from the window implementation.
+`HostSetupRunner` calls the trusted same-user installed launcher for
+`--consumer-setup-observe` and ordinary `service start/stop --json`. The installed
+owner validates installation binding and authenticated health. The explicit
+Use This Mac choice saves that returned root/home/origin on its existing registry
+entry. A local address alone never grants service ownership. Remote-only
+registrations install and start nothing. Existing registrations stay unmanaged.
+Opening an explicitly managed local connection starts it only after observing
+its stopped state; closing a window has no service effect. Quit observes that
+same binding, warns before stopping it, and waits for confirmed stop. The current
+host seam exposes no complete active-work snapshot, so the app always warns for
+a running managed service rather than claiming it is idle. Unknown outcomes are
+observed without automatic action replay. Workspace JavaScript gets no service
+bridge. Canonical setup owns new-install sign-in defaults; the app does not infer
+a preference from the observation's `requested` field or change existing ones.
+Full package/installed qualification is separate from this source.
 
 ## Current client
 

@@ -6,6 +6,10 @@ public struct RegisteredService: Codable, Equatable, Identifiable {
     public var name: String
     public var paused: Bool
     public var hostIdentity: String?
+    public var workspaceOnly: Bool?
+    public var workspaceProfileID: String?
+    /// Set only by explicit local adoption after the installed owner verifies it.
+    public var managedLocal: ManagedLocalInstallation?
     public var endpoint: Endpoint { try! Endpoint(address) } // Validated on registry load/add.
     public var displayName: String {
         if !name.isEmpty { return name }
@@ -32,6 +36,8 @@ public struct ServiceRegistry: Codable, Equatable {
             guard result.version == 1, Set(result.services.map(\.id)).count == result.services.count,
                   Set(try result.services.map { try origin($0.address) }).count == result.services.count,
                   result.services.allSatisfy({ UUID(uuidString: $0.id) != nil }),
+                  result.services.allSatisfy({ $0.workspaceProfileID == nil || UUID(uuidString: $0.workspaceProfileID!) != nil }),
+                  result.services.allSatisfy({ $0.managedLocal == nil || $0.managedLocal?.origin == $0.address }),
                   result.preferredID == nil || result.services.contains(where: { $0.id == result.preferredID }) else {
                 throw CompanionError.incompatibleHost
             }
@@ -57,9 +63,25 @@ public struct ServiceRegistry: Codable, Equatable {
     @discardableResult public mutating func register(address: String, name: String, reapproved: Bool) throws -> RegisteredService {
         var service = try self.service(address: address) ?? RegisteredService(address: address)
         service.name = NoticeText.plain(name, limit: 60); service.paused = false
-        if reapproved { service.hostIdentity = nil }
+        if reapproved {
+            if service.hostIdentity != nil { service.workspaceProfileID = UUID().uuidString.lowercased() }
+            service.hostIdentity = nil
+        }
+        service.workspaceOnly = false
         replace(service); preferredID = service.id
         return service
+    }
+    @discardableResult public mutating func registerWorkspace(address: String, name: String,
+        local: ManagedLocalInstallation? = nil) throws -> RegisteredService {
+        var service: RegisteredService
+        if let saved = self.service(address: address) { service = saved }
+        else { service = try RegisteredService(address: address); service.workspaceOnly = true }
+        service.name = NoticeText.plain(name, limit: 60); service.paused = false
+        if let local {
+            guard local.origin == service.address else { throw CompanionError.changedService }
+            service.managedLocal = local
+        }
+        replace(service); preferredID = service.id; return service
     }
     public mutating func replace(_ service: RegisteredService) {
         if let index = services.firstIndex(where: { $0.id == service.id }) { services[index] = service }
@@ -96,5 +118,28 @@ extension AttentionItem {
     public func scoped(to scope: String) -> AttentionItem {
         AttentionItem(id: scope + ":" + id, fingerprint: fingerprint, sessionId: sessionId,
                       title: title, kind: kind, summary: summary, pinned: pinned, agentCreated: agentCreated, dismissal: dismissal, requiresAction: requiresAction, read: read)
+    }
+}
+
+/// Binding returned by the installed owner and explicitly adopted by this app.
+/// It lives on its existing connection record; an ordinary local URL grants no
+/// service ownership, and remote-only registrations have no such value.
+public struct ManagedLocalInstallation: Codable, Equatable, Sendable {
+    public let root: String
+    public let home: String
+    public let origin: String
+    public var launcher: URL { URL(fileURLWithPath: root).appendingPathComponent("bin/amplifier-unified") }
+    public init(root: String, home: String, origin: String) throws {
+        for path in [root, home] {
+            guard path.hasPrefix("/"), path != "/", !path.utf8.contains(0),
+                  URL(fileURLWithPath: path).standardizedFileURL.path == path else { throw CompanionError.invalidEndpoint }
+        }
+        self.root = root; self.home = home; self.origin = try Endpoint(origin).url.absoluteString
+    }
+    private enum CodingKeys: String, CodingKey { case root, home, origin }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(root: values.decode(String.self, forKey: .root), home: values.decode(String.self, forKey: .home),
+                      origin: values.decode(String.self, forKey: .origin))
     }
 }

@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Carbon
 import ClientCore
 import HostSetupKit
 import WorkspaceKit
@@ -45,6 +46,8 @@ enum Keychain {
     private let defaults = UserDefaults.standard
     private let updater = AppUpdater()
     private let workspaces = WorkspaceWindows()
+    private var localOperation = false
+    private var quitting = false
     private let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Amplifier for Mac/journal.json")
     private var journal = Journal()
@@ -190,7 +193,7 @@ enum Keychain {
                     else { self.settings?.showConnection() }
                 }
                 hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
-            } else { showSettings() }
+            } else { showLocalComputer() }
         } else if !passiveLaunch { openHost() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -214,6 +217,7 @@ enum Keychain {
         let file = section("File")
         file.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "n").target = self
         file.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Use This Mac…", action: #selector(showLocalComputer), keyEquivalent: "").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = section("Edit")
@@ -461,7 +465,8 @@ enum Keychain {
         let work = online.reduce(0) { $0 + ($1.latest?.workingCount ?? 0) }
         let unavailable = orderedConnections.filter { !$0.connected && !$0.registration.paused }.count
         let bubbleCount = activityRows().count
-        let detail = connected ? "\(bubbleCount) chat\(bubbleCount == 1 ? "" : "s") · \(work) working" + (unavailable > 0 ? " · \(unavailable) unavailable" : "") : "No services connected"
+        let workspaceOnly = registry.services.filter { $0.workspaceOnly == true && !$0.paused }.count
+        let detail = connected ? "\(bubbleCount) chat\(bubbleCount == 1 ? "" : "s") · \(work) working" + (unavailable > 0 ? " · \(unavailable) unavailable" : "") : (workspaceOnly > 0 ? "\(workspaceOnly) computers · Tempo not enabled" : "No services connected")
         sprite.update(connected: connected, connecting: connecting, working: work, items: attention, scope: "services")
         menu.addItem(withTitle: detail, action: nil, keyEquivalent: "").isEnabled = false
         let compose = menu.addItem(withTitle: "New message…", action: #selector(newMessage), keyEquivalent: "n")
@@ -832,16 +837,109 @@ enum Keychain {
         open(target)
     }
     @objc private func openHost() {
-        if let selected { workspaces.open(selected.registration) }
+        if let selected { openWorkspace(selected.registration) }
         else { showServiceSettings() }
     }
     @objc private func newWorkspace() {
-        if let selected { workspaces.open(selected.registration, newWindow: true) }
+        if workspaces.hasVisibleWindow { workspaces.newWindow() }
+        else if let selected { openWorkspace(selected.registration, newWindow: true) }
         else { showServiceSettings() }
     }
     @objc private func openInBrowser() {
         if workspaces.hasVisibleWindow { workspaces.openBrowser() }
         else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
+    }
+    private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false) {
+        guard !service.paused else { showServiceSettings(); return }
+        guard let local = service.managedLocal else { workspaces.open(service, newWindow: newWindow); return }
+        guard !localOperation else { return }
+        localOperation = true
+        Task {
+            defer { localOperation = false }
+            do {
+                let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: local.root)) }.value
+                guard observed.installation == local, registry.services.contains(service) else { throw CompanionError.changedService }
+                if !observed.ready {
+                    guard observed.stopped else { throw HostSetupError.incomplete("Amplifier is not ready yet. Check its local service before opening it again.") }
+                    _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value
+                }
+                guard registry.services.contains(service) else { throw CompanionError.changedService }
+                workspaces.open(service, newWindow: newWindow)
+            } catch { showLocalError(error) }
+        }
+    }
+    private func showLocalError(_ error: Error) {
+        let alert = NSAlert(); alert.messageText = "Amplifier needs attention"
+        alert.informativeText = error.localizedDescription; alert.addButton(withTitle: "OK"); alert.runModal()
+    }
+    @objc private func showLocalComputer() {
+        guard !localOperation else { return }
+        let root = HostSetupRunner.defaultInstallation
+        guard FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("bin/amplifier-unified").path) else {
+            let alert = NSAlert(); alert.messageText = "Use Amplifier on this Mac"
+            alert.informativeText = "Set up this Mac, or connect to a computer that already runs Amplifier."
+            alert.addButton(withTitle: "Set Up This Mac"); alert.addButton(withTitle: "Another Computer"); alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                let installer = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Amplifier Installer.app")
+                if FileManager.default.fileExists(atPath: installer.path) { NSWorkspace.shared.open(installer) }
+                else { NSWorkspace.shared.open(URL(string: "https://microsoft.github.io/amplifier/")!) }
+            case .alertSecondButtonReturn: showServiceSettings(); settings?.enterAddress()
+            default: break
+            }
+            return
+        }
+        localOperation = true
+        Task {
+            defer { localOperation = false }
+            do {
+                let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: root) }.value
+                guard observed.ready || observed.stopped else { throw HostSetupError.incomplete("This Mac's Amplifier is not ready. Open its installer to check it.") }
+                let alert = NSAlert(); alert.messageText = "Use this Mac's Amplifier?"
+                alert.informativeText = "Open Amplifier to start its local service. Closing a window keeps work running. Quitting Amplifier stops the service after confirmation. Your chats and settings stay in place."
+                alert.addButton(withTitle: "Use This Mac"); alert.addButton(withTitle: "Another Computer"); alert.addButton(withTitle: "Cancel")
+                let answer = alert.runModal()
+                if answer == .alertSecondButtonReturn { showServiceSettings(); settings?.enterAddress(); return }
+                guard answer == .alertFirstButtonReturn else { return }
+                let local = observed.installation
+                if observed.stopped { _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value }
+                var next = registry
+                let saved = try next.registerWorkspace(address: local.origin, name: "This Mac", local: local)
+                try saveRegistry(next); connect(); workspaces.open(saved)
+            } catch { showLocalError(error) }
+        }
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let installations = registry.services.compactMap(\.managedLocal)
+        guard !installations.isEmpty else { return .terminateNow }
+        guard !quitting, !localOperation else { return .terminateCancel }
+        quitting = true
+        Task {
+            var confirmed = false
+            defer { quitting = false; sender.reply(toApplicationShouldTerminate: confirmed) }
+            do {
+                var running: [ManagedLocalInstallation] = []
+                for installation in installations {
+                    let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: installation.root)) }.value
+                    guard observed.installation == installation, observed.ready || observed.stopped else { throw CompanionError.changedService }
+                    if observed.ready { running.append(installation) }
+                }
+                if !running.isEmpty {
+                    // Companion visibility is filtered and can be stale. Until
+                    // the installed owner exposes active work, never call it idle.
+                    let alert = NSAlert(); alert.messageText = "Quit Amplifier and stop this Mac?"
+                    alert.informativeText = "Any work still running on this Mac will be interrupted. Your chats are kept. Other computers keep running."
+                    alert.addButton(withTitle: "Keep Running"); alert.addButton(withTitle: "Quit and Stop")
+                    guard alert.runModal() == .alertSecondButtonReturn else { return }
+                    for installation in running {
+                        guard registry.services.contains(where: { $0.managedLocal == installation }) else { throw CompanionError.changedService }
+                        _ = try await Task.detached { try HostSetupRunner.service(.stop, installation: installation) }.value
+                    }
+                }
+                confirmed = true
+            } catch { showLocalError(error) }
+        }
+        return .terminateLater
     }
     @objc private func chooseBrowserProfile() {
         if let selected { WebAppOpener.chooseProfile(for: selected.registration.endpoint.url) }
@@ -927,7 +1025,12 @@ enum Keychain {
                     }
                     self.hostConnection?.showWindow(nil)
                     self.hostConnection?.window?.makeKeyAndOrderFront(nil)
-                } : nil, pair: { address, showCode in
+                } : nil, openWorkspace: { [weak self] address, name in
+                    guard let self else { return }
+                    var next = self.registry
+                    let service = try next.registerWorkspace(address: address, name: name)
+                    try self.saveRegistry(next); self.connect(); self.openWorkspace(service)
+                }, useThisMac: { [weak self] in self?.showLocalComputer() }, pair: { address, showCode in
                     let endpoint = try Endpoint(address)
                     var random = [UInt8](repeating: 0, count: 32)
                     guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw PairingError.unavailable }

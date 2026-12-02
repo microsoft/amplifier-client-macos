@@ -384,7 +384,15 @@ fresh-user-only hidden Tempo. Existing registry, restricted grants, journal and
 notification authority remain unchanged.
 
 Qualification pending: hosted Swift tests and native universal compilation,
-actual signed host login and workspace interaction, managed-local lifecycle,
-new online package composition, public delivery and kept-device adoption.
+actual signed host login and workspace interaction, managed-local lifecycle
+on a real installed host, new online package composition, public delivery and kept-device adoption.
 WebKit display capture and external-provider authentication may require the
 browser. No private APIs or cross-browser session transfer are promised.
+
+
+The source now supports browser-only registrations without companion approval;
+Tempo pairing remains optional and restricted. Explicit local adoption binds the
+canonical installed root/home/origin. Start and Quit use the installed launcher,
+not another service manager. A running managed service always gets a Quit and
+Stop confirmation because the existing observation does not expose full work
+state. Local lifecycle fixtures are synthetic and do not qualify a kept service.

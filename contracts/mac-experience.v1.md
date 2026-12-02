@@ -77,8 +77,8 @@ Amplifier.app
    or an opaque rectangle fills the notice list. Affected: companion users.
 
 5. **MP5 — Workspaces keep their computer and session.** Open the host-served
-   workspace in ordinary Amplifier windows. Each saved connection and authenticated
-   host has its own persistent web session; its windows share that session but
+   workspace in ordinary Amplifier windows. Each saved connection has its own persistent web session; explicit approval of
+   a different identified host rotates that session; its windows share that session but
    keep their own navigation. Switching computers preserves the previous window.
    Explicit New Window creates another window. Closing one leaves work running.
    A changed or removed connection retires its old windows instead of retargeting
@@ -94,8 +94,8 @@ Amplifier.app
 
 The [common product contracts](https://github.com/microsoft/amplifier/tree/main/docs/product/contracts)
 own Close, Quit, managed-local service and remote-only meaning. This revision
-adopts that approved direction; it does not claim source or released lifecycle
-integration before its assessment records acceptance. Tempo starts hidden only
+adopts that approved direction; source and released lifecycle integration remain separate from the
+assessment's actual acceptance. Tempo starts hidden only
 for new users; existing visibility and other settings stay unchanged.
 
 ## Not in v1

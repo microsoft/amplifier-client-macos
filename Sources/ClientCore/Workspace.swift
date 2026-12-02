@@ -5,24 +5,27 @@ import Foundation
 public struct WorkspaceDestination: Equatable {
     public let serviceID: String
     public let address: String
-    public let hostIdentity: String
+    public let hostIdentity: String?
+    public let profileID: String
     public let title: String
     public init(service: RegisteredService) throws {
-        guard !service.paused, let identity = service.hostIdentity, !identity.isEmpty else {
+        guard !service.paused else {
             throw CompanionError.changedService
         }
         serviceID = service.id; address = service.address
-        hostIdentity = identity; title = service.displayName
+        hostIdentity = service.hostIdentity; title = service.displayName
+        profileID = service.workspaceProfileID ?? service.id
     }
     public var url: URL { try! Endpoint(address).url }
     public var profileKey: String {
         // A renewed registration for another host must not inherit its cookies.
-        String(data: try! JSONEncoder().encode([serviceID, address, hostIdentity]), encoding: .utf8)!
+        String(data: try! JSONEncoder().encode([serviceID, address, profileID]), encoding: .utf8)!
     }
     public func matches(_ service: RegisteredService?) -> Bool {
         guard let service else { return false }
         return service.id == serviceID && service.address == address
-            && service.hostIdentity == hostIdentity && !service.paused
+            && (service.workspaceProfileID ?? service.id) == profileID
+            && (hostIdentity == nil || service.hostIdentity == hostIdentity) && !service.paused
     }
     public func contains(_ url: URL) -> Bool {
         guard let candidate = URLComponents(url: url, resolvingAgainstBaseURL: false),
