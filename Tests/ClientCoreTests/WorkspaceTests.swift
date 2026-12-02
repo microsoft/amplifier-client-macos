@@ -43,7 +43,11 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(paired.workspaceOnly, false)
         XCTAssertEqual(before.profileKey, try WorkspaceDestination(service: paired).profileKey)
         var known = paired; known.hostIdentity = "first-host"; registry.replace(known)
-        let reapproved = try registry.register(address: known.address, name: known.name, reapproved: true)
+        _ = try registry.register(address: known.address, name: known.name, reapproved: true)
+        let same = registry.identify(known.id, hostIdentity: "first-host")!
+        XCTAssertEqual(before.profileKey, try WorkspaceDestination(service: same).profileKey)
+        _ = try registry.register(address: known.address, name: known.name, reapproved: true)
+        let reapproved = registry.identify(known.id, hostIdentity: "another-host")!
         XCTAssertNotEqual(before.profileKey, try WorkspaceDestination(service: reapproved).profileKey)
         XCTAssertFalse(before.matches(reapproved))
     }

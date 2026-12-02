@@ -34,6 +34,23 @@ import ClientCore
         window.update([service]); XCTAssertTrue(window.retired); XCTAssertTrue(window.webView.isHidden)
         XCTAssertEqual(window.destination, target)
     }
+    func testActualWebKitCookiesAreSharedOnlyByTheSameRegistration() async throws {
+        _ = NSApplication.shared
+        let (_, first) = try destination()
+        let (_, other) = try destination()
+        let one = WorkspaceWindow(destination: first), same = WorkspaceWindow(destination: first)
+        let separate = WorkspaceWindow(destination: other)
+        defer { one.close(); same.close(); separate.close() }
+        let name = "synthetic-" + UUID().uuidString
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [.domain: "workspace.example.test", .path: "/", .name: name, .value: "test-only"]))
+        let store = one.webView.configuration.websiteDataStore.httpCookieStore
+        await store.setCookie(cookie)
+        let shared = await same.webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        let isolated = await separate.webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        XCTAssertTrue(shared.contains { $0.name == name })
+        XCTAssertFalse(isolated.contains { $0.name == name })
+        await store.deleteCookie(cookie)
+    }
     func testZoomAndCloseAreWindowLocal() throws {
         _ = NSApplication.shared
         let (_, target) = try destination()

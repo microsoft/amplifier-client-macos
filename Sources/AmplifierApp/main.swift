@@ -281,8 +281,8 @@ enum Keychain {
         }
         guard connections[state.registration.id] === state, state.owns(client) else { return }
         if state.registration.hostIdentity == nil {
-            var record = state.registration; record.hostIdentity = value.hostIdentity
-            var next = registry; next.replace(record)
+            var next = registry
+            guard let record = next.identify(state.registration.id, hostIdentity: value.hostIdentity) else { return }
             do { try saveRegistry(next); state.registration = record }
             catch { state.stop(); state.status = error.localizedDescription; rebuildMenu(); return }
         }

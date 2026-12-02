@@ -13,7 +13,7 @@ public struct WorkspaceDestination: Equatable {
             throw CompanionError.changedService
         }
         serviceID = service.id; address = service.address
-        hostIdentity = service.hostIdentity; title = service.displayName
+        hostIdentity = service.workspaceHostIdentity ?? service.hostIdentity; title = service.displayName
         profileID = service.workspaceProfileID ?? service.id
     }
     public var url: URL { try! Endpoint(address).url }
@@ -25,7 +25,7 @@ public struct WorkspaceDestination: Equatable {
         guard let service else { return false }
         return service.id == serviceID && service.address == address
             && (service.workspaceProfileID ?? service.id) == profileID
-            && (hostIdentity == nil || service.hostIdentity == hostIdentity) && !service.paused
+            && (hostIdentity == nil || (service.workspaceHostIdentity ?? service.hostIdentity) == hostIdentity) && !service.paused
     }
     public func contains(_ url: URL) -> Bool {
         guard let candidate = URLComponents(url: url, resolvingAgainstBaseURL: false),

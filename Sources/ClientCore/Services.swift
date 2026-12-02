@@ -8,6 +8,7 @@ public struct RegisteredService: Codable, Equatable, Identifiable {
     public var hostIdentity: String?
     public var workspaceOnly: Bool?
     public var workspaceProfileID: String?
+    public var workspaceHostIdentity: String?
     /// Set only by explicit local adoption after the installed owner verifies it.
     public var managedLocal: ManagedLocalInstallation?
     public var endpoint: Endpoint { try! Endpoint(address) } // Validated on registry load/add.
@@ -64,7 +65,7 @@ public struct ServiceRegistry: Codable, Equatable {
         var service = try self.service(address: address) ?? RegisteredService(address: address)
         service.name = NoticeText.plain(name, limit: 60); service.paused = false
         if reapproved {
-            if service.hostIdentity != nil { service.workspaceProfileID = UUID().uuidString.lowercased() }
+            service.workspaceHostIdentity = service.workspaceHostIdentity ?? service.hostIdentity
             service.hostIdentity = nil
         }
         service.workspaceOnly = false
@@ -86,6 +87,16 @@ public struct ServiceRegistry: Codable, Equatable {
     public mutating func replace(_ service: RegisteredService) {
         if let index = services.firstIndex(where: { $0.id == service.id }) { services[index] = service }
         else { services.append(service) }
+    }
+    /// First companion approval adds no workspace sign-in. Only an observed
+    /// different durable host retires that connection's previous web session.
+    public mutating func identify(_ id: String, hostIdentity: String) -> RegisteredService? {
+        guard var service = services.first(where: { $0.id == id }) else { return nil }
+        if let previous = service.workspaceHostIdentity ?? service.hostIdentity, previous != hostIdentity {
+            service.workspaceProfileID = UUID().uuidString.lowercased()
+        }
+        service.hostIdentity = hostIdentity; service.workspaceHostIdentity = hostIdentity
+        replace(service); return service
     }
     public mutating func remove(_ id: String) {
         services.removeAll { $0.id == id }
