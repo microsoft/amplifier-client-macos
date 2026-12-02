@@ -1,4 +1,15 @@
-# Unreleased installer fix
+# Amplifier for Mac 0.1.13
+
+Open your Amplifier workspace in a native Mac window. Switch computers within
+a window or open additional windows; each computer keeps its own signed-in
+session. Tempo is optional and starts hidden for new users.
+
+The installer includes the app and uses macOS's normal close-app step before
+replacing a running copy. Computers with the same name remain individually
+selectable, with their addresses shown to distinguish them. Existing chats,
+connections and preferences are preserved. Requires macOS 26 or later.
+
+## Earlier installer fixes
 
 Repairing an older installation no longer reports a certificate error after
 Amplifier has started successfully. When its existing browser connection cannot
