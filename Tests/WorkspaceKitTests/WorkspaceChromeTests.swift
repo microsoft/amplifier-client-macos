@@ -112,6 +112,8 @@ import ClientCore
         page.load(URLRequest(url: URL(string: service.address)!))
         try await eventually(page: page, controller: controller) { try await self.state(page) != nil }
         XCTAssertFalse(controller.chromeIntegrated, "Sign-in and older clients keep the normal titlebar until layout")
+        let initial = try await state(page)
+        try assertTitleAlignsWithButtons(controller, state: XCTUnwrap(initial))
         let exposed = try await page.evaluateJavaScript("typeof window.webkit?.messageHandlers?.amplifierPresentation") as? String
         let isolated = try await page.evaluateJavaScript("typeof window.__amplifierPresentation") as? String
         XCTAssertEqual(exposed, "undefined"); XCTAssertEqual(isolated, "undefined")
@@ -126,6 +128,7 @@ import ClientCore
         try await eventually(page: page, controller: controller) { controller.window?.appearance?.name == .darkAqua }
         let boundValue = try await state(page)
         let bound = try XCTUnwrap(boundValue)
+        try assertTitleAlignsWithButtons(controller, state: bound)
         let revision = try XCTUnwrap(bound["revision"] as? Int)
         try await sendLayout(page)
         let unchanged = try await state(page)
@@ -146,13 +149,13 @@ import ClientCore
         try await eventually(page: page, controller: controller) { controller.chromeIntegrated && controller.window?.appearance?.name == .aqua }
         let afterResize = try await state(page)
         XCTAssertNotNil(afterResize, "A stale viewport must leave the same document able to send its next valid layout")
+        try assertTitleAlignsWithButtons(controller, state: XCTUnwrap(afterResize))
         for _ in 0..<10 { controller.zoomIn(nil) }
         try await eventually(page: page, controller: controller) { (try await self.state(page))?["scale"] as? Double == controller.webView.pageZoom }
         let enlargedValue = try await state(page)
         let enlarged = try XCTUnwrap(enlargedValue)
         XCTAssertEqual(enlarged["scale"] as? Double ?? 0, 2, accuracy: 0.0001)
-        let rect = try XCTUnwrap(enlarged["rect"] as? [String: Double])
-        XCTAssertLessThanOrEqual(rect["height"]!, 24.01)
+        try assertTitleAlignsWithButtons(controller, state: enlarged)
         _ = try await page.evaluateJavaScript("amplifierWindow.postMessage({version:1,type:'layout',revision:\(revision),viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:'#FF0000'})")
         XCTAssertTrue(controller.chromeIntegrated, "Obsolete layouts are ignored after zoom")
         _ = try await page.evaluateJavaScript("amplifierWindow.postMessage({version:1,type:'execute',revision:amplifierWindow.getState().revision})")
@@ -178,6 +181,24 @@ import ClientCore
         XCTAssertTrue(controller.retired)
     }
 
+    private func assertTitleAlignsWithButtons(_ controller: WorkspaceWindow, state: [String: Any],
+                                             file: StaticString = #filePath, line: UInt = #line) throws {
+        let window = try XCTUnwrap(controller.window, file: file, line: line)
+        let rect = try XCTUnwrap(state["rect"] as? [String: Double], file: file, line: line)
+        let y = try XCTUnwrap(rect["y"], file: file, line: line)
+        let height = try XCTUnwrap(rect["height"], file: file, line: line)
+        let scale = try XCTUnwrap(state["scale"] as? Double, file: file, line: line)
+        XCTAssertEqual(y, 0, file: file, line: line)
+        let centerOnScreen = window.frame.maxY - (y + height / 2) * scale
+        for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            let button = try XCTUnwrap(window.standardWindowButton(kind), file: file, line: line)
+            let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+            let buttonOnScreen = window.convertPoint(toScreen: button.convert(center, to: nil))
+            XCTAssertEqual(centerOnScreen, buttonOnScreen.y, accuracy: 0.5,
+                           "The shared row centers on the actual system controls, including before its first handshake and at 200% zoom",
+                           file: file, line: line)
+        }
+    }
     private func state(_ page: WKWebView) async throws -> [String: Any]? {
         try await page.evaluateJavaScript("window.amplifierWindow?.getState() ?? null") as? [String: Any]
     }

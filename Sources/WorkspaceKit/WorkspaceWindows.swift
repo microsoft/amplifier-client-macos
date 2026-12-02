@@ -183,8 +183,15 @@ import ClientCore
                 .compactMap { window.standardWindowButton($0) }
             let end = buttons.map { webView.convert($0.bounds, from: $0).maxX }.max() ?? 68
             let left = max(80, end + 12) / scale
-            if left < viewport.width {
-                title = WorkspaceChromeRect(x: left, y: 0, width: viewport.width - left, height: min(48 / scale, viewport.height))
+            let frames = buttons.map { window.convertToScreen($0.convert($0.bounds, to: nil)) }
+            if let top = frames.map(\.maxY).max(), let bottom = frames.map(\.minY).min() {
+                // The window top stays stable before and after extending WebKit
+                // under the titlebar. Its initial viewport starts below the buttons.
+                let height = 2 * (window.frame.maxY - (top + bottom) / 2) / scale
+                if left < viewport.width, height.isFinite, height > 0 {
+                    title = WorkspaceChromeRect(x: left, y: 0, width: viewport.width - left,
+                                                height: min(height, viewport.height))
+                }
             }
         }
         return WorkspaceChromeGeometry(viewport: viewport, title: title, scale: scale)
