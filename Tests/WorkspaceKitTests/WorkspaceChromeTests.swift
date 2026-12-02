@@ -129,7 +129,10 @@ import ClientCore
         _ = try await page.evaluateJavaScript("amplifierWindow.postMessage({version:1,type:'layout',revision:\(revision),viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:'#FF0000'})")
         XCTAssertTrue(controller.chromeIntegrated, "Obsolete layouts are ignored after zoom")
         _ = try await page.evaluateJavaScript("amplifierWindow.postMessage({version:1,type:'execute',revision:amplifierWindow.getState().revision})")
-        try await eventually { !controller.chromeIntegrated && (try await self.state(page)) == nil }
+        try await eventually {
+            let current = try await self.state(page)
+            return !controller.chromeIntegrated && current == nil
+        }
         let draft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
         XCTAssertEqual(draft, "keep this draft")
         XCTAssertEqual(controller.window?.titleVisibility, .visible)
