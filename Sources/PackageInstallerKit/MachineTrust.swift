@@ -73,8 +73,13 @@ public enum MachineTrust {
               let policy = row[kSecTrustSettingsPolicy as String],
               CFGetTypeID(policy as CFTypeRef) == SecPolicyGetTypeID() else { return false }
         let properties = SecPolicyCopyProperties(unsafeBitCast(policy as CFTypeRef, to: SecPolicy.self)) as NSDictionary?
-        return properties?[kSecPolicyOid] as? String == kSecPolicyAppleSSL as String
-            && properties?[kSecPolicyClient] as? Bool == false
+        guard properties?[kSecPolicyOid] as? String == kSecPolicyAppleSSL as String else { return false }
+        // Security omits the client flag for a server policy, including its
+        // reconstructed readback. Only a true client flag changes that meaning.
+        if let client = properties?[kSecPolicyClient] {
+            return CFGetTypeID(client as CFTypeRef) == CFBooleanGetTypeID() && client as? Bool == false
+        }
+        return true
     }
     static func systemKeychain() throws -> SecKeychain {
         var keychain: SecKeychain?
