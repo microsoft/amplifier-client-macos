@@ -64,12 +64,33 @@ never silently publish an unsigned fallback or blindly resubmit a rejection.
    produces a signed candidate artifact without a GitHub release. For an intended
    publication run, use `publish=true`; it will wait at the protected
    `public-release` environment after the build.
-5. Download that run's `Amplifier-macOS-signed` artifact. Qualify the exact app/DMG
-   and signed feed before approving publication for that same run. A rebuilt
-   candidate is a new artifact requiring its own verification.
+5. Acquire that run's original `Amplifier-macOS-signed` artifact once, recording
+   its run, attempt, source, successful build job, artifact ID and transport
+   digest. The build can succeed while publication waits at `public-release`;
+   record those states separately rather than calling the whole workflow
+   successful. Validate the retained assets with the canonical
+   `validate(directory, tag, revision)` function in `scripts/publish-public.py`,
+   then qualify the exact app/DMG and signed feed. A rebuilt candidate is a new
+   artifact requiring its own verification.
 6. Approve the protected publication job only after qualification. It uses the
    repository-scoped `GITHUB_TOKEN`; no cross-repository publishing token is needed.
 7. Verify anonymous download, checksums and the installed update configuration.
+
+Run **Signed online Mac installer candidate** and **Signed release** in parallel
+from the same accepted native source. Reuse the unchanged qualified canonical
+bootstrap, pinned by its original source, run, attempt, artifact and digest, for
+the online PKG. Assign one artifact custodian and one physical-test owner. Share
+the verified originals, approve the same signed release run after affected native
+acceptance, and retain the artifacts until both acceptance and publication owners
+release them.
+
+Record the first **Open** outcome separately from any later recovery or reopen;
+a successful reopen does not change the original result. For automation, use
+Amplifier Reach's existing human-activity and input guards. Do not add a generic
+all-events idle clock that also counts automation-generated events. OS credential
+approval remains the person's action. Reuse prior source-bound evidence when its
+relevant inputs are unchanged, and qualify the affected journey without adding a
+blanket per-release platform matrix.
 
 For the initial `0.1.0` build `1`, enable `qualify_initial_upgrade` to create the
 separate **Amplifier-macOS-upgrade-qualification** artifact. This contains a
