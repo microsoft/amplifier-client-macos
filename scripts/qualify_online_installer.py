@@ -126,10 +126,10 @@ class Journey:
                 f'{self.phase} command did not complete (exit {result.returncode})')
         return result
 
-    def window(self, action='inspect', button='', pid=None):
+    def window(self, action='inspect', button='', pid=None, title=''):
         # Read only the one public native confirmation, never SecurityAgent.
         result = json.loads(self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
-            BUNDLE, action, button, str(pid or '')], input=common.JXA, timeout=20).stdout)
+            BUNDLE, action, button, str(pid or ''), title], input=common.JXA, timeout=20).stdout)
         if result.get('pid'):
             actual = self.run(['/bin/ps', '-p', str(result['pid']), '-o', 'comm=']).stdout.strip()
             require(actual == str(EXECUTABLE), 'The native confirmation process changed')
@@ -139,14 +139,20 @@ class Journey:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             require(self.installer.poll() is None, 'Installer exited before its native confirmation')
-            view = self.window()
-            self.report['lastNativeWindow'] = {k: view.get(k) for k in ('present', 'pid', 'title', 'buttons', 'texts')}
-            require('Setup needs attention' not in view.get('texts', []),
+            view = self.window(button=name, title=title)
+            self.report['lastNativeWindow'] = {k: view.get(k) for k in
+                ('present', 'pid', 'title', 'buttons', 'texts', 'windowCount', 'windowSummaries')}
+            texts = [text for window in view.get('windowSummaries', []) for text in window['texts']]
+            require('Setup needs attention' not in texts,
                     'The original native Setup reported that attention is needed')
             if view.get('present') and any(b['name'] == name and b['enabled'] for b in view['buttons']):
                 require(title in view.get('texts', []), 'The native confirmation is for another operation')
+                active = self.window('activate', name, view['pid'], title)
+                require(active.get('present') and active.get('frontmost')
+                        and title in active.get('texts', []),
+                        'The verified native confirmation is not active')
                 self.report.setdefault('nativeWindows', []).append({'title': title, 'button': name, 'pid': view['pid']})
-                return view
+                return active
             time.sleep(1)
         raise TimeoutError('The original Installer operation has not reached its expected confirmation')
 
@@ -207,10 +213,10 @@ class Journey:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.installation_started = True
         view = self.wait_button('Continue', title='Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name, seconds=90)
-        self.window('click', 'Continue', view['pid'])
+        self.window('click', 'Continue', view['pid'], 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name)
         self.phase = 'native-package-ready'
         view = self.wait_button('Done', title='Amplifier is ready', seconds=1800)
-        self.window('click', 'Done', view['pid'])
+        self.window('click', 'Done', view['pid'], 'Amplifier is ready')
         require(self.installer.wait(timeout=30) == 0, 'The original Installer did not confirm success')
         self.report['installerCompleted'] = True
         record = json.loads(common.owned_file(self.root / 'consumer-installation.json'))

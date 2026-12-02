@@ -3,12 +3,87 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import qualify_online_installer as fixture
+
+
+class NativeWindowTests(unittest.TestCase):
+    """Execute the same bounded JXA selector with finite accessibility objects."""
+    def select(self, windows, *, action='inspect', title='Set up Amplifier for runner',
+               button='Continue', pid='123'):
+        script = r'''
+const input = JSON.parse(process.argv[1]);
+const clicks = [];
+function element(value) {
+  return {role:()=>value.role, name:()=>value.name, value:()=>value.text,
+    enabled:()=>value.enabled !== false, uiElements:()=>(value.children || []).map(element),
+    click:()=>clicks.push(value.name), position:()=>[0,0], size:()=>[400,300]};
+}
+let active = false;
+const app = {unixId:()=>123, windows:()=>input.windows.map(element)};
+Object.defineProperty(app, 'frontmost', {get:()=>()=>active, set:value=>{active=value;}});
+function Application() {return {applicationProcesses:{whose:()=>()=>[app]}};}
+''' + fixture.common.JXA + r'''
+try { console.log(JSON.stringify({value:JSON.parse(run(input.args)),clicks:clicks})); }
+catch (error) { console.log(JSON.stringify({error:error.message,clicks:clicks})); }
+'''
+        node = shutil.which('node')
+        self.assertIsNotNone(node, 'The native tooling checks require their existing Node runtime')
+        result = subprocess.run([node, '-e', script, json.dumps({'windows': windows,
+            'args': [fixture.BUNDLE, action, button, pid, title]})],
+            capture_output=True, text=True, check=True, timeout=10)
+        return json.loads(result.stdout)
+
+    def prompt(self, title='Set up Amplifier for runner', *, enabled=True):
+        return {'role': 'AXWindow', 'name': 'Amplifier Installer', 'children': [
+            {'role': 'AXStaticText', 'text': title},
+            {'role': 'AXButton', 'name': 'Continue', 'enabled': enabled}]}
+
+    def test_missing_window_preserves_count_without_claiming_confirmation(self):
+        result = self.select([])
+        self.assertEqual(result['value']['windowCount'], 0)
+        self.assertFalse(result['value']['present'])
+        self.assertEqual(result['clicks'], [])
+
+    def test_exact_confirmation_selected_beside_auxiliary_window(self):
+        windows = [self.prompt('Another public native window'), self.prompt()]
+        observed = self.select(windows)
+        self.assertTrue(observed['value']['present'])
+        self.assertEqual(observed['value']['windowCount'], 2)
+        self.assertEqual(len(observed['value']['windowSummaries']), 2)
+        self.assertEqual(observed['clicks'], [])
+        clicked = self.select(windows, action='click')
+        self.assertEqual(clicked['clicks'], ['Continue'])
+        self.assertTrue(clicked['value']['frontmost'])
+
+    def test_ambiguous_windows_or_buttons_never_clicked(self):
+        repeated = self.prompt(); repeated['children'].append({'role': 'AXButton', 'name': 'Continue'})
+        for windows in [[self.prompt(), self.prompt()], [repeated]]:
+            with self.subTest(windows=windows):
+                result = self.select(windows, action='click')
+                self.assertIn('ambiguous', result['error'])
+                self.assertEqual(result['clicks'], [])
+
+    def test_changed_process_disabled_button_and_wrong_title_never_clicked(self):
+        changed = self.select([self.prompt()], action='click', pid='999')
+        self.assertIn('process changed', changed['error'])
+        disabled = self.select([self.prompt(enabled=False)], action='click')
+        self.assertIn('enabled', disabled['error'])
+        wrong = self.select([self.prompt('Another operation')], action='click')
+        self.assertFalse(wrong['value']['present'])
+        for result in [changed, disabled, wrong]:
+            self.assertEqual(result['clicks'], [])
+
+    def test_legacy_driver_keeps_single_window_rule(self):
+        result = self.select([self.prompt(), self.prompt('Auxiliary')], title='')
+        self.assertFalse(result['value']['present'])
+        self.assertEqual(result['clicks'], [])
 
 
 class OriginalPackageTests(unittest.TestCase):
