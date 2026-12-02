@@ -1,4 +1,13 @@
 import AppKit
+import Darwin
+
+private enum ProgressCheckFailure: Error { case expected, stalled }
+private final class InvocationCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.lock(); defer { lock.unlock() }; count += 1 }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
 
 // AppKit launch is process-global. Other tests construct windows, so exercise
 // this lifecycle in its own process, like the existing native editing checks.
@@ -42,5 +51,71 @@ MainActor.assumeIsolated {
     modalEntry(waitForLaunch: false)
     precondition(launchNotifications == 1,
                  "Another package alert must reuse the completed application launch")
-    print("PASS: package modal entry completes AppKit launch once and reuses the application")
+
+    func progressIsClosed() {
+        precondition(application.modalWindow == nil)
+        precondition(!application.windows.contains {
+            $0.identifier?.rawValue == "packageSetupProgress" && $0.isVisible
+        }, "Progress must close after the original operation settles")
+    }
+    // Bound this isolated check if a completion cannot reach the modal loop.
+    DispatchQueue.global().asyncAfter(deadline: .now() + 15) { _exit(124) }
+    let began = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    let invocations = InvocationCount()
+    var started = false, ticks = 0, duplicateRefusals = 0
+    let heartbeat = Timer(timeInterval: 0.01, repeats: true) { _ in
+        MainActor.assumeIsolated {
+            if !started { started = began.wait(timeout: .now()) == .success }
+            guard started else { return }
+            ticks += 1
+            precondition(application.modalWindow?.identifier?.rawValue == "packageSetupProgress")
+            precondition(application.modalWindow?.isVisible == true)
+            if ticks == 1 {
+                // A modal interruption must not complete or repeat setup.
+                application.abortModal()
+            } else if ticks == 2 {
+                do {
+                    _ = try PackageApplication.perform { () -> Int in
+                        preconditionFailure("A second setup must never begin")
+                    }
+                    preconditionFailure("Reentrant setup must be refused")
+                } catch { duplicateRefusals += 1 }
+            } else if ticks == 3 { release.signal() }
+        }
+    }
+    RunLoop.main.add(heartbeat, forMode: .modalPanel)
+    do {
+        let result = try PackageApplication.perform {
+            precondition(!Thread.isMainThread, "Setup must not block the AppKit thread")
+            invocations.increment(); began.signal()
+            guard release.wait(timeout: .now() + 3) == .success else { throw ProgressCheckFailure.stalled }
+            return 42
+        }
+        precondition(result == 42 && invocations.value == 1 && ticks >= 3 && duplicateRefusals == 1,
+                     "The modal event loop must progress while one original operation is blocked")
+    } catch { preconditionFailure("Responsive setup check failed: \(error)") }
+    heartbeat.invalidate(); progressIsClosed()
+
+    // Completion can arrive before the modal event loop starts. Success and
+    // failure must both close progress and preserve the one original outcome.
+    do {
+        let result = try PackageApplication.perform { 17 }
+        precondition(result == 17)
+    } catch { preconditionFailure("Immediate completion was lost") }
+    progressIsClosed()
+    let failures = InvocationCount()
+    do {
+        _ = try PackageApplication.perform { () -> Int in
+            failures.increment(); throw ProgressCheckFailure.expected
+        }
+        preconditionFailure("The original setup error must propagate")
+    } catch ProgressCheckFailure.expected {
+        precondition(failures.value == 1, "An error must not retry the operation")
+    } catch { preconditionFailure("The original error was replaced") }
+    progressIsClosed()
+    do { _ = try PackageApplication.perform { 18 } }
+    catch { preconditionFailure("Settled failure must release the presentation guard") }
+    progressIsClosed()
+    precondition(launchNotifications == 1)
+    print("PASS: package launch and responsive single-operation progress, immediate success/error and cleanup")
 }

@@ -176,6 +176,8 @@ choice preserves an installed channel and manual update preferences. Name the
 machine-wide local-certificate scope before approval. User data, private keys
 and sign-in startup belong to the confirmed account. A waiting or unconfirmed
 result offers inspection, never an automatic repeated setup or trust operation.
+After **Continue**, native progress stays responsive while the existing setup and
+trust exchange run; it does not offer another setup action while that work remains.
 After confirmed stopped installation, **Open Amplifier** explicitly starts it;
 **Done** leaves it stopped. Opening shows native progress before service checks,
 then opens the workspace when ready. Closing progress does not repeat or cancel

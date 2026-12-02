@@ -4,7 +4,7 @@ import Darwin
 import HostSetupKit
 import ClientCore
 
-public struct UserInstallReport: Codable {
+public struct UserInstallReport: Codable, Sendable {
     public let schemaVersion: Int
     public let account: IntendedAccount
     public let ok: Bool
