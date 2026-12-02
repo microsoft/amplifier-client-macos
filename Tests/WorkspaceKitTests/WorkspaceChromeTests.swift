@@ -187,13 +187,14 @@ import ClientCore
         }); })()
         """)
     }
-    private func eventually(_ condition: () async throws -> Bool) async throws {
+    private func eventually(file: StaticString = #filePath, line: UInt = #line,
+                            _ condition: () async throws -> Bool) async throws {
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             if try await condition() { return }
             try await Task.sleep(nanoseconds: 30_000_000)
         }
-        XCTFail("The bounded native presentation condition did not settle")
+        XCTFail("The bounded native presentation condition did not settle", file: file, line: line)
         throw NSError(domain: "WorkspaceChromeTests", code: 1)
     }
 }
