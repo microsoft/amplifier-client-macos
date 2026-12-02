@@ -36,6 +36,8 @@ viewport can arrive once during that transition; discard its drag geometry while
 keeping the same document able to report its new size. Malformed input still
 invalidates the presentation. Unchanged layouts never advance the revision. Fullscreen retains the computer menu without drag
 regions. Native title metadata remains available to window menus/accessibility.
+Computer-menu anchors use the active WebKit view's orientation and page zoom;
+AppKit converts those local points to the window and screen.
 
 Switching computers changes the current window, caching each computer's page
 with its draft, navigation and zoom intact. New Window creates an independent

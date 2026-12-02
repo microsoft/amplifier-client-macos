@@ -111,6 +111,33 @@ import ClientCore
         controller.select(first)
         XCTAssertEqual(controller.destination.serviceID, second.id)
     }
+    func testComputerMenuAnchorUsesWebKitCoordinatesAtNormalAndEnlargedZoom() throws {
+        _ = NSApplication.shared
+        let (_, target) = try destination()
+        let controller = WorkspaceWindow(destination: target); defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        let content = try XCTUnwrap(window.contentView)
+        let page = controller.webView
+        // Separate the screen, window and WebKit origins. The popup's `in:`
+        // view, not the screen or content view, owns its coordinate system.
+        NSLayoutConstraint.deactivate(content.constraints)
+        page.translatesAutoresizingMaskIntoConstraints = true
+        for windowOrigin in [NSPoint(x: 300, y: 190), NSPoint(x: 70, y: 310)] {
+            window.setFrameOrigin(windowOrigin)
+            page.frame = NSRect(x: 37, y: 59, width: 820, height: 600)
+            for zoom in [1.0, 2.0] {
+                page.pageZoom = zoom
+                let anchor = WorkspaceChromeRect(x: 80 / zoom, y: 4 / zoom,
+                                                 width: 92 / zoom, height: 28 / zoom)
+                let point = controller.computerMenuPoint(anchor: anchor)
+                let onScreen = window.convertPoint(toScreen: page.convert(point, to: nil))
+                let viewport = window.convertToScreen(page.convert(page.bounds, to: nil))
+                XCTAssertEqual(onScreen.x, viewport.minX + 80, accuracy: 0.01)
+                XCTAssertEqual(onScreen.y, viewport.maxY - 32, accuracy: 0.01,
+                               "The menu belongs below the header button, not at the viewport's bottom")
+            }
+        }
+    }
     private func loadDocument(_ page: WKWebView) async throws {
         let loaded = expectation(description: "Synthetic WebKit document loaded")
         let delegate = DocumentLoad(loaded)

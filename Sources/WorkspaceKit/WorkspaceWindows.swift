@@ -162,9 +162,16 @@ import ClientCore
     @objc func manageComputers(_ sender: Any?) { onManage?() }
     func showComputers(anchor: WorkspaceChromeRect) {
         guard let window, window.isKeyWindow, !active.retired else { return }
+        computerMenu.popUp(positioning: nil, at: computerMenuPoint(anchor: anchor), in: webView)
+    }
+    func computerMenuPoint(anchor: WorkspaceChromeRect) -> NSPoint {
         let scale = webView.pageZoom
-        let point = NSPoint(x: anchor.x * scale, y: webView.bounds.height - (anchor.y + anchor.height) * scale)
-        computerMenu.popUp(positioning: nil, at: point, in: webView)
+        let bottom = (anchor.y + anchor.height) * scale
+        let bounds = webView.bounds
+        // CSS anchors start at the viewport's top. NSMenu expects this view's
+        // coordinates; WebKit is flipped, so subtracting again mirrors the menu.
+        return NSPoint(x: bounds.minX + anchor.x * scale,
+                       y: webView.isFlipped ? bounds.minY + bottom : bounds.maxY - bottom)
     }
     func chromeGeometry() -> WorkspaceChromeGeometry? {
         guard let window, webView.bounds.width > 0, webView.bounds.height > 0 else { return nil }

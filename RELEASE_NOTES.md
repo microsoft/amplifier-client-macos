@@ -4,6 +4,8 @@ Opening Amplifier shows your workspace even when macOS restores prior app state.
 This fixes cases where **Open Amplifier** after installation left the app running
 without a window.
 
+The computer menu opens beneath its header button at normal and enlarged zoom.
+
 # Amplifier for Mac 0.1.14
 
 The workspace and Mac window controls share one header that follows your
