@@ -321,25 +321,42 @@ function run(argv) {
   if (argv[3] && p.unixId() !== Number(argv[3])) throw Error('Setup process changed before input');
   if (argv[1] !== 'inspect') p.frontmost = true;
   const windows = p.windows();
-  if (windows.length !== 1) return JSON.stringify({present:false, pid:p.unixId()});
-  const w = windows[0], buttons = [], texts = [], selected = [];
-  let count = 0;
-  function visit(e) {
-    if (++count > 400) throw Error('Unexpected Setup accessibility tree');
-    const role = e.role();
-    if (role === 'AXButton') buttons.push({name:e.name(), enabled:e.enabled()});
-    if (role === 'AXStaticText') texts.push(e.value());
-    if (argv[1] === 'click' && role === 'AXButton' && e.name() === argv[2]) {
-      selected.push(e);
+  if (windows.length > 10) throw Error('Unexpected number of Setup windows');
+  function read(w) {
+    const buttons = [], texts = [], selected = [];
+    let count = 0;
+    function visit(e) {
+      if (++count > 400) throw Error('Unexpected Setup accessibility tree');
+      const role = e.role();
+      if (role === 'AXButton') buttons.push({name:e.name(), enabled:e.enabled()});
+      if (role === 'AXStaticText') texts.push(e.value());
+      if (role === 'AXButton' && e.name() === argv[2]) selected.push(e);
+      for (const child of e.uiElements()) visit(child);
     }
-    for (const child of e.uiElements()) visit(child);
+    visit(w);
+    return {w:w, buttons:buttons, texts:texts, selected:selected};
   }
-  visit(w);
+  const views = windows.map(read);
+  const summaries = views.map(v => ({title:v.w.name(), buttons:v.buttons, texts:v.texts}));
+  let matches = views;
+  if (argv[4]) {
+    // The online Installer may expose an auxiliary AppKit window. Select only
+    // its exact public confirmation and button, never the first window.
+    if (!argv[2]) throw Error('Expected Setup button is required');
+    matches = views.filter(v => v.texts.indexOf(argv[4]) !== -1 && v.selected.length > 0);
+    if (matches.length > 1 || matches.some(v => v.selected.length !== 1)) {
+      throw Error('Setup confirmation is ambiguous; leave it untouched');
+    }
+  }
+  if (matches.length !== 1) return JSON.stringify({present:false, pid:p.unixId(),
+    windowCount:windows.length, windowSummaries:summaries});
+  const view = matches[0], w = view.w;
   const result = {present:true, pid:p.unixId(), frontmost:p.frontmost(),
-    title:w.name(), position:w.position(), size:w.size(), buttons:buttons, texts:texts};
+    title:w.name(), position:w.position(), size:w.size(), buttons:view.buttons, texts:view.texts,
+    windowCount:windows.length, windowSummaries:summaries};
   if (argv[1] === 'click') {
-    if (selected.length !== 1 || !selected[0].enabled()) throw Error('Setup button is not unique and enabled');
-    selected[0].click(); result.clicked = true;
+    if (view.selected.length !== 1 || !view.selected[0].enabled()) throw Error('Setup button is not unique and enabled');
+    view.selected[0].click(); result.clicked = true;
   }
   return JSON.stringify(result);
 }
