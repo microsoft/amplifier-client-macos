@@ -176,6 +176,10 @@ choice preserves an installed channel and manual update preferences. Name the
 machine-wide local-certificate scope before approval. User data, private keys
 and sign-in startup belong to the confirmed account. A waiting or unconfirmed
 result offers inspection, never an automatic repeated setup or trust operation.
+After confirmed stopped installation, **Open Amplifier** explicitly starts it;
+**Done** leaves it stopped. Opening shows native progress before service checks,
+then opens the workspace when ready. Closing progress does not repeat or cancel
+startup, and completion does not reopen a window the person closed.
 
 The primary connection action opens browser approval for the entered host and
 shows the comparison code in Tempo. The user signs into that host and explicitly

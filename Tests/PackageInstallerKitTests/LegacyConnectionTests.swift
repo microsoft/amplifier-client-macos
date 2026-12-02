@@ -54,6 +54,7 @@ final class LegacyConnectionTests: XCTestCase {
             let before = try ["ca", "leaf"].map { try Data(contentsOf: tls.appendingPathComponent($0 + ".crt")) }
             let value = try report(result)
             XCTAssertTrue(value.ok); XCTAssertFalse(value.ready)
+            XCTAssertFalse(value.stopped); XCTAssertFalse(value.canOpen)
             XCTAssertNil(value.trust); XCTAssertNil(value.launcher)
             XCTAssertEqual(value.message, HostSetupError.existingBrowserSetup.localizedDescription)
             XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
@@ -76,6 +77,7 @@ final class LegacyConnectionTests: XCTestCase {
     func testExistingVerifiedBrowserConnectionNeedsNoIdentityOrNewTrust() throws {
         let value = try report(installed(), trusted: true)
         XCTAssertTrue(value.ok); XCTAssertTrue(value.ready)
+        XCTAssertFalse(value.stopped); XCTAssertTrue(value.canOpen)
         XCTAssertNil(value.trust); XCTAssertNotNil(value.launcher)
         XCTAssertEqual(value.installation?.origin, "https://localhost:8941")
         XCTAssertEqual(value.installation?.launcher.path, value.launcher)
@@ -90,6 +92,9 @@ final class LegacyConnectionTests: XCTestCase {
         ]), destination: root)
         let value = try report(result)
         XCTAssertTrue(value.ok); XCTAssertFalse(value.ready); XCTAssertNil(value.trust)
+        XCTAssertTrue(value.stopped); XCTAssertTrue(value.canOpen)
+        let decoded = try JSONDecoder().decode(UserInstallReport.self, from: JSONEncoder().encode(value))
+        XCTAssertTrue(decoded.stopped); XCTAssertTrue(decoded.canOpen)
         XCTAssertEqual(value.installation?.root, root.path)
         XCTAssertEqual(value.installation?.home, "/example/data")
     }

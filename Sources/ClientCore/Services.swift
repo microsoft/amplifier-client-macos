@@ -61,6 +61,15 @@ public struct ServiceRegistry: Codable, Equatable {
         guard let key = try? Self.origin(address) else { return nil }
         return services.first { (try? Self.origin($0.address)) == key }
     }
+    /// Use the explicitly saved installation, including a retained custom root.
+    /// A local-looking address or preferred remote computer grants no ownership.
+    public func managedWorkspace() throws -> RegisteredService? {
+        let managed = services.filter { $0.managedLocal != nil }
+        guard managed.count <= 1 else {
+            throw HostSetupError.incomplete("More than one local installation is saved. Choose the computer you want to open in Settings.")
+        }
+        return managed.first
+    }
     @discardableResult public mutating func register(address: String, name: String, reapproved: Bool) throws -> RegisteredService {
         var service = try self.service(address: address) ?? RegisteredService(address: address)
         service.name = NoticeText.plain(name, limit: 60); service.paused = false

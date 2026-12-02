@@ -62,6 +62,35 @@ final class WorkspaceTests: XCTestCase {
         let reloaded = try ServiceRegistry.load(data: JSONEncoder().encode(registry), legacyAddress: nil, legacyPaused: false)
         XCTAssertEqual(reloaded.services, registry.services)
     }
+    func testUseThisMacKeepsTheSavedInstallationAndUnrelatedAddressSeparate() throws {
+        var registry = ServiceRegistry()
+        let alias = try registry.registerWorkspace(address: "https://127.0.0.1:8941", name: "This Mac")
+        let remote = try registry.registerWorkspace(address: "https://remote.example.test", name: "Remote")
+        XCTAssertNil(try registry.managedWorkspace())
+        let local = try ManagedLocalInstallation(root: "/example/retained/Amplifier Host",
+            home: "/example/retained-state", origin: "https://localhost:8941")
+        var saved = try registry.adoptInstalled(local)
+        saved.paused = true; registry.replace(saved)
+        let before = registry
+
+        XCTAssertEqual(try registry.managedWorkspace(), saved)
+        XCTAssertEqual(try registry.managedWorkspace()?.managedLocal, local)
+        XCTAssertTrue(try XCTUnwrap(registry.managedWorkspace()).paused)
+        XCTAssertEqual(registry.preferredID, remote.id)
+        XCTAssertNil(registry.service(address: alias.address)?.managedLocal)
+        XCTAssertEqual(registry, before)
+    }
+    func testUseThisMacDoesNotGuessBetweenManagedInstallations() throws {
+        var registry = ServiceRegistry()
+        for (index, address) in ["https://localhost:8941", "https://localhost:8942"].enumerated() {
+            let local = try ManagedLocalInstallation(root: "/example/installation-\(index)",
+                home: "/example/state-\(index)", origin: address)
+            _ = try registry.adoptInstalled(local)
+        }
+        let before = registry
+        XCTAssertThrowsError(try registry.managedWorkspace())
+        XCTAssertEqual(registry, before)
+    }
     @MainActor func testBrowserOnlyEntryDoesNotReadCredentialsOrAttachCompanion() async throws {
         var registry = ServiceRegistry()
         let saved = try registry.registerWorkspace(address: "https://example.test", name: "Work")
