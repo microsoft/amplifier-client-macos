@@ -136,6 +136,69 @@ class OriginalPackageTests(unittest.TestCase):
 
 
 class JourneyBoundaryTests(unittest.TestCase):
+    def test_failed_native_commands_report_only_fixed_role_and_exit_code(self):
+        private = 'PRIVATE-CREDENTIAL-AND-PATH-' * 1000
+        commands = [(['/bin/ps', '-p', '87654321', '-o', 'comm='], None,
+                     'native-process-identity')]
+        commands.extend((['/usr/bin/osascript', '-l', 'JavaScript', '-', fixture.BUNDLE,
+                          action, private, '87654321', private], fixture.common.JXA,
+                         'native-window-' + action) for action in ('inspect', 'activate', 'click'))
+        for command, source, role in commands:
+            with self.subTest(role=role):
+                journey = fixture.Journey.__new__(fixture.Journey)
+                journey.report = {}; journey.phase = 'native-package-ready'
+                result = SimpleNamespace(returncode=1, stdout=private, stderr=private)
+                with patch.object(fixture.subprocess, 'run', return_value=result):
+                    with self.assertRaises(fixture.Refusal) as error:
+                        journey.run(command, input=source)
+                self.assertEqual(journey.report,
+                                 {'failedNativeCommand': {'role': role, 'exitCode': 1}})
+                self.assertEqual(str(error.exception),
+                                 'native-package-ready command did not complete (exit 1)')
+
+    def test_native_diagnostic_refuses_unowned_commands_and_ignores_success(self):
+        native = ['/usr/bin/osascript', '-l', 'JavaScript', '-', fixture.BUNDLE,
+                  'click', 'Done', '123', 'Amplifier is ready']
+        cases = [(native, 'another private script', 1),
+                 (native[:5] + ['private-action'] + native[6:], fixture.common.JXA, 1),
+                 (['/usr/bin/osascript', '-e', 'private script'], fixture.common.JXA, 1),
+                 (['/bin/ps', '-p', '123', '-o', 'args='], None, 1),
+                 (native, fixture.common.JXA, 0)]
+        for command, source, code in cases:
+            with self.subTest(command=command[:1], code=code):
+                journey = fixture.Journey.__new__(fixture.Journey)
+                journey.report = {}; journey.phase = 'native-package-ready'
+                result = SimpleNamespace(returncode=code, stdout='private', stderr='private')
+                with patch.object(fixture.subprocess, 'run', return_value=result):
+                    self.assertIs(journey.run(command, input=source, check=False), result)
+                self.assertEqual(journey.report, {})
+
+    def test_done_checks_executable_before_click_and_never_queries_exited_process(self):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        commands = []
+        def run(command, **kwargs):
+            commands.append(command)
+            if command[0] == '/bin/ps':
+                self.assertEqual(len(commands), 1, 'Done may already have exited this process')
+                return SimpleNamespace(stdout=str(fixture.EXECUTABLE) + '\n')
+            self.assertEqual(commands[0], ['/bin/ps', '-p', '123', '-o', 'comm='])
+            self.assertEqual(command[5:], ['click', 'Done', '123', 'Amplifier is ready'])
+            return SimpleNamespace(stdout=json.dumps({'present': True, 'pid': 123, 'clicked': True}))
+        with patch.object(journey, 'run', side_effect=run):
+            self.assertTrue(journey.window('click', 'Done', 123, 'Amplifier is ready')['clicked'])
+        self.assertEqual(len(commands), 2)
+
+    def test_changed_or_unbound_executable_never_receives_click(self):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        with patch.object(journey, 'run', return_value=SimpleNamespace(stdout='/another/program\n')) as run:
+            with self.assertRaises(fixture.Refusal):
+                journey.window('click', 'Done', 123, 'Amplifier is ready')
+            run.assert_called_once_with(['/bin/ps', '-p', '123', '-o', 'comm='])
+        with patch.object(journey, 'run') as run:
+            with self.assertRaises(fixture.Refusal):
+                journey.window('click', 'Done', None, 'Amplifier is ready')
+            run.assert_not_called()
+
     def test_clean_browser_requires_actual_login_form_not_interstitial(self):
         page = '<form method="post" action="/login?next=%2F"><input name="username"><input name="password" type="password"></form>'
         fixture.check_browser(page)
