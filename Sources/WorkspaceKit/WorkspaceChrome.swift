@@ -34,6 +34,7 @@ struct WorkspaceChromeGeometry: Equatable {
 
 enum WorkspaceChromeMessage {
     case layout([WorkspaceChromeRect], String?)
+    case staleLayout
     case computers(WorkspaceChromeRect)
 
     static func read(_ value: [String: Any], geometry: WorkspaceChromeGeometry) -> Self? {
@@ -43,12 +44,13 @@ enum WorkspaceChromeMessage {
                   let viewport = value["viewport"] as? [String: Any], Set(viewport.keys) == ["width", "height"],
                   let width = WorkspaceChromeRect.number(viewport["width"]), width > 0,
                   let height = WorkspaceChromeRect.number(viewport["height"]), height > 0,
-                  abs(width - geometry.viewport.width) <= 2, abs(height - geometry.viewport.height) <= 2,
                   let regions = value["dragRegions"] as? [Any], regions.count <= 64 else { return nil }
+            let measured = WorkspaceChromeRect(x: 0, y: 0, width: width, height: height)
+            let stale = abs(width - geometry.viewport.width) > 2 || abs(height - geometry.viewport.height) > 2
             var rectangles: [WorkspaceChromeRect] = []
             for region in regions {
-                guard let rectangle = WorkspaceChromeRect.read(region), geometry.viewport.contains(rectangle),
-                      geometry.title?.contains(rectangle) == true else { return nil }
+                guard let rectangle = WorkspaceChromeRect.read(region), measured.contains(rectangle),
+                      stale || geometry.title?.contains(rectangle) == true else { return nil }
                 rectangles.append(rectangle)
             }
             var background: String?
@@ -57,7 +59,7 @@ enum WorkspaceChromeMessage {
                       text.first == "#", text.dropFirst().allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
                 background = text
             }
-            return .layout(rectangles, background)
+            return stale ? .staleLayout : .layout(rectangles, background)
         }
         if value["type"] as? String == "computers" {
             guard Set(value.keys) == ["version", "type", "revision", "anchor"],
@@ -220,6 +222,11 @@ enum WorkspaceChromeMessage {
         guard let command = WorkspaceChromeMessage.read(payload, geometry: geometry) else { invalidate(); return }
         switch command {
         case .layout(let rectangles, let background): owner.integrateChrome(regions: rectangles, background: background)
+        case .staleLayout:
+            // WebKit can report the previous viewport once after AppKit has
+            // changed its titlebar/size. The following resize layout is valid
+            // for this same document; discard geometry, not that binding.
+            owner.clearDragRegions()
         case .computers(let anchor): owner.showComputers(anchor: anchor)
         }
     }

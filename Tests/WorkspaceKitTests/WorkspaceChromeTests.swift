@@ -40,7 +40,7 @@ import ClientCore
             ("background", "red"), ("background", "#ff000080"),
             ("background", "#１２３４５６"), ("serviceID", "other-registration"),
             ("viewport", ["width": Double.infinity, "height": 800]),
-            ("viewport", ["width": 100, "height": 800])
+            ("viewport", ["width": 0, "height": 800])
         ]
         for (key, value) in invalidFields {
             var message = layout; message[key] = value
@@ -50,6 +50,14 @@ import ClientCore
         XCTAssertNotNil(WorkspaceChromeMessage.read(message, geometry: geometry))
         XCTAssertNil(WorkspaceChromeMessage.read(["version": 1, "type": "computers", "revision": 1,
             "anchor": ["x": 1150, "y": 0, "width": 100, "height": 32]], geometry: geometry))
+    }
+    func testWellFormedPriorViewportIsDiscardedWithoutBecomingInvalidInput() {
+        var message = layout; message["viewport"] = ["width": 1100, "height": 800]
+        guard case .staleLayout? = WorkspaceChromeMessage.read(message, geometry: geometry) else {
+            return XCTFail("A valid prior viewport is an ordinary resize race")
+        }
+        message["background"] = "not a color"
+        XCTAssertNil(WorkspaceChromeMessage.read(message, geometry: geometry))
     }
     func testFullscreenHasNoDraggableWebRegions() {
         let fullscreen = WorkspaceChromeGeometry(viewport: geometry.viewport, title: nil, scale: 1)
@@ -119,6 +127,23 @@ import ClientCore
         try await sendLayout(page)
         let unchanged = try await state(page)
         XCTAssertEqual(unchanged?["revision"] as? Int, revision, "Unchanged layout must not start a revision loop")
+        let oldViewportValue = try await page.evaluateJavaScript("({width:innerWidth,height:innerHeight})")
+        let oldViewport = try XCTUnwrap(oldViewportValue as? [String: Double])
+        let frame = controller.window!.frame
+        controller.window!.setFrame(NSRect(x: frame.minX, y: frame.minY, width: frame.width + 40, height: frame.height), display: true)
+        try await eventually { ((try await self.state(page))?["revision"] as? Int ?? 0) > revision }
+        _ = try await page.evaluateJavaScript("""
+        (() => {
+          const revision = amplifierWindow.getState().revision;
+          amplifierWindow.postMessage({version:1,type:'layout',revision,
+            viewport:{width:\(oldViewport["width"]!),height:\(oldViewport["height"]!)},dragRegions:[],background:'#18202A'});
+          requestAnimationFrame(() => amplifierWindow.postMessage({version:1,type:'layout',revision,
+            viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:'#FFFFFF'}));
+        })()
+        """)
+        try await eventually { controller.chromeIntegrated && controller.window?.appearance?.name == .aqua }
+        let afterResize = try await state(page)
+        XCTAssertNotNil(afterResize, "A stale viewport must leave the same document able to send its next valid layout")
         for _ in 0..<10 { controller.zoomIn(nil) }
         try await eventually { (try await self.state(page))?["scale"] as? Double == controller.webView.pageZoom }
         let enlargedValue = try await state(page)

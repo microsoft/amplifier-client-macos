@@ -31,8 +31,10 @@ renderers and invalid geometry clear the presentation state and restore the
 normal titlebar. A newly committed document (including ordinary Reload) binds
 and performs its own handshake. Older/sign-in pages
 retain ordinary native menus without another navigation toolbar. Resize and zoom
-clear obsolete drag regions before publishing new geometry; unchanged layouts
-never advance the revision. Fullscreen retains the computer menu without drag
+clear obsolete drag regions before publishing new geometry. A well-formed prior
+viewport can arrive once during that transition; discard its drag geometry while
+keeping the same document able to report its new size. Malformed input still
+invalidates the presentation. Unchanged layouts never advance the revision. Fullscreen retains the computer menu without drag
 regions. Native title metadata remains available to window menus/accessibility.
 
 Switching computers changes the current window, caching each computer's page
