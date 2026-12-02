@@ -1,3 +1,9 @@
+# Amplifier for Mac 0.1.15
+
+Opening Amplifier shows your workspace even when macOS restores prior app state.
+This fixes cases where **Open Amplifier** after installation left the app running
+without a window.
+
 # Amplifier for Mac 0.1.14
 
 The workspace and Mac window controls share one header that follows your
