@@ -1,4 +1,5 @@
 import copy
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -138,6 +139,110 @@ class OriginalPackageTests(unittest.TestCase):
 
 
 class JourneyBoundaryTests(unittest.TestCase):
+    def test_model_proof_precedes_browser_and_cleanup_survives_either_failure(self):
+        for outcome in ('success', 'browser-timeout', 'model-error'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary).resolve(); home = base / 'home'; home.mkdir()
+                output = base / 'result'; output.mkdir()
+                private = home / 'Library/Caches/AmplifierOnlineQualification' / ('a' * 32)
+                private.mkdir(mode=0o700, parents=True)
+                root = home / 'Library/Application Support/Amplifier'
+                registration = home / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist'
+                chrome = base / 'chrome'; chrome.touch()
+                args = SimpleNamespace(target='darwin-x86_64', expected_version='1.2.3',
+                    expected_source='a' * 40, qualification_source='b' * 40, state_owner=base,
+                    native_source='c' * 40, candidate_run=42, candidate_attempt=1)
+                record = {'phase': 'complete', 'root': str(root), 'home': str(root / 'app'),
+                    'launcher': str(root / 'bin/amplifier-unified'), 'bootstrap': str(root / 'bootstrap/python'),
+                    'target': args.target, 'version': args.expected_version, 'revision': args.expected_source}
+                journey = fixture.Journey.__new__(fixture.Journey)
+                journey.args = args; journey.root = root; journey.private = private; journey.output = output
+                journey.connection = private / 'connection.json'; journey.report = {'ok': False}
+                journey.installer = None; journey.initialized = False; journey.installation_started = False
+                journey.registration_sha256 = None; journey.phase = 'preflight'
+                events = []
+                def write(path, value):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value); path.chmod(0o600)
+                def install(*args, **kwargs):
+                    write(root / 'consumer-installation.json', json.dumps(record))
+                    write(root / 'app/config/consumer-network.json', json.dumps({'port': 8765}))
+                    write(registration, 'owned registration')
+                    return SimpleNamespace(wait=lambda timeout: 0, poll=lambda: 0)
+                def state(operation, **extra):
+                    events.append(operation)
+                    if operation == 'observe':
+                        return {'authenticated': True, 'consumer': True, 'serviceReady': True,
+                                'version': args.expected_version, 'revision': args.expected_source}
+                    if operation == 'initialize':
+                        self.assertEqual(events, ['observe', 'trust', 'initialize'])
+                        self.assertEqual(journey.connection.stat().st_mode & 0o777, 0o600)
+                        if outcome == 'model-error':
+                            raise fixture.Refusal('The synthetic model operation failed')
+                        return {'ok': True, 'chat': {'inference': 'live OpenAI API',
+                            'endpoint': 'https://api.openai.com/v1', 'model': 'gpt-6.2-sol',
+                            'provider': 'synthetic-provider', 'terminal': 'completed', 'providerRequestCount': 1,
+                            'completedGenerations': 1, 'sessionId': 'synthetic-session', 'inputId': 'synthetic-input',
+                            'generationId': 'synthetic-generation', 'nonce': extra['nonce'],
+                            'assistantText': extra['nonce']}}
+                    self.assertEqual(operation, 'cleanup')
+                    return {'ok': True, 'providerRemoved': True, 'chatArchived': True}
+                def trust():
+                    events.append('trust')
+                    return 'a' * 32, {'phase': 'installed', 'owned': True}
+                def browser(origin):
+                    events.append('browser')
+                    self.assertEqual(journey.report['model']['terminal'], 'completed')
+                    self.assertFalse(journey.report['ok'])
+                    self.assertFalse(journey.connection.exists())
+                    self.assertTrue(json.loads((output / 'private-cleanup-result.json').read_text())['connectionFileAbsent'])
+                    if outcome == 'browser-timeout':
+                        raise subprocess.TimeoutExpired('synthetic-browser', 60)
+                    return '<form action="/login"><input name="username"><input name="password"></form>'
+                def run(command, **kwargs):
+                    if command == [root / 'bin/amplifier-unified', 'service', 'uninstall']:
+                        events.append('uninstall'); registration.unlink()
+                    return SimpleNamespace(stdout='', returncode=0)
+                original_stat = Path.stat
+                def stat(path, *args, **kwargs):
+                    if str(path) == '/dev/console':
+                        return SimpleNamespace(st_uid=os.getuid())
+                    return original_stat(path, *args, **kwargs)
+                handoff = SimpleNamespace(Github=lambda: SimpleNamespace(artifact=lambda *a, **k: {}))
+                package = SimpleNamespace(shared_module=lambda *a: handoff)
+                patches = (patch.object(Path, 'home', return_value=home), patch.object(Path, 'stat', stat),
+                      patch.object(fixture, 'CHROME', chrome), patch.object(fixture, 'INSTALLED', base / 'installer'),
+                      patch.object(fixture.platform, 'machine', return_value='x86_64'),
+                      patch.object(fixture.common, 'hosted_guard'), patch.object(fixture.common, 'preflight_state_owner'),
+                      patch.object(fixture.common, 'module', return_value=package),
+                      patch.object(fixture, 'check_candidate', return_value=({'asset': {}}, base / 'candidate.pkg')),
+                      patch.object(fixture.subprocess, 'Popen', side_effect=install),
+                      patch.object(journey, 'run', side_effect=run), patch.object(journey, 'state', side_effect=state),
+                      patch.object(journey, 'trust_receipt', side_effect=trust),
+                      patch.object(journey, 'browser', side_effect=browser), patch.object(journey, 'window'),
+                      patch.object(journey, 'wait_button', return_value={'pid': 123}),
+                      patch.dict(os.environ, {'RUNNER_TEMP': temporary}))
+                with ExitStack() as stack:
+                    for context in patches:
+                        stack.enter_context(context)
+                    if outcome == 'success':
+                        journey.execute('synthetic-key')
+                    else:
+                        error = subprocess.TimeoutExpired if outcome == 'browser-timeout' else fixture.Refusal
+                        with self.assertRaises(error):
+                            journey.execute('synthetic-key')
+                        self.assertEqual(journey.phase,
+                            'clean-browser-signin' if outcome == 'browser-timeout' else 'real-installed-model')
+                    self.assertEqual(journey.report['ok'], outcome == 'success')
+                    journey.finish()
+                self.assertEqual(events, ['observe', 'trust', 'initialize'] +
+                    ([] if outcome == 'model-error' else ['browser']) + ['cleanup', 'uninstall'])
+                self.assertEqual('model' in journey.report, outcome != 'model-error')
+                self.assertEqual(journey.report['ok'], outcome == 'success')
+                self.assertTrue(journey.report['cleanup']['privateConnectionRemoved'])
+                self.assertTrue(journey.report['cleanup']['serviceRemoved'])
+                self.assertNotIn('synthetic-key', (output / 'result.json').read_text())
+
     def browser_journey(self, temporary):
         journey = fixture.Journey.__new__(fixture.Journey)
         journey.private = Path(temporary); journey.output = Path(temporary)

@@ -287,14 +287,8 @@ class Journey:
         identity, receipt = self.trust_receipt()
         require(receipt['phase'] == 'installed', 'The native trust import is not confirmed')
         self.report['trust'] = receipt
-        self.phase = 'clean-browser-signin'
-        network = json.loads(common.owned_file(self.root / 'app/config/consumer-network.json'))
-        port = network.get('port'); require(type(port) is int and 1 <= port <= 65535, 'Invalid installed port')
-        origin = 'https://localhost:' + str(port)
-        dom = self.browser(origin)
-        self.report['browser'] = {'normalTLS': True, 'cleanProfile': True, 'signInPage': True,
-            'authenticated': False, 'mode': 'installed Chrome headless', 'origin': origin,
-            'domSHA256': hashlib.sha256(dom.encode()).hexdigest()}
+        # Authenticated installed health admits the model proof independently of
+        # the browser process. A later browser failure must retain that proof.
         self.phase = 'real-installed-model'
         with open(self.connection, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as output:
             json.dump(common.connection_input(key, 'gpt-6.2-sol', 'https://api.openai.com/v1'), output)
@@ -305,6 +299,15 @@ class Journey:
         self.initialized = True
         model = self.state('initialize', connectionFile=str(self.connection), nonce=nonce)
         self.report['model'] = common.check_model(model, nonce)
+        cleanup_private(self.output)
+        self.phase = 'clean-browser-signin'
+        network = json.loads(common.owned_file(self.root / 'app/config/consumer-network.json'))
+        port = network.get('port'); require(type(port) is int and 1 <= port <= 65535, 'Invalid installed port')
+        origin = 'https://localhost:' + str(port)
+        dom = self.browser(origin)
+        self.report['browser'] = {'normalTLS': True, 'cleanProfile': True, 'signInPage': True,
+            'authenticated': False, 'mode': 'installed Chrome headless', 'origin': origin,
+            'domSHA256': hashlib.sha256(dom.encode()).hexdigest()}
         self.report['ok'] = True
 
     def finish(self):
