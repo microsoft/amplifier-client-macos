@@ -98,29 +98,32 @@ import ClientCore
     }
 
     func testActualWebKitHandshakeBindingFallbackAndZoom() async throws {
-        _ = NSApplication.shared
+        let app = NSApplication.shared
+        let priorPolicy = app.activationPolicy()
+        app.setActivationPolicy(.regular); app.finishLaunching()
+        defer { app.setActivationPolicy(priorPolicy) }
         let server = try PresentationServer(); defer { server.stop() }
         let port = try await server.start()
         let service = try RegisteredService(address: "http://127.0.0.1:\(port)", name: "Synthetic computer")
         let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service))
-        controller.update([service]); controller.window?.orderFront(nil)
+        controller.update([service]); controller.show()
         defer { controller.close() }
         let page = controller.webView
         page.load(URLRequest(url: URL(string: service.address)!))
-        try await eventually { try await self.state(page) != nil }
+        try await eventually(page: page, controller: controller) { try await self.state(page) != nil }
         XCTAssertFalse(controller.chromeIntegrated, "Sign-in and older clients keep the normal titlebar until layout")
         let exposed = try await page.evaluateJavaScript("typeof window.webkit?.messageHandlers?.amplifierPresentation") as? String
         let isolated = try await page.evaluateJavaScript("typeof window.__amplifierPresentation") as? String
         XCTAssertEqual(exposed, "undefined"); XCTAssertEqual(isolated, "undefined")
-        try await eventually { try await page.evaluateJavaScript("document.querySelector('iframe')?.contentDocument?.readyState === 'complete'") as? Bool == true }
+        try await eventually(page: page, controller: controller) { try await page.evaluateJavaScript("document.querySelector('iframe')?.contentDocument?.readyState === 'complete'") as? Bool == true }
         let iframeAPI = try await page.evaluateJavaScript("typeof document.querySelector('iframe').contentWindow.amplifierWindow") as? String
         XCTAssertEqual(iframeAPI, "undefined")
         _ = try await page.evaluateJavaScript("document.querySelector('textarea').value = 'keep this draft'")
 
         try await sendLayout(page)
-        try await eventually { controller.chromeIntegrated }
+        try await eventually(page: page, controller: controller) { controller.chromeIntegrated }
         try await sendLayout(page)
-        try await eventually { controller.window?.appearance?.name == .darkAqua }
+        try await eventually(page: page, controller: controller) { controller.window?.appearance?.name == .darkAqua }
         let boundValue = try await state(page)
         let bound = try XCTUnwrap(boundValue)
         let revision = try XCTUnwrap(bound["revision"] as? Int)
@@ -131,7 +134,7 @@ import ClientCore
         let oldViewport = try XCTUnwrap(oldViewportValue as? [String: Double])
         let frame = controller.window!.frame
         controller.window!.setFrame(NSRect(x: frame.minX, y: frame.minY, width: frame.width + 40, height: frame.height), display: true)
-        try await eventually { ((try await self.state(page))?["revision"] as? Int ?? 0) > revision }
+        try await eventually(page: page, controller: controller) { ((try await self.state(page))?["revision"] as? Int ?? 0) > revision }
         _ = try await page.evaluateJavaScript("""
         (() => {
           const revision = amplifierWindow.getState().revision;
@@ -140,11 +143,11 @@ import ClientCore
           window.presentationTest.setBackground('#FFFFFF');
         })()
         """)
-        try await eventually { controller.chromeIntegrated && controller.window?.appearance?.name == .aqua }
+        try await eventually(page: page, controller: controller) { controller.chromeIntegrated && controller.window?.appearance?.name == .aqua }
         let afterResize = try await state(page)
         XCTAssertNotNil(afterResize, "A stale viewport must leave the same document able to send its next valid layout")
         for _ in 0..<10 { controller.zoomIn(nil) }
-        try await eventually { (try await self.state(page))?["scale"] as? Double == controller.webView.pageZoom }
+        try await eventually(page: page, controller: controller) { (try await self.state(page))?["scale"] as? Double == controller.webView.pageZoom }
         let enlargedValue = try await state(page)
         let enlarged = try XCTUnwrap(enlargedValue)
         XCTAssertEqual(enlarged["scale"] as? Double ?? 0, 2, accuracy: 0.0001)
@@ -153,7 +156,7 @@ import ClientCore
         _ = try await page.evaluateJavaScript("amplifierWindow.postMessage({version:1,type:'layout',revision:\(revision),viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:'#FF0000'})")
         XCTAssertTrue(controller.chromeIntegrated, "Obsolete layouts are ignored after zoom")
         _ = try await page.evaluateJavaScript("amplifierWindow.postMessage({version:1,type:'execute',revision:amplifierWindow.getState().revision})")
-        try await eventually {
+        try await eventually(page: page, controller: controller) {
             let current = try await self.state(page)
             return !controller.chromeIntegrated && current == nil
         }
@@ -162,13 +165,13 @@ import ClientCore
         XCTAssertEqual(controller.window?.titleVisibility, .visible)
 
         page.load(URLRequest(url: URL(string: service.address + "/next")!))
-        try await eventually { try await self.state(page) != nil && page.url?.path == "/next" }
+        try await eventually(page: page, controller: controller) { try await self.state(page) != nil && page.url?.path == "/next" }
         XCTAssertFalse(controller.chromeIntegrated, "A new document must perform its own handshake")
         try await sendLayout(page)
-        try await eventually { controller.chromeIntegrated }
+        try await eventually(page: page, controller: controller) { controller.chromeIntegrated }
         var renamed = service; renamed.name = "Renamed computer"
         controller.update([renamed])
-        try await eventually { (try await self.state(page))?["computerName"] as? String == "Renamed computer" }
+        try await eventually(page: page, controller: controller) { (try await self.state(page))?["computerName"] as? String == "Renamed computer" }
         XCTAssertEqual(controller.window?.title, "Amplifier — Renamed computer")
         controller.update([])
         XCTAssertFalse(controller.chromeIntegrated)
@@ -182,9 +185,9 @@ import ClientCore
         _ = try await page.evaluateJavaScript("""
         (() => {
           if (!window.presentationTest) {
-            let frame = 0, background = '#18202A';
+            let frame = 0, renders = 0, background = '#18202A';
             const render = () => {
-              frame = 0;
+              frame = 0; renders += 1;
               const state = amplifierWindow.getState();
               if (state) amplifierWindow.postMessage({
                 version:1,type:'layout',revision:state.revision,
@@ -196,20 +199,29 @@ import ClientCore
             // titlebar changes WebKit's viewport after the first handshake.
             window.addEventListener('resize', schedule);
             window.addEventListener('amplifier-window-changed', schedule);
-            window.presentationTest = {schedule, setBackground(value) { background = value; schedule(); }};
+            window.presentationTest = {schedule,
+              diagnostics: () => ({frame, renders}),
+              setBackground(value) { background = value; schedule(); }};
           }
           window.presentationTest.schedule();
         })()
         """)
     }
-    private func eventually(file: StaticString = #filePath, line: UInt = #line,
+    private func eventually(page: WKWebView, controller: WorkspaceWindow,
+                            file: StaticString = #filePath, line: UInt = #line,
                             _ condition: () async throws -> Bool) async throws {
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             if try await condition() { return }
             try await Task.sleep(nanoseconds: 30_000_000)
         }
-        XCTFail("The bounded native presentation condition did not settle", file: file, line: line)
+        let browser = try? await page.evaluateJavaScript("""
+        ({visibility:document.visibilityState, width:innerWidth, height:innerHeight,
+          revision:window.amplifierWindow?.getState()?.revision ?? null,
+          render:window.presentationTest?.diagnostics() ?? null})
+        """)
+        let native = "active=\(NSApp.isActive), visible=\(controller.window?.isVisible ?? false), key=\(controller.window?.isKeyWindow ?? false), integrated=\(controller.chromeIntegrated), geometry=\(String(describing: controller.chromeGeometry()))"
+        XCTFail("The bounded native presentation condition did not settle: \(native); web=\(String(describing: browser))", file: file, line: line)
         throw NSError(domain: "WorkspaceChromeTests", code: 1)
     }
 }
