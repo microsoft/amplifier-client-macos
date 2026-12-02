@@ -118,6 +118,10 @@ import ClientCore
         XCTAssertFalse(controller.chromeIntegrated, "A new document must perform its own handshake")
         try await sendLayout(page)
         try await eventually { controller.chromeIntegrated }
+        var renamed = service; renamed.name = "Renamed computer"
+        controller.update([renamed])
+        try await eventually { (try await self.state(page))?["computerName"] as? String == "Renamed computer" }
+        XCTAssertEqual(controller.window?.title, "Amplifier — Renamed computer")
         controller.update([])
         XCTAssertFalse(controller.chromeIntegrated)
         XCTAssertTrue(controller.retired)

@@ -146,6 +146,7 @@ enum WorkspaceChromeMessage {
         """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.world))
     }
     func invalidate() {
+        if let document { publish(nil, document: document) }
         navigation += 1; committed = false; document = nil; geometry = nil
         if let page, page.owner?.accepts(page) == true { page.owner?.fallbackChrome() }
     }
@@ -176,7 +177,7 @@ enum WorkspaceChromeMessage {
         // Rectangles from the preceding size/zoom can never intercept new input.
         page.owner?.clearDragRegions()
         let title: Any = next.title.map { $0.json as Any } ?? NSNull()
-        let name = String(page.destination.title.components(separatedBy: .controlCharacters)
+        let name = String((page.owner?.displayTitle ?? page.destination.title).components(separatedBy: .controlCharacters)
             .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
         publish(["version": 1, "revision": revision, "origin": origin,
                  "visible": next.title != nil, "rect": title, "scale": next.scale,
@@ -185,7 +186,7 @@ enum WorkspaceChromeMessage {
     private func publish(_ state: [String: Any]?, document: String) {
         page?.webView.callAsyncJavaScript("window.__amplifierPresentation?.publish(documentID, state)",
             arguments: ["documentID": document, "state": state as Any? ?? NSNull()],
-            in: nil, contentWorld: Self.world, completionHandler: nil)
+            in: nil, in: Self.world, completionHandler: nil)
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == Self.handler, message.frameInfo.isMainFrame,

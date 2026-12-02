@@ -59,6 +59,7 @@ import ClientCore
     var destination: WorkspaceDestination { active.destination }
     var webView: WKWebView { active.webView }
     var retired: Bool { active.retired }
+    var displayTitle: String { registrations.first(where: { destination.matches($0) })?.displayName ?? destination.title }
     let computerMenu = NSMenu(title: "Computers")
     private let dragView = WorkspaceDragView()
     private(set) var chromeIntegrated = false
@@ -102,6 +103,7 @@ import ClientCore
     }
     func update(_ services: [RegisteredService]) {
         guard !hasRegistrations || registrations != services else { return }
+        let previousTitle = displayTitle
         registrations = services; hasRegistrations = true
         for page in pages.values { page.validate(services.first { $0.id == page.destination.serviceID }) }
         computerMenu.removeAllItems()
@@ -118,6 +120,7 @@ import ClientCore
         let manage = NSMenuItem(title: "Manage Computers…", action: #selector(manageComputers(_:)), keyEquivalent: "")
         manage.target = self; computerMenu.addItem(manage)
         refresh()
+        if previousTitle != displayTitle { active.chrome.updateGeometry(force: true) }
     }
     func select(_ service: RegisteredService) {
         guard registrations.contains(service), let target = try? WorkspaceDestination(service: service) else { return }
@@ -145,7 +148,7 @@ import ClientCore
     }
     func accepts(_ page: WorkspacePage) -> Bool { page === active && !page.retired }
     func refresh() {
-        window?.title = "Amplifier — " + destination.title
+        window?.title = "Amplifier — " + displayTitle
         for item in computerMenu.items { item.state = item.representedObject as? String == destination.serviceID ? .on : .off }
         webView.isHidden = active.retired
         notice.stringValue = active.status; notice.isHidden = active.status.isEmpty
