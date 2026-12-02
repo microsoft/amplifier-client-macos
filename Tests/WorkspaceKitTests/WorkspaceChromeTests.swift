@@ -185,22 +185,27 @@ import ClientCore
         _ = try await page.evaluateJavaScript("""
         (() => {
           if (!window.presentationTest) {
-            let frame = 0, renders = 0, background = '#18202A';
+            let scheduled = false, renders = 0, background = '#18202A';
             const render = () => {
-              frame = 0; renders += 1;
+              scheduled = false; renders += 1;
               const state = amplifierWindow.getState();
               if (state) amplifierWindow.postMessage({
                 version:1,type:'layout',revision:state.revision,
                 viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background
               });
             };
-            const schedule = () => { if (!frame) frame = requestAnimationFrame(render); };
+            const schedule = () => {
+              if (!scheduled) { scheduled = true; queueMicrotask(render); }
+            };
             // Follow the public web client's event boundary. Extending into the
             // titlebar changes WebKit's viewport after the first handshake.
+            // XCTest's web view can remain document-hidden on hosted runners.
+            // This protocol fixture batches via microtasks, not foreground paint;
+            // real shared-client frame scheduling is qualified on the device.
             window.addEventListener('resize', schedule);
             window.addEventListener('amplifier-window-changed', schedule);
             window.presentationTest = {schedule,
-              diagnostics: () => ({frame, renders}),
+              diagnostics: () => ({scheduled, renders}),
               setBackground(value) { background = value; schedule(); }};
           }
           window.presentationTest.schedule();
