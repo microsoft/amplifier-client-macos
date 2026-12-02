@@ -406,3 +406,19 @@ canonical installed root/home/origin. Start and Quit use the installed launcher,
 not another service manager. A running managed service always gets a Quit and
 Stop confirmation because the existing observation does not expose full work
 state. Local lifecycle fixtures are synthetic and do not qualify a kept service.
+
+## Integrated online native-app package candidate (2026-12-02)
+
+The online package now includes `/Applications/Amplifier.app`, assembled by the
+same desktop owner as the ZIP/DMG. Successful setup hands its exact installed
+owner to the app's existing registry on launch/reopen. The user does not repeat
+Use This Mac or companion pairing. Existing account preferences and connections
+are preserved, while the original installer owns service startup and trust.
+
+Portable staging/packaging checks and Swift handoff tests cover the source. The
+native check packages and expands the real compiled app and Installer without
+installing them. This does not establish signed distribution, an installed
+workspace/model journey, a startup preference API, or remote private-CA discovery
+in the thin app. Guided remote trust still requires the existing full-payload
+validator; thin-app users retain ordinary address entry and browser handoff.
+No shared host API or kept installation is changed by this candidate.

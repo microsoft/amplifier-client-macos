@@ -44,7 +44,11 @@ public enum HostSetupRunner {
     static var destination: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Amplifier Host", isDirectory: true)
     }
-    public static var defaultInstallation: URL { destination }
+    public static var defaultInstallation: URL {
+        if available { return destination }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Amplifier", isDirectory: true)
+    }
     public enum ServiceCommand: String, Sendable { case start, stop, restart }
 
     private static func installedLauncher(_ root: URL) throws -> URL {

@@ -1,6 +1,7 @@
 # Online Mac package
 
 This implements the approved [MR4](../contracts/mac-connection-release.v1.md)
+and [integrated product](https://github.com/microsoft/amplifier/tree/main/docs/product)
 direction. It is a source candidate until the exact signed package passes
 native Installer, trust and browser checks. Existing complete-download and
 Sparkle distribution remain separate.
@@ -9,7 +10,9 @@ The package uses Apple's ordinary Installer with administrator approval. It
 confirms which signed-in account will own Amplifier, then offers the shared
 Recommended, Preview and Experimental choices. Its default keeps an installed
 choice or uses Recommended for a new installation. Setup and repair preserve
-update preferences, chats, private keys and the sign-in service.
+update preferences, chats, private keys and the sign-in service. The package also
+installs the native workspace as `/Applications/Amplifier.app`; its ordinary Open
+action enters that app rather than a separate browser shortcut.
 
 ## Ownership and recovery
 
@@ -27,6 +30,18 @@ is sent; Unified owns saved-channel/default selection, public recipes, runtime
 composition, discovery, adoption, repair and readiness. Results use the existing
 `HostSetupResult` decoder. Waiting/unknown results do not trigger activation
 again. A timeout keeps files that an owner may still be using.
+
+After setup and the trust result settle, the user process leaves one private,
+nonsecret `installed-computer.json` in the native app's existing support folder.
+This transient handoff contains the exact root, home and origin, never a token.
+The app consumes it on ordinary launch or reopen, verifies the installed owner
+through `--consumer-setup-observe`, and alone updates its existing connection
+registry. An unreadable or different pending input is preserved, not overwritten.
+It removes the handoff only after the registry is persisted; interruption can
+repeat registration but never setup, trust or service effects. Existing names,
+preferred computer, pause choices, web profiles and companion credentials remain.
+Opening a stopped managed connection uses the normal installed Start command;
+saving the handoff alone does not start it. No launch URL grants local ownership.
 
 The result's `caCertificate` and DER `caFingerprint` bind public certificate
 bytes in the user process. Existing effective user/admin SSL trust is reused
@@ -78,7 +93,11 @@ its canonical pyz and digest, and exact native source. It imports the canonical
 both Mac entries from `packaging/consumer/python/lock.json`. All original notices
 are hash-checked and included. It owns no dependency lock or application version.
 
-The builder signs a universal app with Developer ID Application, creates a
+Both archive and online-package builds use `stage-desktop-app.py` for the same
+native executable, resources, icon, Sparkle framework and source metadata. The
+package builds both universal executables once, signs the Installer and workspace
+inside-out with the existing signing owner, and prevents bundle relocation.
+The builder signs with Developer ID Application, creates a
 standard package with `pkgbuild`/`productbuild` and a matching-team Developer ID
 Installer identity, notarizes, staples and assesses the package.
 `ONLINE-INSTALLER.json` binds source, original input/asset hashes and Apple
@@ -123,7 +142,8 @@ the existing disposable-keychain owner imports credentials from the protected
 `signing` environment. The package builder owns the single universal compilation
 and signing invocation.
 
-One macOS runner compiles and signs the universal `Amplifier-Installer.pkg`.
+One macOS runner compiles and signs the universal `Amplifier-Installer.pkg`,
+including the native workspace and Installer.
 This does not build a full Unified host, select an application version, publish
 assets or promote a channel. The separate entry is necessary because
 `host-setup-candidate.yml` composes the older standalone Setup from an already

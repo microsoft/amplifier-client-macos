@@ -77,6 +77,21 @@ final class LegacyConnectionTests: XCTestCase {
         let value = try report(installed(), trusted: true)
         XCTAssertTrue(value.ok); XCTAssertTrue(value.ready)
         XCTAssertNil(value.trust); XCTAssertNotNil(value.launcher)
+        XCTAssertEqual(value.installation?.origin, "https://localhost:8941")
+        XCTAssertEqual(value.installation?.launcher.path, value.launcher)
+    }
+    func testStoppedInstallationStillHandsOffItsExactOwnerWithoutReadinessOrTrust() throws {
+        let root = URL(fileURLWithPath: "/example/installed")
+        let result = try HostSetupResult(data: JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1, "ok": true, "status": "installed", "root": root.path,
+            "home": "/example/data", "launcher": root.appendingPathComponent("bin/amplifier-unified").path,
+            "service": ["requested": false, "registered": true, "ready": false],
+            "network": ["mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941"]
+        ]), destination: root)
+        let value = try report(result)
+        XCTAssertTrue(value.ok); XCTAssertFalse(value.ready); XCTAssertNil(value.trust)
+        XCTAssertEqual(value.installation?.root, root.path)
+        XCTAssertEqual(value.installation?.home, "/example/data")
     }
     func testFingerprintMismatchCannotBecomeLegacyCompletion() throws {
         let result = try installed(fingerprint: Array(repeating: "00", count: 32).joined(separator: ":"))

@@ -84,6 +84,20 @@ public struct ServiceRegistry: Codable, Equatable {
         }
         replace(service); preferredID = service.id; return service
     }
+    /// Successful integrated setup binds the local owner without changing a
+    /// saved name, pause choice, preferred computer, web profile or companion.
+    @discardableResult public mutating func adoptInstalled(_ local: ManagedLocalInstallation) throws -> RegisteredService {
+        guard !services.contains(where: { $0.managedLocal?.root == local.root && $0.address != local.origin }) else {
+            throw HostSetupError.incomplete("The saved computer no longer matches this installation. Check it in Settings; your existing connections are kept.")
+        }
+        var saved = try service(address: local.origin) ?? RegisteredService(address: local.origin, name: "This Mac")
+        if let previous = saved.managedLocal, previous != local { throw HostSetupError.incomplete("The saved computer no longer matches this installation. Check it in Settings; your existing connections are kept.") }
+        if service(address: local.origin) == nil { saved.workspaceOnly = true }
+        saved.managedLocal = local
+        replace(saved)
+        if preferredID == nil { preferredID = saved.id }
+        return saved
+    }
     public mutating func replace(_ service: RegisteredService) {
         if let index = services.firstIndex(where: { $0.id == service.id }) { services[index] = service }
         else { services.append(service) }

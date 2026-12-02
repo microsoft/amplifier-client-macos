@@ -184,6 +184,7 @@ enum Keychain {
         connect()
         let passiveLaunch = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool == false
             || NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if consumeInstalledComputer(open: !passiveLaunch) { return }
         if registry.services.isEmpty && !passiveLaunch {
             if HostSetupRunner.available {
                 hostSetup = HostSetupWindow { [weak self] address in
@@ -198,6 +199,7 @@ enum Keychain {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if consumeInstalledComputer(open: true) { return false }
         if !flag { openHost() }
         return false
     }
@@ -867,6 +869,46 @@ enum Keychain {
                 workspaces.open(service, newWindow: newWindow)
             } catch { showLocalError(error) }
         }
+    }
+    /// Normal application launch/reopen is also the Installer handoff. No
+    /// external URL, unverified origin or shared-preferences writer is added.
+    private func consumeInstalledComputer(open: Bool) -> Bool {
+        guard !localOperation else { return true }
+        let pending: InstalledAppHandoff
+        do {
+            guard let value = try InstalledAppHandoff.pending() else { return false }
+            pending = value
+        } catch { showLocalError(error); return true }
+        guard registryReady else { showLocalError(HostSetupError.incomplete("Saved computers could not be read. Your existing connections are kept.")); return true }
+        localOperation = true
+        Task {
+            var startOnOpen: RegisteredService?
+            defer {
+                localOperation = false
+                if let startOnOpen { openWorkspace(startOnOpen) }
+            }
+            do {
+                let observed = try await Task.detached {
+                    try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: pending.installation.root))
+                }.value
+                guard observed.installation == pending.installation, observed.ready || observed.stopped else {
+                    throw HostSetupError.incomplete("This Mac’s installation changed. Check it in Settings; setup will not run again automatically.")
+                }
+                var next = registry
+                let saved = try next.adoptInstalled(pending.installation)
+                try saveRegistry(next)
+                guard defaults.synchronize() else { throw HostSetupError.incomplete("The computer could not be saved. Open Amplifier again to finish connecting it; setup will not run again.") }
+                // Retrying only this local registration is idempotent if the
+                // app exits after persistence; setup/service effects never replay.
+                try pending.removeAfterRegistration()
+                connect()
+                if open && !saved.paused {
+                    if observed.ready { workspaces.open(saved) }
+                    else { startOnOpen = saved }
+                } else if open { showServiceSettings() }
+            } catch { showLocalError(error) }
+        }
+        return true
     }
     private func showLocalError(_ error: Error) {
         let alert = NSAlert(); alert.messageText = "Amplifier needs attention"

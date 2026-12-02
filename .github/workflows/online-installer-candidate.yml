@@ -32,7 +32,7 @@ permissions:
 jobs:
   online-installer:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'microsoft/amplifier-client-macos'
-    runs-on: macos-15
+    runs-on: macos-26
     environment: signing
     timeout-minutes: 45
     env:
@@ -60,6 +60,7 @@ jobs:
       - name: Check online packaging and select the macOS 26 SDK
         run: |
           python3 -B -m unittest discover -s scripts -p 'test_online_installer.py'
+          python3 -B -m unittest discover -s scripts -p 'test_desktop_staging.py'
           sudo xcode-select -s /Applications/Xcode_26.3.app
       - name: Verify and acquire the exact original canonical bootstrap
         id: original
