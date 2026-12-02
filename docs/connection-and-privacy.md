@@ -1,6 +1,12 @@
 # Connection and privacy
 
-Amplifier for Mac connects to the HTTPS origin you enter. Browser approval shows
+The native workspace connects to the HTTPS origin you save and signs in through
+its normal host page. Each registration has an isolated persistent WebKit profile.
+No browser cookies or companion tokens are copied into it. External links use the
+default browser, which keeps its own sign-in. Websites receive no native shell or
+service-control bridge.
+
+Optional Tempo browser approval shows
 a comparison code, requires host sign-in and issues a restricted chat credential.
 The credential stays in macOS Keychain. The host stores a credential digest and
 lets its owner revoke access at `/devices`. Request names are labels, not proof
@@ -13,7 +19,7 @@ The optional manual-token fallback grants full host authority instead. Neither
 connection method automatically grants browser or desktop control on this Mac.
 
 Normal system certificate validation is enabled. HTTP is allowed only at loopback
-for development. The app does not copy browser cookies, access CLI credentials,
+for development. The app does not copy browser cookies, read CLI credentials,
 collect analytics or send a Sparkle system profile. It checks the configured
 host and, when enabled, the public update service. macOS handles notification
 permission; notification content can be retained by macOS.
@@ -40,8 +46,9 @@ remove host or CLI data. Full local-data removal is not currently an in-app acti
 
 Each registered service has a separate origin-bound Keychain credential. Settings
 stores only the address, optional local name, pause state, registration ID and
-observed durable host identity. The existing single connection migrates once
-without moving its credential. Adding a remote or loopback service requires its
+observed durable host identity. Browser-only registrations also record their profile
+generation; explicit local management adds the installed root/home/origin binding. The existing single connection migrates once
+without moving its credential. Workspace sign-in requires no separate companion pairing. Enabling Tempo uses its
 own browser approval (or explicit manual token); no credential is copied from a
 registered service. Use HTTPS except for supported loopback HTTP addresses.
 
@@ -51,3 +58,13 @@ replicated between services. An unavailable service is named in the menu while
 healthy ones continue. Forget removes only the selected registration/credential;
 saved uncertain messages remain tied to their original endpoint and host.
 This client-only behavior does not grant browser or desktop execution.
+
+
+## This Mac and Quit
+
+Use This Mac explicitly lets Amplifier manage that installed local service.
+The app calls the existing installed launcher to check, start or stop it; it never
+reads its control credential or manages launchd itself. Closing a workspace leaves
+work running. Quit warns before stopping a running managed service and waits for
+its confirmed result. Other computers and separately owned local services keep
+running. Merely saving a loopback address grants no service management.

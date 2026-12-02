@@ -58,6 +58,18 @@ final class WorkspaceTests: XCTestCase {
         let reloaded = try ServiceRegistry.load(data: JSONEncoder().encode(registry), legacyAddress: nil, legacyPaused: false)
         XCTAssertEqual(reloaded.services, registry.services)
     }
+    @MainActor func testBrowserOnlyEntryDoesNotReadCredentialsOrAttachCompanion() async throws {
+        var registry = ServiceRegistry()
+        let saved = try registry.registerWorkspace(address: "https://example.test", name: "Work")
+        let connection = ServiceConnection(saved)
+        var credentialsRead = false
+        connection.start(clientID: "synthetic", token: { _ in credentialsRead = true; return "unexpected" })
+        await Task.yield()
+        XCTAssertFalse(credentialsRead)
+        XCTAssertNil(connection.client)
+        XCTAssertFalse(connection.connecting)
+        connection.stop()
+    }
     func testOnlyDeliberateExternalLinksOpenBrowser() throws {
         let destination = try WorkspaceDestination(service: service())
         let external = URL(string: "https://login.example.test/")!
