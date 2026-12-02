@@ -44,12 +44,16 @@ import ClientCore
         let name = "synthetic-" + UUID().uuidString
         let cookie = try XCTUnwrap(HTTPCookie(properties: [.domain: "workspace.example.test", .path: "/", .name: name, .value: "test-only"]))
         let store = one.webView.configuration.websiteDataStore.httpCookieStore
-        await store.setCookie(cookie)
-        let shared = await same.webView.configuration.websiteDataStore.httpCookieStore.allCookies()
-        let isolated = await separate.webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in store.setCookie(cookie) { done.resume() } }
+        let shared: [HTTPCookie] = await withCheckedContinuation { done in
+            same.webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { done.resume(returning: $0) }
+        }
+        let isolated: [HTTPCookie] = await withCheckedContinuation { done in
+            separate.webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { done.resume(returning: $0) }
+        }
         XCTAssertTrue(shared.contains { $0.name == name })
         XCTAssertFalse(isolated.contains { $0.name == name })
-        await store.deleteCookie(cookie)
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in store.delete(cookie) { done.resume() } }
     }
     func testZoomAndCloseAreWindowLocal() throws {
         _ = NSApplication.shared
