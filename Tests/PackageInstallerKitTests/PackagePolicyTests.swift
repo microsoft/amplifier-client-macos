@@ -86,12 +86,29 @@ final class MachineTrustTests: XCTestCase {
         let rule: [String: Any] = [kSecTrustSettingsPolicy as String: SecPolicyCreateSSL(true, nil),
                                   kSecTrustSettingsResult as String: 1]
         XCTAssertTrue(MachineTrust.exactRule([rule]))
+        let normalized = rule.merging([MachineTrust.policyNameKey: "sslServer"]) { _, new in new }
+        XCTAssertTrue(MachineTrust.exactRule([normalized]))
         XCTAssertFalse(MachineTrust.exactRule([])); XCTAssertFalse(MachineTrust.exactRule([rule, rule]))
         let changes: [[String: Any]] = [[kSecTrustSettingsResult as String: 3],
-            [kSecTrustSettingsPolicyString as String: "localhost"], [kSecTrustSettingsApplication as String: "other"]]
+            [kSecTrustSettingsResult as String: true],
+            [MachineTrust.policyNameKey: "sslClient"], [MachineTrust.policyNameKey: 1],
+            [kSecTrustSettingsPolicy as String: SecPolicyCreateSSL(false, nil)],
+            [kSecTrustSettingsPolicy as String: SecPolicyCreateBasicX509()],
+            [kSecTrustSettingsPolicyString as String: "localhost"], [kSecTrustSettingsApplication as String: "other"],
+            [kSecTrustSettingsAllowedError as String: 0], ["unknown": "value"]]
         for change in changes {
             XCTAssertFalse(MachineTrust.exactRule([rule.merging(change) { _, new in new }]))
+            XCTAssertFalse(MachineTrust.exactRule([normalized.merging(change) { _, new in new }]))
         }
+    }
+    func testOlderTrustReceiptWithoutDiagnosticStatusStillDecodes() throws {
+        let data = Data("""
+        {"schemaVersion":1,"uid":501,"installationID":"fixture","root":"/fixture","home":"/fixture/home",
+         "derSHA256":"fixture","certificatePEM":"fixture","phase":"importing","owned":true}
+        """.utf8)
+        let receipt = try JSONDecoder().decode(MachineTrust.Receipt.self, from: data)
+        XCTAssertNil(receipt.trustSettingsStatus)
+        XCTAssertEqual(receipt.phase, "importing", "Missing status must not change the existing recovery state")
     }
     func testBootstrapUsesOneFreshResultAndNoImplicitFolderOrChannelMutation() {
         let arguments = OnlineBootstrap.bootstrapArguments(bootstrap: URL(fileURLWithPath: "/signed/bootstrap.pyz"),

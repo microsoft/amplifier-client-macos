@@ -61,6 +61,15 @@ certificate name or removes user trust, private keys or an installation. Removal
 evidence remains. The installed bootstrap stays for repair, but no privileged
 process remains after Installer exits.
 
+Security's trust-setting readback includes the policy name that it derives from
+the SSL policy. The exact-rule reader accepts that `sslServer` name, still
+requiring only SSL-server trust-root with no extra restrictions or permissions.
+The existing receipt retains the native setter's status for diagnosis; that
+number never authorizes another trust request. The opt-in `machine_trust_roundtrip`
+case in `checks.yml` exercises the actual importer/readback/remover on a disposable
+hosted Intel Mac, preserving bounded native statuses and rule shape. It uses no
+model, password or signed-package rebuild and does not prove Installer interaction.
+
 ## Build and qualification
 
 `scripts/package-online-installer.py` requires a clean exact Unified checkout,
@@ -156,10 +165,13 @@ helper separately completes one real OpenAI response, then archives its owned
 chat and removes its temporary connection. Only that step receives the scoped
 API secret; its value never enters command arguments, logs or public evidence.
 
-Normal service removal and the installed native helper's exact `remove-trust`
-operation clean the completed trial. An uncertain Installer remains
-observation-only, with remaining resources assigned to the original disposable
-job lifecycle. A separate always-run step removes only the inode-bound private
-connection file. Only finite results and the credential-free sign-in screenshot
-are uploaded; system installation logs, profile contents and private helper
-files are excluded. Hosted and physical qualification stay separate.
+Normal service removal and the inode-bound private connection cleanup finish the
+hosted trial. Machine-trust removal can require a separate administrator
+confirmation; this trial has no interactive consent credential and does not start
+that operation. It reports trust removal as unverified and assigns the exact
+rule and remaining files to the disposable hosted-guest lifecycle, whose disposal
+the fixture does not observe. A successful result covers installed UI, effective
+trust, browser sign-in and real-model behavior, not complete trust cleanup or
+physical-Mac approval. An uncertain Installer remains observation-only. Only
+finite results and the credential-free sign-in screenshot are uploaded; system
+installation logs, profile contents and private helper files are excluded.

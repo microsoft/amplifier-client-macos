@@ -5,6 +5,8 @@ import Security
 import Darwin
 
 public enum MachineTrust {
+    // Security returns this key, but its symbol is not in the public Swift SDK.
+    static let policyNameKey = "kSecTrustSettingsPolicyName"
     public static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -60,13 +62,24 @@ public enum MachineTrust {
     static func exactRule(_ rows: [[String: Any]]) -> Bool {
         guard rows.count == 1 else { return false }
         let row = rows[0]
-        guard Set(row.keys) == [kSecTrustSettingsPolicy as String, kSecTrustSettingsResult as String],
+        let required: Set<String> = [kSecTrustSettingsPolicy as String, kSecTrustSettingsResult as String]
+        // Security persists the name from SecPolicy and includes it on readback.
+        // It is part of the SSL-server rule, not an additional trust permission.
+        guard Set(row.keys) == required || Set(row.keys) == required.union([policyNameKey]) else { return false }
+        if let name = row[policyNameKey], name as? String != "sslServer" { return false }
+        guard
               let result = row[kSecTrustSettingsResult as String] as? NSNumber,
               CFGetTypeID(result as CFTypeRef) != CFBooleanGetTypeID(), result.intValue == 1,
               let policy = row[kSecTrustSettingsPolicy as String],
               CFGetTypeID(policy as CFTypeRef) == SecPolicyGetTypeID() else { return false }
         let properties = SecPolicyCopyProperties(unsafeBitCast(policy as CFTypeRef, to: SecPolicy.self)) as NSDictionary?
-        return properties?[kSecPolicyOid] as? String == kSecPolicyAppleSSL as String
+        guard properties?[kSecPolicyOid] as? String == kSecPolicyAppleSSL as String else { return false }
+        // Security omits the client flag for a server policy, including its
+        // reconstructed readback. Only a true client flag changes that meaning.
+        if let client = properties?[kSecPolicyClient] {
+            return CFGetTypeID(client as CFTypeRef) == CFBooleanGetTypeID() && client as? Bool == false
+        }
+        return true
     }
     static func systemKeychain() throws -> SecKeychain {
         var keychain: SecKeychain?
@@ -98,6 +111,8 @@ public enum MachineTrust {
         let installationID, root, home, derSHA256, certificatePEM: String
         var phase: String
         let owned: Bool
+        // Diagnostic only: neither this status nor its absence authorizes retry.
+        var trustSettingsStatus: Int32? = nil
     }
     /// Installer is the authorization owner. There is no launch daemon or
     /// persistent elevation: the process exits with this installation attempt.
@@ -142,7 +157,9 @@ public enum MachineTrust {
         }
         let rule: [[String: Any]] = [[kSecTrustSettingsPolicy as String: SecPolicyCreateSSL(true, nil),
                                      kSecTrustSettingsResult as String: 1]]
-        guard SecTrustSettingsSetTrustSettings(ca, .admin, rule as CFTypeRef) == errSecSuccess,
+        let status = SecTrustSettingsSetTrustSettings(ca, .admin, rule as CFTypeRef)
+        receipt.trustSettingsStatus = status; try store.write(receipt, name: filename)
+        guard status == errSecSuccess,
               let actual = try settings(ca), exactRule(actual) else {
             throw PackageFailure.refused("Machine-wide trust did not confirm its result. Its receipt has been kept.")
         }
