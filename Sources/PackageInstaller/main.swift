@@ -8,14 +8,14 @@ private let installedBundle = "/Library/Application Support/Amplifier Installer/
 private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Trust")
 
 @MainActor private func alert(_ title: String, _ message: String) {
-    _ = NSApplication.shared
+    _ = PackageApplication.shared
     let alert = NSAlert(); alert.messageText = title; alert.informativeText = message
     alert.addButton(withTitle: "OK"); NSApp.activate(ignoringOtherApps: true); alert.runModal()
 }
 
 @MainActor private func userInstall(channel requested: ReleaseChannel?) throws {
     let account = try PackageAccount.current()
-    let application = NSApplication.shared; application.setActivationPolicy(.regular)
+    let application = PackageApplication.shared
     let confirmation = NSAlert()
     confirmation.messageText = "Set up Amplifier for \(account.name)"
     confirmation.informativeText = "Set up or repair Amplifier for this signed-in account. Your chats, settings and update preferences stay in place. Installer will allow this installation's local secure connection for all users of this Mac."
