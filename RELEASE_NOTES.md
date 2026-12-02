@@ -1,3 +1,16 @@
+# Amplifier for Mac 0.1.14
+
+The workspace and Mac window controls share one header that follows your
+Amplifier theme. Switch computers from the header or app menu; each computer
+keeps its signed-in session and drafts.
+
+Selecting a computer in Settings now lets you manage it without changing where
+new windows open. Choose **Make Default** when you want to change that preference.
+Opening the workspace also shows progress while your local Amplifier starts.
+
+The integrated header appears when the connected workspace supports it;
+other pages retain the standard Mac titlebar. Requires macOS 26 or later.
+
 # Amplifier for Mac 0.1.13
 
 Open your Amplifier workspace in a native Mac window. Switch computers within

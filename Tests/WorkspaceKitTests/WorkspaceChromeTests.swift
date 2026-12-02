@@ -137,8 +137,7 @@ import ClientCore
           const revision = amplifierWindow.getState().revision;
           amplifierWindow.postMessage({version:1,type:'layout',revision,
             viewport:{width:\(oldViewport["width"]!),height:\(oldViewport["height"]!)},dragRegions:[],background:'#18202A'});
-          requestAnimationFrame(() => amplifierWindow.postMessage({version:1,type:'layout',revision,
-            viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:'#FFFFFF'}));
+          window.presentationTest.setBackground('#FFFFFF');
         })()
         """)
         try await eventually { controller.chromeIntegrated && controller.window?.appearance?.name == .aqua }
@@ -181,10 +180,26 @@ import ClientCore
     }
     private func sendLayout(_ page: WKWebView) async throws {
         _ = try await page.evaluateJavaScript("""
-        (() => { const state = amplifierWindow.getState(); amplifierWindow.postMessage({
-          version:1,type:'layout',revision:state.revision,
-          viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:'#18202A'
-        }); })()
+        (() => {
+          if (!window.presentationTest) {
+            let frame = 0, background = '#18202A';
+            const render = () => {
+              frame = 0;
+              const state = amplifierWindow.getState();
+              if (state) amplifierWindow.postMessage({
+                version:1,type:'layout',revision:state.revision,
+                viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background
+              });
+            };
+            const schedule = () => { if (!frame) frame = requestAnimationFrame(render); };
+            // Follow the public web client's event boundary. Extending into the
+            // titlebar changes WebKit's viewport after the first handshake.
+            window.addEventListener('resize', schedule);
+            window.addEventListener('amplifier-window-changed', schedule);
+            window.presentationTest = {schedule, setBackground(value) { background = value; schedule(); }};
+          }
+          window.presentationTest.schedule();
+        })()
         """)
     }
     private func eventually(file: StaticString = #filePath, line: UInt = #line,
