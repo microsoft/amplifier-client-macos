@@ -32,7 +32,7 @@ enum ConnectionAction { case pause, resume, forget }
     private var swatches: [NSButton] = []
     private let finish = NSSegmentedControl(labels: ["Clear", "Dark"], trackingMode: .selectOne, target: nil, action: nil)
     private let noticeVisibility = NSSegmentedControl(labels: NoticeVisibility.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
-    private let paneNames = ["Appearance", "Notifications", "Connection", "Tempo"]
+    private let paneNames = ["Appearance", "Notifications", "Computers", "Tempo"]
     private let paneIcons = ["paintpalette", "bell", "network", "list.bullet"]
     private var serviceHeadingsToggle: NSSwitch?
     private var previewCache: [String: NSImage] = [:]

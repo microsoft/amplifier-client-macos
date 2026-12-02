@@ -1070,7 +1070,7 @@ enum Keychain {
                 })
         }
         updateSettingsServices()
-        if !connected { settings?.showConnection() }
+        if registry.services.isEmpty { settings?.showConnection() }
         settings?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
     }
 
