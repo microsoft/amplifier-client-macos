@@ -123,17 +123,40 @@ class Journey:
             'startedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
     def run(self, command, *, input=None, timeout=60, check=True):
-        result = subprocess.run([str(x) for x in command], input=input, text=True,
+        command = [str(x) for x in command]
+        result = subprocess.run(command, input=input, text=True,
                                 capture_output=True, timeout=timeout)
+        if result.returncode != 0:
+            # Only identify these source-owned native checks. Their output and
+            # arguments can contain private values and never enter the report.
+            role = None
+            if (len(command) == 5 and command[:2] == ['/bin/ps', '-p']
+                    and re.fullmatch('[1-9][0-9]*', command[2])
+                    and command[3:] == ['-o', 'comm='] and input is None):
+                role = 'native-process-identity'
+            elif (len(command) == 9 and command[:5] ==
+                    ['/usr/bin/osascript', '-l', 'JavaScript', '-', BUNDLE]
+                    and input == common.JXA):
+                role = {'inspect': 'native-window-inspect',
+                        'activate': 'native-window-activate',
+                        'click': 'native-window-click'}.get(command[5])
+            if role is not None:
+                self.report['failedNativeCommand'] = {'role': role, 'exitCode': result.returncode}
         require(not check or result.returncode == 0,
                 f'{self.phase} command did not complete (exit {result.returncode})')
         return result
 
     def window(self, action='inspect', button='', pid=None, title=''):
         # Read only the one public native confirmation, never SecurityAgent.
+        # Done terminates this process. Bind its executable before the input;
+        # querying the exited PID afterward can falsely fail a successful click.
+        if action == 'click':
+            require(type(pid) is int and pid > 0, 'Bind the native process before input')
+            actual = self.run(['/bin/ps', '-p', str(pid), '-o', 'comm=']).stdout.strip()
+            require(actual == str(EXECUTABLE), 'The native confirmation process changed')
         result = json.loads(self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
             BUNDLE, action, button, str(pid or ''), title], input=common.JXA, timeout=20).stdout)
-        if result.get('pid'):
+        if result.get('pid') and action != 'click':
             actual = self.run(['/bin/ps', '-p', str(result['pid']), '-o', 'comm=']).stdout.strip()
             require(actual == str(EXECUTABLE), 'The native confirmation process changed')
         return result
