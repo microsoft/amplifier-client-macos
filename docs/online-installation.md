@@ -36,6 +36,13 @@ causes no trust action. An untrusted unconstrained legacy CA is left unchanged
 for recovery through the existing connection owner; the installer never rotates
 its keys to make the trust step pass.
 
+An authenticated ready result marked `script` or `consumer` can retain an older
+connection without `consumer-network.json`. If browser trust cannot be confirmed,
+Installer reports that Amplifier is installed and directs the person to their
+existing app or browser shortcut. It does not claim browser readiness or request
+new trust. A fresh or unclassified result still requires that identity record;
+unsafe, unreadable or malformed records remain failures.
+
 Only public material crosses to root. The privileged importer independently
 validates the CA's critical constraints, exact four local names, path-length
 zero, key usage, self-signature, dates and actual server chain. It writes a

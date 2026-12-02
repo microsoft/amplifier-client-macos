@@ -88,12 +88,16 @@ public enum OnlineBootstrap {
         // Share the native setup decoder's root, home, readiness, operation and
         // network validation. Extra online release fields do not weaken it.
         let installed = try HostSetupResult(data: data, destination: URL(fileURLWithPath: root))
+        return try connectionReport(installed, account: account)
+    }
+    static func connectionReport(_ installed: HostSetupResult, account: IntendedAccount,
+        existingBrowserTrust: (Data, Data, String) throws -> Bool = HostSetupRunner.existingBrowserTrust) throws -> UserInstallReport {
         guard installed.ready else {
             return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: false,
-                message: result["message"] as? String ?? "Amplifier is installed and stopped. Start it normally when you are ready.",
+                message: installed.message ?? "Amplifier is installed and stopped. Start it normally when you are ready.",
                 trust: nil, launcher: nil)
         }
-        guard let home = installed.homeDirectory?.path, let launcher = installed.launcher,
+        guard let root = installed.root, let home = installed.homeDirectory?.path, let launcher = installed.launcher,
               let network = installed.network, let hostname = network.hostname else { throw DER.invalid }
         let origin = network.origin
         if network.retainsLoopbackHTTP {
@@ -109,11 +113,19 @@ public enum OnlineBootstrap {
         let actualFingerprint = MachineTrust.digest(caDER).uppercased().enumerated()
             .map { ($0.offset > 0 && $0.offset % 2 == 0 ? ":" : "") + String($0.element) }.joined()
         guard fingerprint == actualFingerprint else { throw DER.invalid }
-        if try HostSetupRunner.existingBrowserTrust(root: ca, leaf: leaf, hostname: hostname) {
+        if try existingBrowserTrust(ca, leaf, hostname) {
             return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: true,
                 message: "Amplifier is ready with its existing secure connection.", trust: nil, launcher: launcher)
         }
-        let identity = try PackageProcess.readOwned(URL(fileURLWithPath: home).appendingPathComponent("config/consumer-network.json"), limit: 8192)
+        guard let identity = try PackageProcess.readOwnedIfPresent(URL(fileURLWithPath: home).appendingPathComponent("config/consumer-network.json"), limit: 8192) else {
+            // Unified's saved operation kind identifies a retained installation.
+            // Missing fresh identity is still a failure; missing old identity
+            // never authorizes a new import or claims browser readiness.
+            guard installed.kind == .script || installed.kind == .consumer else { throw DER.invalid }
+            return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: false,
+                message: HostSetupError.existingBrowserSetup.localizedDescription,
+                trust: nil, launcher: nil)
+        }
         guard let saved = try JSONSerialization.jsonObject(with: identity) as? [String: Any],
               let installationID = saved["installationId"] as? String,
               saved["stableName"] as? String == "amplifier-\(installationID).local" else { throw DER.invalid }

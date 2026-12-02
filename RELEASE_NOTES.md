@@ -1,3 +1,10 @@
+# Unreleased installer fix
+
+Repairing an older installation no longer reports a certificate error after
+Amplifier has started successfully. When its existing browser connection cannot
+be confirmed, Installer keeps it unchanged and points to the existing app or
+browser shortcut.
+
 # Amplifier for Mac 0.1.12
 
 Complete downloads include setup for Amplifier on this Mac. Setup recognizes
