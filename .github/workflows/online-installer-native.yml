@@ -41,6 +41,11 @@ on:
         description: Exact expected public application source
         required: true
         type: string
+      launch_only:
+        description: Diagnose launch without Continue, an API credential or product qualification
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -82,10 +87,21 @@ jobs:
       - name: Check the bounded online package fixture
         run: python3 -B -m unittest discover -s scripts -p 'test_online_installer_native.py'
       - name: Install the exact signed package and verify trust, browser entry and real model
+        if: ${{ !inputs.launch_only }}
         env:
           CONSUMER_QUALIFICATION_OPENAI_API_KEY: ${{ secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY }}
         run: |
           python3 -B scripts/qualify_online_installer.py \
+            --candidate-run "$CANDIDATE_RUN" --candidate-attempt "$CANDIDATE_ATTEMPT" \
+            --artifact "$CANDIDATE_ARTIFACT" --native-source "$NATIVE_SOURCE" \
+            --bootstrap-source "$BOOTSTRAP_SOURCE" --bootstrap-sha256 "$BOOTSTRAP_SHA256" \
+            --qualification-source "$QUALIFICATION_SOURCE" --state-owner state-owner \
+            --expected-version "$EXPECTED_VERSION" --expected-source "$EXPECTED_SOURCE" \
+            --target darwin-x86_64 --output "$RUNNER_TEMP/online-installer-native"
+      - name: Observe the original package launch without continuing installation
+        if: ${{ inputs.launch_only }}
+        run: |
+          python3 -B scripts/qualify_online_installer.py --launch-only \
             --candidate-run "$CANDIDATE_RUN" --candidate-attempt "$CANDIDATE_ATTEMPT" \
             --artifact "$CANDIDATE_ARTIFACT" --native-source "$NATIVE_SOURCE" \
             --bootstrap-source "$BOOTSTRAP_SOURCE" --bootstrap-sha256 "$BOOTSTRAP_SHA256" \

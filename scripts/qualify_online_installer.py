@@ -7,6 +7,7 @@ as the runner. The canonical installed fixture separately proves a real model.
 No account password, authorization policy or browser credential is changed.
 """
 import argparse
+import ctypes
 import datetime
 import hashlib
 import json
@@ -28,6 +29,153 @@ BUNDLE = 'com.microsoft.amplifier.online-installer'
 INSTALLED = Path('/Library/Application Support/Amplifier Installer')
 EXECUTABLE = INSTALLED / 'Amplifier Installer.app/Contents/MacOS/AmplifierPackageInstaller'
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+
+# This uses the same observer/actor as the normal button reader, but never reads
+# titles, text, buttons or other window contents, and never activates or clicks.
+LAUNCH_OBSERVER = r'''
+function run(argv) {
+  const result = {processes:[]};
+  function code(error) {
+    for (const name of ['errorNumber', 'number']) {
+      const value = error[name];
+      if (typeof value === 'number' && Number.isInteger(value) && Math.abs(value) <= 2147483647) return value;
+    }
+    return null;
+  }
+  try { ObjC.import('ApplicationServices'); result.axTrusted = Boolean($.AXIsProcessTrusted()); }
+  catch (error) { result.axTrustError = code(error); }
+  const se = Application('System Events');
+  try { result.uiElementsEnabled = Boolean(se.UIElementsEnabled()); }
+  catch (error) { result.uiElementsError = code(error); }
+  try {
+    const processes = se.applicationProcesses.whose({bundleIdentifier:argv[0]})();
+    result.matchingProcessCount = processes.length;
+    for (const p of processes.slice(0, 8)) {
+      const item = {};
+      try { item.pid = p.unixId(); }
+      catch (error) { item.pidError = code(error); }
+      try { item.windowCount = p.windows().length; }
+      catch (error) { item.windowError = code(error); }
+      result.processes.push(item);
+    }
+  } catch (error) { result.processQueryError = code(error); }
+  return JSON.stringify(result);
+}
+'''
+
+
+def observer_result(value):
+    """Keep only known booleans, numeric statuses and counts from osascript."""
+    require(isinstance(value, dict), 'The launch observer returned no structured result')
+    result = {}
+    for name in ('axTrusted', 'uiElementsEnabled'):
+        if type(value.get(name)) is bool:
+            result[name] = value[name]
+    for name in ('axTrustError', 'uiElementsError', 'processQueryError'):
+        if name in value:
+            result[name] = diagnostic_number(value[name], nullable=True)
+    if 'matchingProcessCount' in value:
+        result['matchingProcessCount'] = diagnostic_number(value['matchingProcessCount'], minimum=0)
+    rows = value.get('processes', [])
+    require(isinstance(rows, list) and len(rows) <= 8, 'The launch observer exceeded its process bound')
+    result['processes'] = []
+    for row in rows:
+        require(isinstance(row, dict), 'The launch observer returned an invalid process')
+        item = {}
+        for name in ('pid', 'windowCount'):
+            if name in row:
+                item[name] = diagnostic_number(row[name], minimum=1 if name == 'pid' else 0)
+        for name in ('pidError', 'windowError'):
+            if name in row:
+                item[name] = diagnostic_number(row[name], nullable=True)
+        result['processes'].append(item)
+    return result
+
+
+def diagnostic_number(value, *, minimum=-2147483648, nullable=False):
+    require((nullable and value is None) or (type(value) is int and minimum <= value <= 2147483647),
+            'The launch observer returned an invalid numeric status')
+    return value
+
+
+def installer_processes(text):
+    """Filter the numeric ps inventory to this exact installed executable."""
+    rows = []
+    for line in text.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) != 5 or parts[4] != str(EXECUTABLE):
+            continue
+        require(all(p.isascii() and p.isdecimal() for p in parts[:4]),
+                'The installer process identity was not numeric')
+        pid, uid, euid, parent = (int(p) for p in parts[:4])
+        rows.append({'pid': pid, 'uid': uid, 'euid': euid, 'parentPID': parent})
+    require(len(rows) <= 8, 'The installer process inventory exceeded its bound')
+    return rows
+
+
+def installer_role(command):
+    prefix = str(EXECUTABLE) + ' '
+    if not command.startswith(prefix):
+        return 'unrecognized'
+    args = command[len(prefix):].strip().split()
+    if args[:1] in (['install'], ['user-install']) and (len(args) == 1 or
+            (len(args) == 3 and args[1] == '--channel' and args[2] in ('recommended', 'preview', 'experimental'))):
+        return args[0]
+    return 'unrecognized'
+
+
+def native_launch_context(pids):
+    """Read only native session flags and WindowServer counts, never contents."""
+    cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+    security = ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
+    pointer = ctypes.c_void_p
+    cf.CFRelease.argtypes = [pointer]
+    cf.CFArrayGetCount.argtypes = [pointer]; cf.CFArrayGetCount.restype = ctypes.c_long
+    cf.CFArrayGetValueAtIndex.argtypes = [pointer, ctypes.c_long]; cf.CFArrayGetValueAtIndex.restype = pointer
+    cf.CFDictionaryGetValue.argtypes = [pointer, pointer]; cf.CFDictionaryGetValue.restype = pointer
+    cf.CFStringCreateWithCString.argtypes = [pointer, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = pointer
+    cf.CFNumberGetValue.argtypes = [pointer, ctypes.c_int, pointer]; cf.CFNumberGetValue.restype = ctypes.c_bool
+    cf.CFBooleanGetValue.argtypes = [pointer]; cf.CFBooleanGetValue.restype = ctypes.c_bool
+    cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    cg.CGWindowListCopyWindowInfo.restype = pointer
+    cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+    security.SessionGetInfo.argtypes = [ctypes.c_uint32, pointer, pointer]
+    security.SessionGetInfo.restype = ctypes.c_int32
+    session, attributes = ctypes.c_uint32(), ctypes.c_uint32()
+    status = security.SessionGetInfo(0xffffffff, ctypes.byref(session), ctypes.byref(attributes))
+    result = {'sessionInfoStatus': int(status), 'windowCounts': [],
+              'screenCapturePreflightAllowed': bool(cg.CGPreflightScreenCaptureAccess())}
+    if status == 0:
+        result['observerSession'] = {'id': session.value, 'hasGraphicAccess': bool(attributes.value & 0x10),
+                                    'hasTTY': bool(attributes.value & 0x20), 'isRemote': bool(attributes.value & 0x1000)}
+    windows = cg.CGWindowListCopyWindowInfo(0, 0)
+    if not windows:
+        result['windowListAvailable'] = False
+        return result
+    keys = []
+    try:
+        keys = [cf.CFStringCreateWithCString(None, name, 0x08000100)
+                for name in (b'kCGWindowOwnerPID', b'kCGWindowIsOnscreen')]
+        require(all(keys), 'Native window property keys were unavailable')
+        count = cf.CFArrayGetCount(windows)
+        result.update(windowListAvailable=True, windowListTruncated=count > 8192)
+        counts = {pid: {'pid': pid, 'total': 0, 'onScreen': 0} for pid in pids}
+        for index in range(min(count, 8192)):
+            row = cf.CFArrayGetValueAtIndex(windows, index)
+            owner = cf.CFDictionaryGetValue(row, keys[0]); number = ctypes.c_longlong()
+            if not owner or not cf.CFNumberGetValue(owner, 4, ctypes.byref(number)) or number.value not in counts:
+                continue
+            counts[number.value]['total'] += 1
+            visible = cf.CFDictionaryGetValue(row, keys[1])
+            counts[number.value]['onScreen'] += int(bool(visible and cf.CFBooleanGetValue(visible)))
+        result['windowCounts'] = list(counts.values())
+    finally:
+        for key in keys:
+            if key: cf.CFRelease(key)
+        cf.CFRelease(windows)
+    return result
 
 
 class Refusal(ValueError):
@@ -117,6 +265,8 @@ class Journey:
         self.report = {'schemaVersion': 1, 'ok': False, 'target': args.target,
             'physicalHardware': False, 'adminApproval': 'hosted preauthorized sudo',
             'administratorPasswordUITested': False, 'browserAuthenticated': False,
+            'mode': 'launch-only' if args.launch_only else 'qualification',
+            'productQualified': False,
             'startedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
     def run(self, command, *, input=None, timeout=60, check=True):
@@ -156,6 +306,72 @@ class Journey:
             time.sleep(1)
         raise TimeoutError('The original Installer operation has not reached its expected confirmation')
 
+    def launch_snapshot(self, deadline):
+        def run(command, **kwargs):
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, 'The bounded launch observation ended')
+            kwargs['timeout'] = min(kwargs.pop('timeout', 5), remaining)
+            return self.run(command, **kwargs)
+        snapshot = {'currentUID': os.getuid(), 'effectiveUID': os.geteuid(),
+                    'consoleUID': Path('/dev/console').stat().st_uid,
+                    'targetBootstrapObserved': False, 'probeStage': 'process-inventory'}
+        # Preserve earlier observations even if a later native probe is refused.
+        self.report.setdefault('launchDiagnostics', []).append(snapshot)
+        inventory = run(['/bin/ps', '-Aww', '-o', 'pid=,ruid=,uid=,ppid=,comm='])
+        rows = installer_processes(inventory.stdout)
+        snapshot['installerProcesses'] = rows
+        snapshot['probeStage'] = 'process-roles'
+        for row in rows:
+            role = run(['/bin/ps', '-ww', '-p', str(row['pid']), '-o', 'command='], check=False)
+            row['role'] = installer_role(role.stdout.strip()) if role.returncode == 0 else 'exited'
+            try:
+                row['posixSessionID'] = os.getsid(row['pid'])
+            except OSError as error:
+                row['sessionError'] = error.errno
+        snapshot['probeStage'] = 'observer-bootstrap'
+        # No print-domain/service dictionary: it can contain environment values.
+        manager_uid = run(['/bin/launchctl', 'manageruid'], check=False)
+        manager_name = run(['/bin/launchctl', 'managername'], check=False)
+        uid_text, name = manager_uid.stdout.strip(), manager_name.stdout.strip()
+        snapshot['observerBootstrap'] = {'uidStatus': manager_uid.returncode, 'nameStatus': manager_name.returncode,
+            'uid': int(uid_text) if uid_text.isascii() and uid_text.isdecimal() else None,
+            'name': name if name in ('Aqua', 'System', 'Background', 'LoginWindow') else 'other'}
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'The bounded launch observation ended')
+        domain = subprocess.run(['/bin/launchctl', 'print', 'gui/' + str(os.getuid())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=min(5, remaining))
+        snapshot['guiDomainQueryStatus'] = domain.returncode
+        snapshot['probeStage'] = 'accessibility-observer'
+        probe = run(['/usr/bin/osascript', '-l', 'JavaScript', '-', BUNDLE],
+            input=LAUNCH_OBSERVER, timeout=20, check=False)
+        snapshot['observerExitCode'] = probe.returncode
+        if probe.returncode == 0:
+            snapshot['observer'] = observer_result(json.loads(probe.stdout))
+        snapshot['probeStage'] = 'native-session-and-window-server'
+        snapshot['native'] = native_launch_context([row['pid'] for row in rows])
+        snapshot['probeStage'] = 'complete'
+        return snapshot
+
+    def diagnose_launch(self):
+        # Same original 90-second bound; no secret, button reader or input path.
+        self.phase = 'native-launch-diagnostic'
+        started = time.monotonic()
+        for after in (1, 30, 80):
+            while time.monotonic() - started < after and self.installer.poll() is None:
+                time.sleep(max(0, min(1, after - (time.monotonic() - started))))
+            snapshot = self.launch_snapshot(started + 90)
+            snapshot['elapsedSeconds'] = round(time.monotonic() - started, 3)
+            snapshot['installerExitCode'] = self.installer.poll()
+            if snapshot['installerExitCode'] is not None or any(
+                    row.get('windowCount', 0) > 0 for row in snapshot.get('observer', {}).get('processes', [])):
+                break
+        self.report['diagnosticCompleted'] = True
+        self.report['diagnosticLimits'] = [
+            'No Continue, model, browser or installed-service check was attempted.',
+            'Process POSIX session IDs and observer GUI context do not prove a target bootstrap namespace.',
+            'WindowServer visibility can be restricted; its screen-capture preflight is reported without prompting.',
+            'The original hosted guest lifecycle owns remaining package processes and files.']
+
     def state(self, operation, **extra):
         request = {'schemaVersion': 1, 'operation': operation, 'case': 'online-fresh',
             'privateDirectory': str(self.private), 'installationRoot': str(self.root),
@@ -189,9 +405,10 @@ class Journey:
             Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist',
             Path.home() / '.amplifier-unified', Path.home() / '.amplifier']),
             'This runner already contains an installation; keep it unchanged')
-        require(CHROME.is_file(), 'This runner lacks the existing Chrome browser')
+        if not a.launch_only:
+            require(CHROME.is_file(), 'This runner lacks the existing Chrome browser')
         common.preflight_state_owner(a.state_owner, a.qualification_source, self.run)
-        require(bool(key), 'The scoped configured API key is missing')
+        require(a.launch_only or bool(key), 'The scoped configured API key is missing')
         self.run(['sudo', '-n', 'true'])
         package_owner = common.module(Path(__file__).with_name('package-online-installer.py'))
         handoff = package_owner.shared_module(a.state_owner, a.qualification_source, 'consumer_release_handoff')
@@ -212,6 +429,9 @@ class Journey:
         self.installer = subprocess.Popen(['sudo', '-n', '/usr/sbin/installer', '-pkg', str(package), '-target', '/'],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.installation_started = True
+        if a.launch_only:
+            self.diagnose_launch()
+            return
         view = self.wait_button('Continue', title='Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name, seconds=90)
         self.window('click', 'Continue', view['pid'], 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name)
         self.phase = 'native-package-ready'
@@ -286,6 +506,7 @@ class Journey:
         self.report['cleanup'] = cleanup
         self.report['ok'] = (self.report['ok'] and not live and cleanup['privateConnectionRemoved']
                              and cleanup['serviceRemoved'] and cleanup['trustRemoved'])
+        self.report['productQualified'] = self.report['ok']
         self.report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         (self.output / 'result.json').write_text(json.dumps(self.report, indent=2) + '\n')
 
@@ -305,8 +526,10 @@ def main():
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--state-owner', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--launch-only', action='store_true',
+                        help='Observe package launch only; never Continue or read an API credential')
     args = parser.parse_args()
-    key = os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', '')
+    key = '' if args.launch_only else os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', '')
     journey = Journey(args)
     try:
         journey.execute(key)
@@ -318,8 +541,10 @@ def main():
         del key
         journey.finish()
     # Only finite status reaches logs. No helper stdout or raw system logs.
-    print(json.dumps({'ok': journey.report['ok'], 'failure': journey.report.get('failure')}))
-    return 0 if journey.report['ok'] else 1
+    print(json.dumps({'ok': journey.report['ok'], 'diagnosticCompleted': journey.report.get('diagnosticCompleted', False),
+                      'failure': journey.report.get('failure')}))
+    return 0 if journey.report['ok'] or (args.launch_only and journey.report.get('diagnosticCompleted')
+                                        and not journey.report.get('failure')) else 1
 
 
 def cleanup_private(output):

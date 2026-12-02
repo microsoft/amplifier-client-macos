@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import qualify_online_installer as fixture
@@ -197,6 +199,153 @@ class PrivateCleanupTests(unittest.TestCase):
                 self.assertTrue(path.exists()); alias.unlink()
                 fixture.cleanup_private(output)
                 self.assertFalse(path.exists())
+
+
+class LaunchDiagnosticTests(unittest.TestCase):
+    def test_process_inventory_and_role_emit_only_exact_owned_identity(self):
+        executable = str(fixture.EXECUTABLE)
+        rows = fixture.installer_processes('\n'.join([
+            '123 0 0 12 ' + executable,
+            '124 501 501 123 ' + executable,
+            '125 501 501 1 /another/AmplifierPackageInstaller',
+            '126 501 501 1 /unrelated/private path']))
+        self.assertEqual(rows, [{'pid': 123, 'uid': 0, 'euid': 0, 'parentPID': 12},
+                                {'pid': 124, 'uid': 501, 'euid': 501, 'parentPID': 123}])
+        self.assertEqual(fixture.installer_role(executable + ' install'), 'install')
+        self.assertEqual(fixture.installer_role(executable + ' user-install --channel preview'), 'user-install')
+        for command in ['different user-install', executable + ' user-install PRIVATE-VALUE',
+                        executable + ' user-install --channel PRIVATE-VALUE']:
+            self.assertEqual(fixture.installer_role(command), 'unrecognized')
+        with self.assertRaises(ValueError):
+            fixture.installer_processes('\n'.join('123 501 501 12 ' + executable for _ in range(9)))
+
+    def test_observer_projection_keeps_numeric_errors_and_drops_unknown_contents(self):
+        value = {'axTrusted': False, 'uiElementsError': -1743, 'matchingProcessCount': 1,
+                 'rawOutput': 'PRIVATE-VALUE', 'processes': [{'pid': 123, 'windowError': -25211,
+                    'windowTitle': 'PRIVATE-VALUE'}]}
+        result = fixture.observer_result(value)
+        self.assertEqual(result, {'axTrusted': False, 'uiElementsError': -1743,
+            'matchingProcessCount': 1, 'processes': [{'pid': 123, 'windowError': -25211}]})
+        self.assertNotIn('PRIVATE-VALUE', json.dumps(result))
+        for invalid in [{'processQueryError': 'PRIVATE-VALUE'}, {'processes': [{'pid': True}]},
+                        {'processes': [{}] * 9}, {'processes': [{'windowCount': -1}]}]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                fixture.observer_result(invalid)
+
+    def test_same_observer_reads_counts_and_error_codes_without_input_or_contents(self):
+        script = r'''
+const input = JSON.parse(process.argv[1]);
+const ObjC = {import:()=>{}};
+const $ = {AXIsProcessTrusted:()=>false};
+function Application(name) {
+  if (name !== 'System Events') throw Error('Wrong observer');
+  return {UIElementsEnabled:()=>false, applicationProcesses:{whose:()=>()=>[
+    {unixId:()=>123, windows:()=>{
+      if (input.error) throw {errorNumber:-1743, message:'PRIVATE-VALUE'};
+      return [{name:()=>{throw Error('Window contents read');}}];
+    }}]}};
+}
+''' + fixture.LAUNCH_OBSERVER + '\nconsole.log(run(["' + fixture.BUNDLE + '"]));'
+        for error in (False, True):
+            output = subprocess.run([shutil.which('node'), '-e', script, json.dumps({'error': error})],
+                capture_output=True, text=True, check=True, timeout=10)
+            result = fixture.observer_result(json.loads(output.stdout))
+            self.assertEqual(result['processes'], [{'pid': 123, 'windowError': -1743}]
+                             if error else [{'pid': 123, 'windowCount': 1}])
+            self.assertFalse(result['axTrusted'])
+            self.assertNotIn('PRIVATE-VALUE', output.stdout)
+
+    def test_launch_only_stops_before_every_confirmation_and_installed_effect(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            journey = fixture.Journey.__new__(fixture.Journey)
+            journey.args = SimpleNamespace(launch_only=True, target='darwin-x86_64',
+                state_owner=root / 'state', qualification_source='a' * 40,
+                candidate_run=123, candidate_attempt=1, native_source='b' * 40)
+            journey.root = root / 'app'; journey.output = root / 'evidence'
+            journey.report = {}; journey.installer = None
+            handoff = SimpleNamespace(Github=lambda: SimpleNamespace(artifact=lambda *a, **k: {}))
+            package_owner = SimpleNamespace(shared_module=lambda *a: handoff)
+            package = root / 'original.pkg'
+            with (patch.object(fixture.common, 'hosted_guard'),
+                  patch.object(fixture.common, 'preflight_state_owner'),
+                  patch.object(fixture.common, 'module', return_value=package_owner),
+                  patch.object(fixture, 'check_candidate', return_value=({'asset': {}}, package)),
+                  patch.object(fixture.platform, 'machine', return_value='x86_64'),
+                  patch.object(Path, 'home', return_value=root),
+                  patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=501)),
+                  patch.object(fixture.os.path, 'lexists', return_value=False),
+                  patch.object(fixture.subprocess, 'Popen') as process,
+                  patch.object(journey, 'run'), patch.object(journey, 'diagnose_launch') as diagnostic,
+                  patch.object(journey, 'wait_button') as wait, patch.object(journey, 'window') as window,
+                  patch.object(journey, 'state') as state):
+                journey.execute('')
+            diagnostic.assert_called_once_with()
+            wait.assert_not_called(); window.assert_not_called(); state.assert_not_called()
+            self.assertEqual(process.call_args.args[0][:4], ['sudo', '-n', '/usr/sbin/installer', '-pkg'])
+
+    def test_launch_only_main_never_reads_api_secret_or_claims_product_pass(self):
+        args = ['qualify_online_installer.py', '--launch-only', '--candidate-run', '1',
+                '--candidate-attempt', '1', '--artifact', '1', '--state-owner', '/fixture', '--output', '/fixture',
+                '--native-source', 'a', '--bootstrap-source', 'b', '--bootstrap-sha256', 'c',
+                '--qualification-source', 'd', '--expected-version', '1', '--expected-source', 'e',
+                '--target', 'darwin-x86_64']
+        journey = SimpleNamespace(execute=lambda key: self.assertEqual(key, ''), finish=lambda: None,
+                                  report={'ok': False, 'diagnosticCompleted': True})
+        with (patch.object(fixture.sys, 'argv', args), patch.object(fixture, 'Journey', return_value=journey),
+              patch.object(fixture.os.environ, 'pop', side_effect=AssertionError('API secret read')),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(fixture.main(), 0)
+        self.assertEqual(json.loads(output.getvalue()), {'ok': False, 'diagnosticCompleted': True, 'failure': None})
+
+    def test_later_native_probe_failure_keeps_earlier_identity_and_observer_status(self):
+        journey = fixture.Journey.__new__(fixture.Journey); journey.report = {}
+        def run(command, **kwargs):
+            if command[0] == '/bin/ps':
+                text = '123 501 501 12 ' + str(fixture.EXECUTABLE) if '-Aww' in command else str(fixture.EXECUTABLE) + ' user-install'
+            elif command[0] == '/bin/launchctl':
+                text = '501' if command[1] == 'manageruid' else 'Aqua'
+            else:
+                text = json.dumps({'axTrusted': False, 'processQueryError': -1743})
+            return SimpleNamespace(stdout=text, returncode=0)
+        with (patch.object(journey, 'run', side_effect=run),
+              patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=501)),
+              patch.object(fixture.os, 'getsid', return_value=500),
+              patch.object(fixture.subprocess, 'run', return_value=SimpleNamespace(returncode=0)),
+              patch.object(fixture, 'native_launch_context', side_effect=OSError(1, 'PRIVATE-VALUE')),
+              self.assertRaises(OSError)):
+            journey.launch_snapshot(fixture.time.monotonic() + 90)
+        result = journey.report['launchDiagnostics'][0]
+        self.assertEqual(result['probeStage'], 'native-session-and-window-server')
+        self.assertEqual(result['installerProcesses'][0]['role'], 'user-install')
+        self.assertEqual(result['observer']['processQueryError'], -1743)
+        self.assertNotIn('PRIVATE-VALUE', json.dumps(journey.report))
+
+    def test_launch_diagnostic_has_three_passive_observations_with_original_time_bound(self):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.report = {'ok': False}; journey.installer = SimpleNamespace(poll=lambda: None)
+        clock = [0.0]; deadlines = []; moments = []
+        def snapshot(deadline):
+            deadlines.append(deadline); moments.append(clock[0])
+            return {'observer': {'processes': [{'pid': 123, 'windowCount': 0}]}}
+        with (patch.object(fixture.time, 'monotonic', side_effect=lambda: clock[0]),
+              patch.object(fixture.time, 'sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+              patch.object(journey, 'launch_snapshot', side_effect=snapshot),
+              patch.object(journey, 'window') as window):
+            journey.diagnose_launch()
+        self.assertEqual(deadlines, [90, 90, 90]); self.assertEqual(moments, [1, 30, 80])
+        self.assertTrue(journey.report['diagnosticCompleted']); self.assertFalse(journey.report['ok'])
+        window.assert_not_called()
+
+    def test_workflow_separates_keyed_qualification_from_unkeyed_diagnostic(self):
+        text = (Path(__file__).parents[1] / '.github/workflows/online-installer-native.yml').read_text()
+        full = text.split('- name: Install the exact signed package', 1)[1].split('- name:', 1)[0]
+        diagnostic = text.split('- name: Observe the original package launch', 1)[1].split('- name:', 1)[0]
+        self.assertIn('if: ${{ !inputs.launch_only }}', full)
+        self.assertIn('secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY', full)
+        self.assertIn('if: ${{ inputs.launch_only }}', diagnostic)
+        self.assertIn('--launch-only', diagnostic)
+        self.assertNotIn('secrets.', diagnostic)
 
 
 if __name__ == '__main__':
