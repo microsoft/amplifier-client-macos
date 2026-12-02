@@ -12,6 +12,11 @@ into the main bundle, with its generated `CFBundleIconName` / `CFBundleIconFile`
 declarations merged before signing. No runtime download or replacement artwork
 is used. Temporary icon sets are removed after compilation.
 
+The online Installer helper uses this same unchanged icon and catalog compiler
+before signing. Its staged app declares `CFBundleIconFile` and carries the ICNS;
+the final helper also carries the compiled app icon catalog. Apple Installer
+itself remains the system application that presents the package installation.
+
 Acceptance includes a fresh delivered notification and the updater dialog from
 the packaged app; resolving an icon by its file path does not verify those system
 surfaces.
