@@ -23,7 +23,11 @@ import ClientCore
         let replacement = try WorkspaceDestination(service: replaced)
         XCTAssertNotEqual(WorkspaceWindow.profileIdentifier(target), WorkspaceWindow.profileIdentifier(replacement))
         XCTAssertNotEqual(first.webView, second.webView)
-        XCTAssertNil(first.webView.configuration.userContentController.userScripts.first)
+        let scripts = first.webView.configuration.userContentController.userScripts
+        XCTAssertEqual(scripts.count, 2)
+        XCTAssertTrue(scripts.allSatisfy(\.isForMainFrameOnly))
+        XCTAssertFalse(first.chromeIntegrated)
+        XCTAssertFalse(first.window!.styleMask.contains(.fullSizeContentView))
     }
     func testConnectionRemovalRetiresPageWithoutRetargetingIt() throws {
         _ = NSApplication.shared
@@ -44,22 +48,28 @@ import ClientCore
         defer { controller.close() }
         let services = [remote, first, installed, actionName]
         controller.update(services)
-        let controls = try XCTUnwrap(controller.window?.contentView?.subviews.compactMap { $0 as? NSStackView }.first)
-        let menu = try XCTUnwrap(controls.views.compactMap { $0 as? NSPopUpButton }.first)
+        let menu = controller.computerMenu
+        XCTAssertFalse(controller.window!.contentView!.subviews.contains { $0 is NSStackView })
 
-        XCTAssertEqual(menu.itemArray.compactMap { $0.representedObject as? String }, services.map(\.id))
+        XCTAssertEqual(menu.items.compactMap { $0.representedObject as? String }, services.map(\.id))
         XCTAssertEqual(menu.numberOfItems, services.count + 2)
         XCTAssertEqual(menu.item(at: 1)?.title, "This Mac — " + first.address)
         XCTAssertEqual(menu.item(at: 2)?.title, "This Mac — " + installed.address)
-        XCTAssertEqual(menu.selectedItem?.representedObject as? String, installed.id)
-        XCTAssertEqual(menu.selectedItem?.title, "This Mac — " + installed.address)
-        XCTAssertNil(menu.lastItem?.representedObject)
-        XCTAssertEqual(menu.lastItem?.title, "Manage Computers…")
+        XCTAssertEqual(menu.items.first(where: { $0.state == .on })?.representedObject as? String, installed.id)
+        XCTAssertEqual(menu.items.first(where: { $0.state == .on })?.title, "This Mac — " + installed.address)
+        XCTAssertNil(menu.items.last?.representedObject)
+        XCTAssertEqual(menu.items.last?.title, "Manage Computers…")
 
         controller.update([installed, actionName, remote, first])
-        XCTAssertEqual(menu.selectedItem?.representedObject as? String, installed.id)
-        XCTAssertEqual(menu.indexOfSelectedItem, 0)
+        XCTAssertEqual(menu.items.first(where: { $0.state == .on })?.representedObject as? String, installed.id)
+        XCTAssertEqual(menu.items.firstIndex(where: { $0.state == .on }), 0)
         XCTAssertEqual(controller.destination.serviceID, installed.id)
+        menu.performActionForItem(at: 2)
+        XCTAssertEqual(controller.destination.serviceID, remote.id)
+        var managed = false; controller.onManage = { managed = true }
+        menu.performActionForItem(at: menu.numberOfItems - 1)
+        XCTAssertTrue(managed)
+        XCTAssertEqual(controller.destination.serviceID, remote.id)
     }
     func testSwitchKeepsEachComputersDraftInTheSameWindow() async throws {
         _ = NSApplication.shared

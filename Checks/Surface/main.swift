@@ -633,8 +633,16 @@ MainActor.assumeIsolated {
     let addressField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Amplifier address" }!
     let nameField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Service name" }!
     precondition(servicePicker.numberOfItems == 2 && !addressField.isEnabled)
+    let makeDefault = serviceButtons.first { $0.accessibilityLabel() == "Make this computer the default" }!
+    precondition(catalog.preferredID == lab.id && !makeDefault.isEnabled)
     servicePicker.selectItem(at: 0); NSApp.sendAction(servicePicker.action!, to: servicePicker.target, from: servicePicker)
-    precondition(catalog.preferredID == office.id && addressField.stringValue == office.address)
+    precondition(catalog.preferredID == lab.id && addressField.stringValue == office.address && makeDefault.isEnabled,
+                 "Inspecting another computer must not change the default destination")
+    refreshServices()
+    precondition(catalog.preferredID == lab.id && servicePicker.indexOfSelectedItem == 0,
+                 "A status refresh preserves the management selection independently of the default")
+    makeDefault.performClick(nil)
+    precondition(catalog.preferredID == office.id && !makeDefault.isEnabled && makeDefault.title == "Default")
     let servicePause = serviceButtons.first { $0.title == "Disconnect" }!
     servicePause.performClick(nil)
     precondition(changedIDs == [office.id] && catalog.services[0].paused && !catalog.services[1].paused)
@@ -643,7 +651,7 @@ MainActor.assumeIsolated {
     addressField.stringValue = "https://third.example"; nameField.stringValue = "Third service"
     refreshServices()
     precondition(addressField.stringValue == "https://third.example" && nameField.stringValue == "Third service" && addressField.isEnabled)
-    precondition(!servicePause.isEnabled && !serviceButtons.first { $0.title == "Forget…" }!.isEnabled)
+    precondition(!servicePause.isEnabled && !serviceButtons.first { $0.title == "Forget…" }!.isEnabled && !makeDefault.isEnabled)
     serviceButtons.first { $0.title == "Use an access token…" }!.performClick(nil)
     serviceButtons.first { $0.title == "Connect" }!.performClick(nil)
     precondition(catalog.services.count == 3 && servicePicker.indexOfSelectedItem == 2 && !addressField.isEnabled)

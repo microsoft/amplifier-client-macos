@@ -14,6 +14,7 @@ enum ConnectionAction { case pause, resume, forget }
     private let loginSettings = NSButton(title: "Review in System Settings…", target: nil, action: nil)
     private let defaults: UserDefaults
     private let servicePicker = NSPopUpButton()
+    private let defaultButton = NSButton(title: "Make Default", target: nil, action: nil)
     private let addServiceButton = NSButton(title: "Add…", target: nil, action: nil)
     private let serviceName = NSTextField(string: "")
     private let renameButton = NSButton(title: "Rename", target: nil, action: nil)
@@ -179,11 +180,15 @@ enum ConnectionAction { case pause, resume, forget }
             let local = NSButton(title: "Use This Mac…", target: self, action: #selector(openLocalComputer))
             local.frame = NSRect(x: 340, y: 430, width: 152, height: 28); connection.addSubview(local)
         }
-        connection.addSubview(label("See activity from all your services. Select one to manage it or make it your default for new chats.", y: 398, secondary: true))
-        servicePicker.frame = NSRect(x: 0, y: 362, width: 390, height: 28)
+        connection.addSubview(label("Choose a computer to manage. Make Default chooses the starting computer.", y: 398, secondary: true))
+        servicePicker.frame = NSRect(x: 0, y: 362, width: 260, height: 28)
         servicePicker.target = self; servicePicker.action = #selector(chooseService)
         servicePicker.setAccessibilityLabel("Registered service")
         connection.addSubview(servicePicker)
+        defaultButton.frame = NSRect(x: 268, y: 362, width: 124, height: 28)
+        defaultButton.bezelStyle = .rounded; defaultButton.target = self; defaultButton.action = #selector(makeDefault)
+        defaultButton.setAccessibilityLabel("Make this computer the default")
+        connection.addSubview(defaultButton)
         addServiceButton.frame = NSRect(x: 400, y: 362, width: 92, height: 28)
         addServiceButton.bezelStyle = .rounded; addServiceButton.target = self; addServiceButton.action = #selector(addService)
         connection.addSubview(addServiceButton)
@@ -265,7 +270,7 @@ enum ConnectionAction { case pause, resume, forget }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {
         if let catalogError {
             result.stringValue = catalogError; result.textColor = .systemRed
-            [servicePicker, addServiceButton, pairingButton, manualButton, renameButton, pauseButton, forgetButton].forEach { $0.isEnabled = false }
+            [servicePicker, defaultButton, addServiceButton, pairingButton, manualButton, renameButton, pauseButton, forgetButton].forEach { $0.isEnabled = false }
             manualControls.forEach { ($0 as? NSControl)?.isEnabled = false }
             return
         }
@@ -297,7 +302,10 @@ enum ConnectionAction { case pause, resume, forget }
     @objc private func chooseService() {
         guard services.indices.contains(servicePicker.indexOfSelectedItem), pairingTask == nil else { return }
         let record = services[servicePicker.indexOfSelectedItem]
-        selectRecord(record)
+        selectRecord(record); result.stringValue = ""
+    }
+    @objc private func makeDefault() {
+        guard pairingTask == nil, let record = editedService, record.id != displayedPreferredID else { return }
         do { try selectService?(record.id); result.stringValue = "" }
         catch { result.textColor = .systemRed; result.stringValue = error.localizedDescription }
     }
@@ -420,6 +428,8 @@ enum ConnectionAction { case pause, resume, forget }
         let available = connectionAction != nil && record != nil && !busy
         pauseButton.title = record?.paused == true ? "Resume" : "Disconnect"
         pauseButton.isEnabled = available; forgetButton.isEnabled = available
+        defaultButton.title = record?.id == displayedPreferredID && record != nil ? "Default" : "Make Default"
+        defaultButton.isEnabled = !busy && record != nil && selectService != nil && record?.id != displayedPreferredID
         address.isEnabled = !busy && record == nil
         servicePicker.isEnabled = !busy && !services.isEmpty; addServiceButton.isEnabled = !busy
         serviceName.isEnabled = !busy; renameButton.isEnabled = !busy && record != nil && renameService != nil

@@ -27,6 +27,10 @@ import ClientCore
         windows.first { $0.window?.isKeyWindow == true } ?? windows.last { $0.window?.isVisible == true }
     }
     public func openBrowser() { front?.openBrowser(nil) }
+    public func showComputers() {
+        guard let front else { manageConnections?(); return }
+        front.showComputers(anchor: WorkspaceChromeRect(x: 12, y: 0, width: 1, height: 1))
+    }
     public func newWindow() {
         guard let front, let service = services.first(where: { front.destination.matches($0) }) else {
             manageConnections?(); return
@@ -37,10 +41,6 @@ import ClientCore
         let controller = WorkspaceWindow(destination: destination, configuration: configuration)
         controller.onClose = { [weak self, weak controller] in
             guard let controller else { return }; self?.windows.removeAll { $0 === controller }
-        }
-        controller.onNew = { [weak self, weak controller] in
-            guard let self, let controller, let service = self.services.first(where: { controller.destination.matches($0) }) else { return }
-            self.open(service, newWindow: true)
         }
         controller.onManage = { [weak self] in self?.manageConnections?() }
         controller.onPopup = { [weak self] target, configuration, url in
@@ -59,14 +59,14 @@ import ClientCore
     var destination: WorkspaceDestination { active.destination }
     var webView: WKWebView { active.webView }
     var retired: Bool { active.retired }
-    private let computer = NSPopUpButton()
+    let computerMenu = NSMenu(title: "Computers")
+    private let dragView = WorkspaceDragView()
+    private(set) var chromeIntegrated = false
     private let notice = NSTextField(wrappingLabelWithString: "")
-    private let browser = NSButton(title: "Open in Browser", target: nil, action: nil)
     private var registrations: [RegisteredService] = []
     private var hasRegistrations = false
     private var webConstraints: [NSLayoutConstraint] = []
     var onClose: (() -> Void)?
-    var onNew: (() -> Void)?
     var onManage: (() -> Void)?
     var onPopup: ((WorkspaceDestination, WKWebViewConfiguration, URL) -> WKWebView?)?
 
@@ -83,23 +83,13 @@ import ClientCore
         super.init(window: window); active.owner = self; pages[destination.profileKey] = active
         window.title = "Amplifier — " + destination.title; window.minSize = NSSize(width: 620, height: 440)
         window.isReleasedWhenClosed = false; window.delegate = self; window.center(); window.tabbingMode = .disallowed
-        computer.target = self; computer.action = #selector(selectComputer); computer.setAccessibilityLabel("Computer")
-        browser.target = self; browser.action = #selector(openBrowser(_:))
-        let new = NSButton(title: "New Window", target: self, action: #selector(newWindow))
-        let back = NSButton(image: NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")!, target: self, action: #selector(goBack))
-        let forward = NSButton(image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Forward")!, target: self, action: #selector(goForward))
-        let reload = NSButton(image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Reload")!, target: self, action: #selector(reloadPage(_:)))
-        let spacer = NSView(); spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let controls = NSStackView(views: [back, forward, reload, computer, spacer, new, browser])
-        controls.orientation = .horizontal; controls.spacing = 8
-        controls.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        computerMenu.autoenablesItems = false
         notice.textColor = .secondaryLabelColor; notice.isHidden = true; notice.setAccessibilityIdentifier("workspaceNotice")
         let content = NSView(); window.contentView = content
-        for view in [controls, notice] { view.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(view) }
+        notice.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(notice)
         NSLayoutConstraint.activate([
-            controls.topAnchor.constraint(equalTo: content.topAnchor), controls.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            controls.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            notice.topAnchor.constraint(equalTo: controls.bottomAnchor), notice.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            notice.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            notice.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             notice.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12)
         ])
         attachPage()
@@ -114,54 +104,111 @@ import ClientCore
         guard !hasRegistrations || registrations != services else { return }
         registrations = services; hasRegistrations = true
         for page in pages.values { page.validate(services.first { $0.id == page.destination.serviceID }) }
-        computer.removeAllItems()
+        computerMenu.removeAllItems()
         let names = Dictionary(grouping: services, by: \.displayName)
         for service in services {
             let title = names[service.displayName]!.count > 1
                 ? service.displayName + " — " + service.address : service.displayName
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            item.representedObject = service.id; item.isEnabled = !service.paused
-            // NSPopUpButton.addItem(withTitle:) removes an earlier equal title.
-            // A label is not a registration identity, including the action below.
-            computer.menu?.addItem(item)
+            let item = NSMenuItem(title: title, action: #selector(selectComputer(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = service.id; item.isEnabled = !service.paused
+            // Labels never stand in for registration identity.
+            computerMenu.addItem(item)
         }
-        computer.menu?.addItem(.separator())
-        computer.menu?.addItem(NSMenuItem(title: "Manage Computers…", action: nil, keyEquivalent: ""))
+        computerMenu.addItem(.separator())
+        let manage = NSMenuItem(title: "Manage Computers…", action: #selector(manageComputers(_:)), keyEquivalent: "")
+        manage.target = self; computerMenu.addItem(manage)
         refresh()
     }
     func select(_ service: RegisteredService) {
         guard registrations.contains(service), let target = try? WorkspaceDestination(service: service) else { return }
         if target.profileKey == destination.profileKey { refresh(); return }
         let previous = active
+        previous.chrome.deactivate(); fallbackChrome()
         if let saved = pages[target.profileKey], !saved.retired { active = saved }
         else {
             active = WorkspacePage(destination: target); active.owner = self
             pages[target.profileKey] = active; active.webView.load(URLRequest(url: target.url))
         }
         NSLayoutConstraint.deactivate(webConstraints); previous.webView.removeFromSuperview()
-        attachPage(); refresh(); window?.makeFirstResponder(webView)
+        attachPage(); refresh(); active.chrome.activate(); window?.makeFirstResponder(webView)
     }
     private func attachPage() {
         guard let content = window?.contentView else { return }
-        webView.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(webView)
-        webConstraints = [webView.topAnchor.constraint(equalTo: notice.bottomAnchor, constant: 4),
+        webView.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(webView, positioned: .below, relativeTo: notice)
+        webConstraints = [webView.topAnchor.constraint(equalTo: content.topAnchor),
             webView.leadingAnchor.constraint(equalTo: content.leadingAnchor), webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
         NSLayoutConstraint.activate(webConstraints)
+        dragView.removeFromSuperview(); dragView.frame = content.bounds
+        dragView.autoresizingMask = [.width, .height]; content.addSubview(dragView)
+        content.layoutSubtreeIfNeeded()
     }
     func accepts(_ page: WorkspacePage) -> Bool { page === active && !page.retired }
     func refresh() {
         window?.title = "Amplifier — " + destination.title
-        computer.select(computer.itemArray.first { $0.representedObject as? String == destination.serviceID })
-        browser.isEnabled = !active.retired; webView.isHidden = active.retired
+        for item in computerMenu.items { item.state = item.representedObject as? String == destination.serviceID ? .on : .off }
+        webView.isHidden = active.retired
         notice.stringValue = active.status; notice.isHidden = active.status.isEmpty
+        if active.retired || !active.status.isEmpty { fallbackChrome() }
     }
-    @objc private func selectComputer() {
-        if let id = computer.selectedItem?.representedObject as? String,
-           let service = registrations.first(where: { $0.id == id }) { select(service) }
-        else { refresh(); onManage?() }
+    @objc private func selectComputer(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let service = registrations.first(where: { $0.id == id }) else { return }
+        select(service)
     }
-    @objc private func newWindow() { onNew?() }
+    @objc func manageComputers(_ sender: Any?) { onManage?() }
+    func showComputers(anchor: WorkspaceChromeRect) {
+        guard let window, window.isKeyWindow, !active.retired else { return }
+        let scale = webView.pageZoom
+        let point = NSPoint(x: anchor.x * scale, y: webView.bounds.height - (anchor.y + anchor.height) * scale)
+        computerMenu.popUp(positioning: nil, at: point, in: webView)
+    }
+    func chromeGeometry() -> WorkspaceChromeGeometry? {
+        guard let window, webView.bounds.width > 0, webView.bounds.height > 0 else { return nil }
+        let scale = webView.pageZoom
+        let viewport = WorkspaceChromeRect(x: 0, y: 0, width: floor(webView.bounds.width / scale), height: floor(webView.bounds.height / scale))
+        var title: WorkspaceChromeRect?
+        if !window.styleMask.contains(.fullScreen) {
+            let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                .compactMap { window.standardWindowButton($0) }
+            let end = buttons.map { webView.convert($0.bounds, from: $0).maxX }.max() ?? 68
+            let left = max(80, end + 12) / scale
+            if left < viewport.width {
+                title = WorkspaceChromeRect(x: left, y: 0, width: viewport.width - left, height: min(48 / scale, viewport.height))
+            }
+        }
+        return WorkspaceChromeGeometry(viewport: viewport, title: title, scale: scale)
+    }
+    func clearDragRegions() { dragView.regions = [] }
+    func fallbackChrome() {
+        clearDragRegions()
+        guard let window else { return }
+        let wasIntegrated = chromeIntegrated; chromeIntegrated = false
+        window.styleMask.remove(.fullSizeContentView)
+        window.titleVisibility = .visible; window.titlebarAppearsTransparent = false
+        window.appearance = nil; window.backgroundColor = .windowBackgroundColor
+        window.contentView?.layoutSubtreeIfNeeded()
+        if wasIntegrated { active.chrome.updateGeometry(force: true) }
+    }
+    func integrateChrome(regions: [WorkspaceChromeRect], background: String?) {
+        guard let window else { return }
+        if !chromeIntegrated {
+            chromeIntegrated = true; window.styleMask.insert(.fullSizeContentView)
+            window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
+            window.contentView?.layoutSubtreeIfNeeded()
+            // Extending beneath the titlebar changes the viewport. Ask the
+            // document for new rectangles before intercepting any input there.
+            active.chrome.updateGeometry(force: true)
+            return
+        }
+        if let background, let rgb = UInt32(background.dropFirst(), radix: 16) {
+            let r = Double((rgb >> 16) & 255) / 255, g = Double((rgb >> 8) & 255) / 255, b = Double(rgb & 255) / 255
+            window.backgroundColor = NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
+            window.appearance = NSAppearance(named: (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.45 ? .darkAqua : .aqua)
+        } else { window.appearance = nil; window.backgroundColor = .windowBackgroundColor }
+        let scale = webView.pageZoom
+        dragView.regions = regions.map { NSRect(x: $0.x * scale, y: $0.y * scale, width: $0.width * scale, height: $0.height * scale) }
+    }
     @objc func openBrowser(_ sender: Any?) {
         guard !active.retired else { return }
         NSWorkspace.shared.open(webView.url.flatMap { destination.contains($0) ? $0 : nil } ?? destination.url)
@@ -169,15 +216,19 @@ import ClientCore
     @objc func goBack() { if !active.retired { webView.goBack() } }
     @objc func goForward() { if !active.retired { webView.goForward() } }
     @objc func reloadPage(_ sender: Any?) { if !active.retired { webView.reload() } }
-    @objc func zoomIn(_ sender: Any?) { webView.pageZoom = min(3, webView.pageZoom + 0.1) }
-    @objc func zoomOut(_ sender: Any?) { webView.pageZoom = max(0.5, webView.pageZoom - 0.1) }
-    @objc func actualSize(_ sender: Any?) { webView.pageZoom = 1 }
-    func windowWillClose(_ notification: Notification) { onClose?() }
+    @objc func zoomIn(_ sender: Any?) { webView.pageZoom = min(3, webView.pageZoom + 0.1); active.chrome.updateGeometry() }
+    @objc func zoomOut(_ sender: Any?) { webView.pageZoom = max(0.5, webView.pageZoom - 0.1); active.chrome.updateGeometry() }
+    @objc func actualSize(_ sender: Any?) { webView.pageZoom = 1; active.chrome.updateGeometry() }
+    func windowDidResize(_ notification: Notification) { active.chrome.updateGeometry() }
+    func windowDidEnterFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
+    func windowDidExitFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
+    func windowWillClose(_ notification: Notification) { active.chrome.deactivate(); onClose?() }
 }
 
 @MainActor final class WorkspacePage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let destination: WorkspaceDestination
     let webView: WKWebView
+    let chrome: WorkspaceChrome
     weak var owner: WorkspaceWindow?
     private(set) var retired = false
     private(set) var status = ""
@@ -185,16 +236,18 @@ import ClientCore
     var activeWindow: NSWindow? { owner?.accepts(self) == true ? owner?.window : nil }
     init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil) {
         self.destination = destination
+        chrome = WorkspaceChrome(origin: destination.url)
         let configuration = supplied ?? WKWebViewConfiguration()
         if supplied == nil { configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: WorkspaceWindow.profileIdentifier(destination)) }
+        chrome.install(in: configuration)
         webView = WKWebView(frame: .zero, configuration: configuration)
-        super.init(); webView.navigationDelegate = self; webView.uiDelegate = self
+        super.init(); chrome.page = self; webView.navigationDelegate = self; webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.setAccessibilityLabel("Amplifier workspace on " + destination.title)
     }
     func validate(_ service: RegisteredService?) {
         guard !retired, !destination.matches(service) else { return }
-        retired = true; webView.stopLoading()
+        chrome.invalidate(); retired = true; webView.stopLoading()
         message("This connection changed. Open Computers in Settings to reconnect. Your other pages are unchanged.")
     }
     func message(_ text: String) { status = text; if owner?.accepts(self) == true || retired { owner?.refresh() } }
@@ -214,16 +267,25 @@ import ClientCore
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         decisionHandler(retired ? .cancel : (response.canShowMIMEType ? .allow : .download))
     }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { chrome.invalidate() }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { if !retired { chrome.didCommit() } }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { if !retired { message("") } }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard (error as NSError).code != NSURLErrorCancelled else { return }
+        chrome.invalidate()
         message("Couldn't open this computer. Check its connection, or open it in your browser.")
     }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        chrome.invalidate(); message("Couldn't open this computer. Check its connection, or open it in your browser.")
+    }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        chrome.invalidate()
         message("This window stopped responding. Reload when you're ready; check your chat before sending again.")
     }
     // TLS and host sign-in use WebKit's normal system behavior. There is no
-    // challenge override, injected token, cookie copy or JavaScript bridge.
+    // challenge override, injected token or cookie copy. The isolated presentation
+    // seam can only supply title geometry and open the saved-computer menu.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard !retired, let url = action.request.url else { return nil }
         if activeWindow != nil, destination.contains(url) { return owner?.onPopup?(destination, configuration, url) }

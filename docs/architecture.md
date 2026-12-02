@@ -19,6 +19,20 @@ The workspace cannot execute native commands. Top-level navigation stays on its
 connection. Deliberate external links and Open in Browser use the default browser;
 an external redirect offers that handoff instead of launching it silently.
 
+`WorkspaceChrome` supplies the bounded version-1
+[native presentation capability](https://github.com/microsoft/amplifier-client-web/blob/main/docs/native-window.md).
+The web header fills the native title area after a valid layout handshake;
+AppKit keeps its standard window buttons. An isolated top-frame WebKit content
+world binds messages to the current committed document, origin and revision.
+Only bounded title geometry, opaque background color and opening the native
+saved-computer menu cross this seam. It grants no commands, files, cookies,
+registrations or service authority. Navigation, changed registrations, failed
+renderers and invalid geometry restore the normal titlebar. Older/sign-in pages
+retain ordinary native menus without another navigation toolbar. Resize and zoom
+clear obsolete drag regions before publishing new geometry; unchanged layouts
+never advance the revision. Fullscreen retains the computer menu without drag
+regions. Native title metadata remains available to window menus/accessibility.
+
 Switching computers changes the current window, caching each computer's page
 with its draft, navigation and zoom intact. New Window creates an independent
 page. Removed, disconnected-by-choice or changed identities retire their old
