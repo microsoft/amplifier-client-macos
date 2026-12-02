@@ -373,3 +373,18 @@ alive. Normal completion, retained unknown state, completed-trust recovery,
 changed offers, concurrent windows and explicit settled retry also passed.
 The 30 release-tool tests passed. No OS certificate prompt was answered in
 these tests, and earlier signed containers do not include this newer fix.
+
+
+## Native workspace implementation (2026-12-02)
+
+MP5 now adopts the approved native-window direction. The current source adds
+host-scoped WebKit profiles, window-local navigation, deliberate multiwindow and
+computer switching, native dialogs/files/zoom, default-browser handoff and
+fresh-user-only hidden Tempo. Existing registry, restricted grants, journal and
+notification authority remain unchanged.
+
+Qualification pending: hosted Swift tests and native universal compilation,
+actual signed host login and workspace interaction, managed-local lifecycle,
+new online package composition, public delivery and kept-device adoption.
+WebKit display capture and external-provider authentication may require the
+browser. No private APIs or cross-browser session transfer are promised.

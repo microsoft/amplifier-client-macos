@@ -213,3 +213,14 @@ before the service removes its temporary old-client adapter. No actual live
 adoption is claimed by this source change.
 
 Candidate shared wire owner: [presentation contract](https://github.com/microsoft/amplifier-unified/blob/e7bc197dd/docs/clients/presentation.md) at `e7bc197dd`. This is a coordinated candidate, not an accepted service release.
+
+
+## Native workspace candidate (2026-12-02)
+
+The common product documents move to [Amplifier product](https://github.com/microsoft/amplifier/tree/main/docs/product).
+The workspace uses the connected host's ordinary public web routes/sign-in and
+existing companion observation only. The selected floor is macOS 26, covering 26 and 27 per the
+[Apple version listing](https://support.apple.com/en-us/109033) checked December 2,
+2026. Persistent isolated profiles use public WebKit APIs. Old OS installations
+must not receive this new app through a compatible-looking Sparkle entry. No new host API or increased
+companion grant is assumed. Existing client identity and private state remain.

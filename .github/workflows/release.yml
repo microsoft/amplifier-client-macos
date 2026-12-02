@@ -61,7 +61,7 @@ jobs:
         run: python3 scripts/select-full-hosts.py --host-tag "$FULL_HOST_TAG" --output full-hosts.json
   build:
     needs: source
-    runs-on: macos-15
+    runs-on: macos-26
     environment: signing
     timeout-minutes: 60
     steps:

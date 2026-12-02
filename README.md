@@ -1,12 +1,12 @@
 # Amplifier for Mac
 
-A native Mac client for Amplifier, with quick chat, desktop notifications and
-**Tempo**, an optional floating companion that keeps your work within reach.
+Amplifier brings your host's workspace into Mac windows, with quick chat,
+notifications and **Tempo**, an optional floating companion. Each connected
+computer keeps its own sign-in. Open another window or use your default browser.
 
-**Early public preview.** The current app connects to an existing
-Amplifier Unified host. Its full workspace opens in your browser or installed
-web app. An integrated workspace window and optional device capabilities are
-planned, not included in this preview.
+**Workspace source is under qualification.** The released preview still opens
+the workspace in a browser. Native workspace checks, integrated local lifecycle,
+and signed delivery are tracked in the [assessment](docs/contract-assessment.md).
 
 ## Install
 
@@ -26,9 +26,10 @@ workflow artifacts are for testing and are not qualified public installers.
 4. Enable notifications if you want them. Choose **Hide Tempo** if you prefer
    just the menu bar and notifications.
 
-Requires macOS 13 or later. Universal builds contain Apple silicon and Intel
-code. Liquid Glass uses the native macOS 26 treatment, with native material on
-older systems. Hardware and interaction qualification is tracked in
+The new native workspace targets macOS 26 and 27, the latest two released major
+versions as verified on December 2, 2026. Published older preview requirements
+remain with their releases. Universal builds contain Apple silicon and Intel
+code; cross-compilation does not establish an Intel runtime check. Hardware and interaction qualification is tracked in
 [release readiness](docs/release-readiness.md).
 
 Your host must support browser device approval and the companion API. Obtain

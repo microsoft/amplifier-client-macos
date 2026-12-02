@@ -1,0 +1,60 @@
+import Foundation
+
+/// A workspace belongs to a saved connection and its authenticated host, never
+/// the preferred connection at the time a later callback happens.
+public struct WorkspaceDestination: Equatable {
+    public let serviceID: String
+    public let address: String
+    public let hostIdentity: String
+    public let title: String
+    public init(service: RegisteredService) throws {
+        guard !service.paused, let identity = service.hostIdentity, !identity.isEmpty else {
+            throw CompanionError.changedService
+        }
+        serviceID = service.id; address = service.address
+        hostIdentity = identity; title = service.displayName
+    }
+    public var url: URL { try! Endpoint(address).url }
+    public var profileKey: String {
+        // A renewed registration for another host must not inherit its cookies.
+        String(data: try! JSONEncoder().encode([serviceID, address, hostIdentity]), encoding: .utf8)!
+    }
+    public func matches(_ service: RegisteredService?) -> Bool {
+        guard let service else { return false }
+        return service.id == serviceID && service.address == address
+            && service.hostIdentity == hostIdentity && !service.paused
+    }
+    public func contains(_ url: URL) -> Bool {
+        guard let candidate = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let origin = URLComponents(url: self.url, resolvingAgainstBaseURL: false),
+              candidate.user == nil, candidate.password == nil else { return false }
+        func port(_ parts: URLComponents) -> Int? { parts.port ?? (parts.scheme == "https" ? 443 : 80) }
+        return candidate.scheme?.lowercased() == origin.scheme?.lowercased()
+            && candidate.host?.lowercased() == origin.host?.lowercased() && port(candidate) == port(origin)
+    }
+    public func chat(_ id: String) -> URL { try! Endpoint(address).chatURL(id) }
+}
+
+public enum WorkspaceNavigation {
+    public enum Decision: Equatable { case workspace, browser, refuse }
+    public static func decide(_ url: URL, destination: WorkspaceDestination, userInitiated: Bool) -> Decision {
+        if destination.contains(url) { return .workspace }
+        // External redirects cannot silently leave the connected computer or
+        // launch another application. A deliberate link can use the browser.
+        if userInitiated, ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? ""),
+           url.user == nil, url.password == nil { return .browser }
+        return .refuse
+    }
+}
+
+public enum ClientFirstRun {
+    /// Absence of the old hideTempo key meant visible. Keep that meaning for
+    /// existing installs, including an empty registry or an unreadable journal.
+    public static func apply(_ defaults: UserDefaults, existingFiles: Bool) {
+        guard defaults.object(forKey: "workspaceDefaults.v1") == nil else { return }
+        let existing = existingFiles || [ServiceRegistry.defaultsKey, "endpoint", "shape", "hideTempo"]
+            .contains { defaults.object(forKey: $0) != nil }
+        if !existing { defaults.set(true, forKey: "hideTempo") }
+        defaults.set(true, forKey: "workspaceDefaults.v1")
+    }
+}

@@ -18,7 +18,7 @@ under these promises. It is not a second shared desktop contract.
 
 ```text
 Amplifier.app
-  Workspace -> existing browser/PWA (preview)
+  Workspace -> native windows serving the connected host’s web experience
   Quick interaction -> menu bar / notification reply / composer
   Tempo -> avatar / status pill / collapsed or expanded notices
   Settings -> appearance / notifications / connection
@@ -76,16 +76,31 @@ Amplifier.app
    scrolling gaps moves the app behind Tempo,
    or an opaque rectangle fills the notice list. Affected: companion users.
 
-5. **MP5 — Handoffs respect installed identity.** Apply DC4 through an origin/scope
-   matched browser/PWA opener. Honor explicit app-profile binding; never discover
-   a destination by copying cookies or scanning private profiles.
-   Broken: a notification targets another profile or repeatedly opens windows.
-   Affected: people with several browser profiles or hosts.
+5. **MP5 — Workspaces keep their computer and session.** Open the host-served
+   workspace in ordinary Amplifier windows. Each saved connection and authenticated
+   host has its own persistent web session; its windows share that session but
+   keep their own navigation. Switching computers preserves the previous window.
+   Explicit New Window creates another window. Closing one leaves work running.
+   A changed or removed connection retires its old windows instead of retargeting
+   them. Native notifications open the exact saved computer and chat.
+   Open in Browser uses the person's default browser without copying cookies.
+   Uploads, downloads, dialogs and editing use public native APIs. No web content
+   receives a shell bridge or companion credentials; normal host sign-in and TLS
+   verification apply. Browser-only capabilities retain an explicit browser path.
+   Broken: two computers share login cookies or changing the default loses a draft.
+   Affected: people using one or several computers from Amplifier.
+
+## App lifecycle
+
+The [common product contracts](https://github.com/microsoft/amplifier/tree/main/docs/product/contracts)
+own Close, Quit, managed-local service and remote-only meaning. This revision
+adopts that approved direction; it does not claim source or released lifecycle
+integration before its assessment records acceptance. Tempo starts hidden only
+for new users; existing visibility and other settings stay unchanged.
 
 ## Not in v1
 
-An embedded workspace, Safari discovery, Windows widgets or device execution.
-Promote these only through their own approved boundary and acceptance work.
+Private WebKit APIs, copying browser sessions, or arbitrary web-to-shell calls.
 Mac material choices and badge geometry do not prescribe another platform's UI.
 
 ## How the kit checks it
@@ -117,3 +132,7 @@ view and inclusion of ongoing work. Hover keeps the list usable while traversing
 to its cards or dragging/resizing; leaving preserves the view/scroll position.
 Explicit accessible Show/Hide and Escape remain available. Avatar activity, host
 attention and desktop notification permission do not depend on this choice.
+
+2026-12-02: MP5 adopts the approved native workspace direction; persistent
+connection isolation, multiple windows, default-browser fallback and fresh-user
+Tempo defaults. Source, native checks and signed delivery remain separate.

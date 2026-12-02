@@ -5,6 +5,30 @@ Shared promises and reviewed API references are indexed in
 [MP/MR](../contracts/README.md). This document describes implementation choices,
 not a separate authority for attention, permissions or recovery.
 
+## Workspace windows
+
+`WorkspaceKit` presents the host-served UI in public `WKWebView` windows.
+`ServiceRegistry` stays the only connection catalog. A profile identifier derives
+from its saved registration, origin and authenticated durable host identity;
+public WebKit persistent profiles isolate cookies even for different ports on
+the same hostname. Several windows of that identity share the profile. No native
+API token or browser cookie is copied into it; the host handles normal sign-in.
+The workspace cannot execute native commands. Top-level navigation stays on its
+connection. Deliberate external links and Open in Browser use the default browser;
+an external redirect offers that handoff instead of launching it silently.
+
+Each window retains its own page when the user selects another computer.
+Removed, disconnected-by-choice or changed identities retire old windows.
+Notifications capture their original host and chat. Native file panels, page
+zoom, editing, dialogs and downloads use public AppKit/WebKit APIs. Closing a
+window never stops a service. A normal Dock/app launch opens the workspace;
+login and notification launches remain passive. Existing Tempo state survives.
+The new-user default is applied once before creating any client state.
+
+The installed-host lifecycle adapter remains the owner of start/stop/readiness;
+workspace JavaScript gets no service bridge. Full setup/managed-local adoption
+is qualified separately from the window implementation.
+
 ## Current client
 
 The Swift package separates the shared client, native app and setup presentation. `ClientCore` owns endpoint validation,

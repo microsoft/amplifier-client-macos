@@ -2,6 +2,7 @@
 import AppKit
 import ClientCore
 import HostSetupKit
+import WorkspaceKit
 import CryptoKit
 import Darwin
 import Security
@@ -43,6 +44,7 @@ enum Keychain {
     // App-owned connection and delivery state is shared by every native surface.
     private let defaults = UserDefaults.standard
     private let updater = AppUpdater()
+    private let workspaces = WorkspaceWindows()
     private let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Amplifier for Mac/journal.json")
     private var journal = Journal()
@@ -83,7 +85,10 @@ enum Keychain {
     private var bubblesOpen = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        ClientFirstRun.apply(defaults, existingFiles: FileManager.default.fileExists(atPath: journalURL.path))
+        NSApp.setActivationPolicy(.regular)
+        installApplicationMenu()
+        workspaces.manageConnections = { [weak self] in self?.showServiceSettings() }
         do {
             try FileManager.default.createDirectory(at: journalURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -174,7 +179,9 @@ enum Keychain {
             name: NSWorkspace.didWakeNotification, object: nil)
         updater.start()
         connect()
-        if registry.services.isEmpty {
+        let passiveLaunch = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool == false
+            || NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if registry.services.isEmpty && !passiveLaunch {
             if HostSetupRunner.available {
                 hostSetup = HostSetupWindow { [weak self] address in
                     guard let self else { return }
@@ -184,7 +191,47 @@ enum Keychain {
                 }
                 hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
             } else { showSettings() }
+        } else if !passiveLaunch { openHost() }
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { openHost() }
+        return false
+    }
+    private func installApplicationMenu() {
+        let root = NSMenu()
+        func section(_ title: String) -> NSMenu {
+            let item = root.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title); item.submenu = menu; return menu
         }
+        let app = section("Amplifier")
+        app.addItem(withTitle: "About Amplifier", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide Amplifier", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Quit Amplifier", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let file = section("File")
+        file.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "n").target = self
+        file.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
+        file.addItem(.separator())
+        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let edit = section("Edit")
+        for (title, action, key) in [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"),
+                                    ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+                                    ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+            edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        let view = section("View")
+        for (title, action, key) in [("Reload", "reloadPage:", "r"), ("Zoom In", "zoomIn:", "+"),
+                                    ("Zoom Out", "zoomOut:", "-"), ("Actual Size", "actualSize:", "0")] {
+            view.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        view.addItem(withTitle: "Show or Hide Tempo", action: #selector(toggleTempo), keyEquivalent: "").target = self
+        let window = section("Window")
+        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        NSApp.windowsMenu = window; NSApp.mainMenu = root
     }
     func applicationWillTerminate(_ notification: Notification) {
         for connection in orderedConnections { connection.stop() }
@@ -347,7 +394,9 @@ enum Keychain {
                     if isNew { deliverNotificationReply(entry) }
                 } catch { status = error.localizedDescription; rebuildMenu() }
             } else if response.actionIdentifier != UNNotificationDismissActionIdentifier {
-                if let url = try? Endpoint(endpoint).chatURL(sessionID) { WebAppOpener.open(url) }
+                if let service = registry.service(address: endpoint), service.hostIdentity == hostID {
+                    workspaces.open(service, chat: sessionID)
+                }
             }
         }
     }
@@ -400,6 +449,7 @@ enum Keychain {
     }
     private func rebuildMenu() {
         guard item != nil else { return }
+        workspaces.update(registry.services)
         updateSettingsServices()
         let menu = NSMenu()
         let attention = online.flatMap { state in
@@ -417,6 +467,8 @@ enum Keychain {
         let compose = menu.addItem(withTitle: "New message…", action: #selector(newMessage), keyEquivalent: "n")
         compose.target = self; compose.isEnabled = connected
         menu.addItem(withTitle: "Open Amplifier", action: #selector(openHost), keyEquivalent: "o").target = self
+        menu.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
         item.button?.title = ""; menuAttention.isHidden = unread == 0; item.button?.toolTip = detail
         let services = menu.addItem(withTitle: "Services", action: nil, keyEquivalent: "")
         let serviceMenu = NSMenu(); serviceMenu.autoenablesItems = false
@@ -762,7 +814,7 @@ enum Keychain {
     private func open(_ target: ServiceTarget) {
         guard let state = connections[target.serviceID], state.connected,
               target.matches(service: state.registration, hostIdentity: state.latest?.hostIdentity) else { return }
-        WebAppOpener.open(target.url)
+        workspaces.open(state.registration, chat: target.sessionID)
     }
     @objc private func retry(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
@@ -772,16 +824,24 @@ enum Keychain {
     @objc private func openReplyChat(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
               let entry = journal.replies.first(where: { $0.id == id }),
-              let url = try? Endpoint(entry.endpoint).chatURL(entry.sessionID) else { return }
-        WebAppOpener.open(url)
+              let service = registry.service(address: entry.endpoint), service.hostIdentity == entry.hostIdentity else { return }
+        workspaces.open(service, chat: entry.sessionID)
     }
     @objc private func openChat(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? ServiceTarget else { return }
         open(target)
     }
     @objc private func openHost() {
-        if let selected { WebAppOpener.open(selected.registration.endpoint.url, focusExisting: true) }
+        if let selected { workspaces.open(selected.registration) }
         else { showServiceSettings() }
+    }
+    @objc private func newWorkspace() {
+        if let selected { workspaces.open(selected.registration, newWindow: true) }
+        else { showServiceSettings() }
+    }
+    @objc private func openInBrowser() {
+        if workspaces.hasVisibleWindow { workspaces.openBrowser() }
+        else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
     }
     @objc private func chooseBrowserProfile() {
         if let selected { WebAppOpener.chooseProfile(for: selected.registration.endpoint.url) }
@@ -857,10 +917,10 @@ enum Keychain {
                                 defer { client.cancelRequests() }
                                 try await client.verifyHostIdentity(identity)
                                 guard self.registry.services.contains(saved), !saved.paused else { throw CompanionError.changedService }
-                            }, openSaved: { saved in
+                            }, openSaved: { [weak self] saved in
                                 // Opening a verified saved destination does not retarget a
                                 // composer, registration, credential or pending reply.
-                                WebAppOpener.open(saved.endpoint.url, focusExisting: true)
+                                self?.workspaces.open(saved)
                             }, manual: { [weak self] in self?.settings?.enterAddress() }) { [weak self] origin in
                             self?.settings?.connectLocalHost(origin)
                         }
@@ -920,5 +980,5 @@ MainActor.assumeIsolated {
     withExtendedLifetime(controller) { app.run() }
 }
 #else
-print("Amplifier for Mac requires macOS 13 or later.")
+print("Amplifier for Mac requires macOS 26 or later.")
 #endif

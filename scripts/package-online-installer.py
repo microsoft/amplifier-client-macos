@@ -167,7 +167,7 @@ def stage(root, *, executable, bootstrap, config, version, build):
             'CFBundleDisplayName': 'Amplifier Installer', 'CFBundleExecutable': binary.name,
             'CFBundleIconFile': 'Amplifier.icns',
             'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version,
-            'CFBundleVersion': build, 'LSMinimumSystemVersion': '13.0', 'NSHighResolutionCapable': True}
+            'CFBundleVersion': build, 'LSMinimumSystemVersion': plistlib.loads((ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion'], 'NSHighResolutionCapable': True}
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     for path in root.rglob('*'):
         if path.is_dir():
