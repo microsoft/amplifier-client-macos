@@ -40,6 +40,10 @@ final class InstalledHostLifecycleTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
         let initial = try HostSetupRunner.observeInstalled(at: root)
         XCTAssertTrue(initial.stopped)
+        // The installed binding reconstructs a directory URL. Its trailing slash
+        // must not make the same canonical on-disk path a different installation.
+        let directory = URL(fileURLWithPath: root.path, isDirectory: true)
+        XCTAssertEqual(try HostSetupRunner.observeInstalled(at: directory).installation, initial.installation)
         XCTAssertTrue(try HostSetupRunner.service(.start, installation: initial.installation).ready)
         XCTAssertTrue(try HostSetupRunner.service(.start, installation: initial.installation).ready)
         XCTAssertTrue(try HostSetupRunner.service(.stop, installation: initial.installation).stopped)

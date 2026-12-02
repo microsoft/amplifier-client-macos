@@ -79,9 +79,10 @@ Amplifier.app
 5. **MP5 — Workspaces keep their computer and session.** Open the host-served
    workspace in ordinary Amplifier windows. Each saved connection has its own persistent web session; explicit approval of
    a different identified host rotates that session; its windows share that session but
-   keep their own navigation. Switching computers preserves the previous window.
+   keep their own navigation. Switching computers in a window preserves each
+   computer's page, draft and navigation for the return visit.
    Explicit New Window creates another window. Closing one leaves work running.
-   A changed or removed connection retires its old windows instead of retargeting
+   A changed or removed connection retires its old pages instead of retargeting
    them. Native notifications open the exact saved computer and chat.
    Open in Browser uses the person's default browser without copying cookies.
    Uploads, downloads, dialogs and editing use public native APIs. No web content

@@ -48,7 +48,7 @@ public enum HostSetupRunner {
     public enum ServiceCommand: String, Sendable { case start, stop, restart }
 
     private static func installedLauncher(_ root: URL) throws -> URL {
-        guard root.isFileURL, root.path != "/", root.standardizedFileURL == root else { throw HostSetupError.invalidPackage }
+        guard root.isFileURL, root.path != "/", root.standardizedFileURL.path == root.path else { throw HostSetupError.invalidPackage }
         let launcher = root.appendingPathComponent("bin/amplifier-unified")
         for url in [root, root.appendingPathComponent("bin"), launcher] {
             var value = stat()

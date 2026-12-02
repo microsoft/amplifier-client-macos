@@ -12,15 +12,18 @@ not a separate authority for attention, permissions or recovery.
 from its saved registration, origin and approval generation;
 public WebKit persistent profiles isolate cookies even for different ports on
 the same hostname. Several windows of that identity share the profile. Browser-only registrations need no companion token. Adding Tempo retains the
-workspace session; explicitly reapproving an already identified host rotates the
+workspace session; observing a different authenticated host rotates the
 profile. No native API token or browser cookie is copied into it; the host handles
 normal sign-in.
 The workspace cannot execute native commands. Top-level navigation stays on its
 connection. Deliberate external links and Open in Browser use the default browser;
 an external redirect offers that handoff instead of launching it silently.
 
-Each window retains its own page when the user selects another computer.
-Removed, disconnected-by-choice or changed identities retire old windows.
+Switching computers changes the current window, caching each computer's page
+with its draft, navigation and zoom intact. New Window creates an independent
+page. Removed, disconnected-by-choice or changed identities retire their old
+pages without affecting the other computers in that window. Inactive pages
+cannot present dialogs, popups or external-browser requests.
 Notifications capture their original host and chat. Native file panels, page
 zoom, editing, dialogs and downloads use public AppKit/WebKit APIs. Closing a
 window never stops a service. A normal Dock/app launch opens the workspace;

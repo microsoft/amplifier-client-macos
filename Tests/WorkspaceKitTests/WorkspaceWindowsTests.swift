@@ -34,6 +34,56 @@ import ClientCore
         window.update([service]); XCTAssertTrue(window.retired); XCTAssertTrue(window.webView.isHidden)
         XCTAssertEqual(window.destination, target)
     }
+    func testSwitchKeepsEachComputersDraftInTheSameWindow() async throws {
+        _ = NSApplication.shared
+        let (first, target) = try destination()
+        let second = try RegisteredService(address: "https://other.example.test:8941", name: "Other computer")
+        let controller = WorkspaceWindow(destination: target); defer { controller.close() }
+        controller.update([first, second])
+        let window = controller.window, firstPage = controller.webView
+        try await loadDocument(firstPage)
+        _ = try await firstPage.evaluateJavaScript("document.querySelector('textarea').value = 'unsent first draft'; window.name = 'first navigation state'")
+        controller.zoomIn(nil)
+
+        controller.select(second)
+        XCTAssertTrue(controller.window === window)
+        XCTAssertEqual(controller.destination.serviceID, second.id)
+        let secondPage = controller.webView
+        XCTAssertFalse(firstPage === secondPage)
+        XCTAssertNil(firstPage.superview)
+        try await loadDocument(secondPage)
+        _ = try await secondPage.evaluateJavaScript("document.querySelector('textarea').value = 'unsent second draft'")
+
+        controller.select(first)
+        XCTAssertTrue(controller.window === window)
+        XCTAssertTrue(controller.webView === firstPage)
+        XCTAssertNil(secondPage.superview)
+        XCTAssertEqual(controller.webView.pageZoom, 1.1, accuracy: 0.0001)
+        let firstDraft = try await controller.webView.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        let navigation = try await controller.webView.evaluateJavaScript("window.name") as? String
+        XCTAssertEqual(firstDraft, "unsent first draft")
+        XCTAssertEqual(navigation, "first navigation state")
+
+        controller.select(second)
+        let secondDraft = try await controller.webView.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        XCTAssertEqual(secondDraft, "unsent second draft")
+        XCTAssertEqual(controller.webView.pageZoom, 1)
+        controller.update([second])
+        XCTAssertFalse(controller.retired)
+        XCTAssertFalse(controller.webView.isHidden)
+        controller.select(first)
+        XCTAssertEqual(controller.destination.serviceID, second.id)
+    }
+    private func loadDocument(_ page: WKWebView) async throws {
+        let loaded = expectation(description: "Synthetic WebKit document loaded")
+        let delegate = DocumentLoad(loaded)
+        let original = page.navigationDelegate
+        page.stopLoading(); page.navigationDelegate = delegate
+        defer { page.navigationDelegate = original }
+        page.loadHTMLString("<!doctype html><textarea></textarea>", baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 10)
+        if let error = delegate.error { throw error }
+    }
     func testActualWebKitCookiesAreSharedOnlyByTheSameRegistration() async throws {
         _ = NSApplication.shared
         let (_, first) = try destination()
@@ -67,6 +117,17 @@ import ClientCore
         var closed = false; first.onClose = { closed = true }; first.close()
         XCTAssertTrue(closed)
         XCTAssertEqual(second.webView.pageZoom, 1)
+    }
+}
+
+@MainActor private final class DocumentLoad: NSObject, WKNavigationDelegate {
+    let finished: XCTestExpectation
+    var error: Error?
+    init(_ finished: XCTestExpectation) { self.finished = finished }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished.fulfill() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        self.error = error; finished.fulfill()
     }
 }
 #endif
