@@ -425,3 +425,23 @@ workspace/model journey, a startup preference API, or remote private-CA discover
 in the thin app. Guided remote trust still requires the existing full-payload
 validator; thin-app users retain ordinary address entry and browser handoff.
 No shared host API or kept installation is changed by this candidate.
+
+### Installed migration findings (2026-12-02)
+
+The signed 0.1.12/build 13 package completed installation on an existing Apple
+silicon Mac. Its service, saved data, certificates, connection preferences and
+user-created web-app shortcuts were preserved. Launch Services initially reused
+the already-running older companion; a normal app-only quit and launch then
+opened the installed native app. WebKit completed navigation and first paint,
+but foreground sign-in and a model turn remain unqualified.
+
+The follow-up uses Apple's standard Installer `must-close` declaration for the
+app identity. It also fixes the computer picker: AppKit's title-based insertion
+removed an earlier computer with the same name. Menu entries now retain distinct
+registration identities, with addresses distinguishing equal labels. Existing
+registrations and web-session identities are unchanged. These implement MP5 and
+the shared connection/delivery promises; no new lifecycle owner is introduced.
+
+Fourteen packaging checks passed. The new native duplicate-name regression,
+signed corrected package and actual Installer close/relaunch journey still need
+their own results before the corrected download is advertised.

@@ -115,11 +115,18 @@ import ClientCore
         registrations = services; hasRegistrations = true
         for page in pages.values { page.validate(services.first { $0.id == page.destination.serviceID }) }
         computer.removeAllItems()
+        let names = Dictionary(grouping: services, by: \.displayName)
         for service in services {
-            computer.addItem(withTitle: service.displayName); computer.lastItem?.representedObject = service.id
-            computer.lastItem?.isEnabled = !service.paused
+            let title = names[service.displayName]!.count > 1
+                ? service.displayName + " — " + service.address : service.displayName
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = service.id; item.isEnabled = !service.paused
+            // NSPopUpButton.addItem(withTitle:) removes an earlier equal title.
+            // A label is not a registration identity, including the action below.
+            computer.menu?.addItem(item)
         }
-        computer.menu?.addItem(.separator()); computer.addItem(withTitle: "Manage Computers…")
+        computer.menu?.addItem(.separator())
+        computer.menu?.addItem(NSMenuItem(title: "Manage Computers…", action: nil, keyEquivalent: ""))
         refresh()
     }
     func select(_ service: RegisteredService) {
@@ -145,7 +152,7 @@ import ClientCore
     func accepts(_ page: WorkspacePage) -> Bool { page === active && !page.retired }
     func refresh() {
         window?.title = "Amplifier — " + destination.title
-        computer.selectItem(at: registrations.firstIndex { $0.id == destination.serviceID } ?? -1)
+        computer.select(computer.itemArray.first { $0.representedObject as? String == destination.serviceID })
         browser.isEnabled = !active.retired; webView.isHidden = active.retired
         notice.stringValue = active.status; notice.isHidden = active.status.isEmpty
     }

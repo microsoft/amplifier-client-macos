@@ -205,7 +205,8 @@ exec '/Library/Application Support/Amplifier Installer/Amplifier Installer.app/C
 
 
 def distribution(version):
-    minimum = plistlib.loads((ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion']
+    app_info = plistlib.loads((ROOT / 'Info.plist').read_bytes())
+    minimum = app_info['LSMinimumSystemVersion']
     if not isinstance(minimum, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', minimum):
         raise ValueError('Use the native app minimum supported macOS version')
     document = ET.Element('installer-gui-script', {'minSpecVersion': '2'})
@@ -224,6 +225,11 @@ def distribution(version):
     ET.SubElement(choice, 'pkg-ref', {'id': IDENTIFIER})
     ET.SubElement(document, 'pkg-ref', {'id': IDENTIFIER, 'version': version,
                                       'onConclusion': 'None'}).text = 'component.pkg'
+    # Let Apple Installer own normal app closure before replacement. Otherwise
+    # opening the installed path can reuse an older running same-ID companion.
+    closing = ET.SubElement(document, 'pkg-ref', {'id': IDENTIFIER})
+    applications = ET.SubElement(closing, 'must-close')
+    ET.SubElement(applications, 'app', {'id': app_info['CFBundleIdentifier']})
     return ET.tostring(document, encoding='utf-8', xml_declaration=True)
 
 
@@ -319,7 +325,7 @@ def main():
             '--scripts', scripts, '--component-plist', components, temporary / 'component.pkg')
         (temporary / 'Distribution.xml').write_bytes(distribution(info['CFBundleShortVersionString']))
         resources = temporary / 'resources'; resources.mkdir()
-        (resources / 'welcome.html').write_text('<html><body><h1>Amplifier</h1><p>Set up or repair Amplifier for the signed-in account. Chats, settings, private keys and the sign-in service remain with that account.</p><p>Internet access is required. Recommended is the default for a new installation; repair keeps the existing channel and update preferences unless you choose otherwise.</p><p>Administrator approval allows this installation’s constrained local certificate for all users of this Mac. Confirm the intended account before setup.</p></body></html>')
+        (resources / 'welcome.html').write_text('<html><head><meta charset="utf-8"></head><body><h1>Amplifier</h1><p>Set up or repair Amplifier for the signed-in account. Chats, settings, private keys and the sign-in service remain with that account.</p><p>Internet access is required. Recommended is the default for a new installation; repair keeps the existing channel and update preferences unless you choose otherwise.</p><p>Administrator approval allows this installation’s constrained local certificate for all users of this Mac. Confirm the intended account before setup.</p></body></html>', encoding='utf-8')
         run('productbuild', '--distribution', temporary / 'Distribution.xml', '--resources', resources,
             '--package-path', temporary, '--sign', installer, package)
         run('pkgutil', '--check-signature', package)
