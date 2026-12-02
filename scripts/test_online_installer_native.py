@@ -10,7 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import qualify_online_installer as fixture
 
@@ -346,6 +346,81 @@ function Application(name) {
         self.assertIn('if: ${{ inputs.launch_only }}', diagnostic)
         self.assertIn('--launch-only', diagnostic)
         self.assertNotIn('secrets.', diagnostic)
+
+
+class DirectAccessibilityTests(unittest.TestCase):
+    def native(self, app_values, *, trusted=True, read_status=0):
+        """Finite native API values; no process, input or permission effects."""
+        cf, ax = MagicMock(), MagicMock()
+        objects = {}; sequence = [100]
+        def handle(value):
+            sequence[0] += 1; objects[sequence[0]] = value
+            return sequence[0]
+        def obj(pointer):
+            return objects[pointer.value if isinstance(pointer, fixture.ctypes.c_void_p) else pointer]
+        def copy(element, key, output):
+            if read_status:
+                return read_status
+            value = obj(element).get(obj(key))
+            if value is None:
+                return -25205
+            fixture.ctypes.cast(output, fixture.ctypes.POINTER(fixture.ctypes.c_void_p))[0] = handle(value)
+            return 0
+        def string(value, buffer, size, encoding):
+            raw = obj(value).encode('utf-8')
+            if len(raw) >= size: return False
+            buffer.value = raw
+            return True
+        cf.CFStringCreateWithCString.side_effect = lambda allocator, value, encoding: handle(value.decode('ascii'))
+        cf.CFGetTypeID.side_effect = lambda value: 1 if isinstance(obj(value), list) else 2 if isinstance(obj(value), str) else 3
+        cf.CFArrayGetTypeID.return_value = 1; cf.CFStringGetTypeID.return_value = 2
+        cf.CFArrayGetCount.side_effect = lambda value: len(obj(value))
+        cf.CFArrayGetValueAtIndex.side_effect = lambda value, index: handle(obj(value)[index])
+        cf.CFStringGetCString.side_effect = string
+        ax.AXIsProcessTrusted.return_value = trusted
+        ax.AXUIElementCreateApplication.side_effect = lambda pid: handle(app_values)
+        ax.AXUIElementSetMessagingTimeout.return_value = 0
+        ax.AXUIElementCopyAttributeValue.side_effect = copy
+        return cf, ax
+
+    def test_direct_ax_records_dialog_shape_without_titles_or_other_values(self):
+        cf, ax = self.native({'AXWindows': [{'AXRole': 'AXWindow', 'AXSubrole': 'AXDialog',
+                                           'AXTitle': 'PRIVATE-VALUE'}],
+                              'AXChildren': [{'AXRole': 'AXMenuBar'}, {'AXRole': 'PRIVATE-VALUE'}]})
+        with patch.object(fixture.ctypes, 'CDLL', return_value=ax):
+            result = fixture.direct_accessibility(cf, [123], fixture.time.monotonic() + 90)
+        self.assertTrue(result['callerAXTrusted']); self.assertFalse(result['permissionRequested'])
+        row = result['processes'][0]
+        self.assertEqual(row['AXWindows']['count'], 1)
+        self.assertEqual(row['AXWindows']['roles'][0]['AXSubrole'], 'AXDialog')
+        self.assertEqual(row['AXChildren']['roles'][1]['AXRole'], 'other')
+        self.assertNotIn('PRIVATE-VALUE', json.dumps(result))
+        self.assertEqual(set(call[0] for call in ax.method_calls), {'AXIsProcessTrusted',
+            'AXUIElementCreateApplication', 'AXUIElementSetMessagingTimeout', 'AXUIElementCopyAttributeValue'})
+
+    def test_direct_probe_permission_refusal_keeps_native_codes_without_prompt(self):
+        cf, ax = self.native({}, trusted=False, read_status=-25211)
+        with patch.object(fixture.ctypes, 'CDLL', return_value=ax):
+            result = fixture.direct_accessibility(cf, [123], fixture.time.monotonic() + 90)
+        self.assertFalse(result['callerAXTrusted']); self.assertFalse(result['permissionRequested'])
+        row = result['processes'][0]
+        self.assertEqual(row['AXWindows'], {'status': -25211})
+        self.assertEqual(row['AXChildren'], {'status': -25211})
+
+    def test_direct_ax_bounds_processes_roles_and_existing_deadline(self):
+        cf, ax = self.native({'AXWindows': [{'AXRole': 'AXWindow'}] * 10, 'AXChildren': []})
+        with patch.object(fixture.ctypes, 'CDLL', return_value=ax):
+            result = fixture.direct_accessibility(cf, [123, 124, 125], fixture.time.monotonic() + 90)
+        self.assertEqual(result['candidateCount'], 3); self.assertEqual(len(result['processes']), 2)
+        self.assertEqual(result['processes'][0]['AXWindows']['count'], 10)
+        self.assertTrue(result['processes'][0]['AXWindows']['truncated'])
+        self.assertEqual(len(result['processes'][0]['AXWindows']['roles']), 4)
+        ax.AXUIElementCopyAttributeValue.reset_mock()
+        with patch.object(fixture.ctypes, 'CDLL', return_value=ax):
+            expired = fixture.direct_accessibility(cf, [123], fixture.time.monotonic() - 1)
+        self.assertTrue(expired['deadlineReached'])
+        self.assertEqual(expired['processes'][0]['AXWindows'], {'attempted': False})
+        ax.AXUIElementCopyAttributeValue.assert_not_called()
 
 
 if __name__ == '__main__':

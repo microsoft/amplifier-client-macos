@@ -124,7 +124,93 @@ def installer_role(command):
     return 'unrecognized'
 
 
-def native_launch_context(pids):
+def direct_accessibility(cf, pids, deadline):
+    """Read a small native AX shape; never values, titles or input actions."""
+    ax = ctypes.CDLL('/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices')
+    pointer = ctypes.c_void_p
+    ax.AXIsProcessTrusted.restype = ctypes.c_bool
+    ax.AXUIElementCreateApplication.argtypes = [ctypes.c_int]
+    ax.AXUIElementCreateApplication.restype = pointer
+    ax.AXUIElementSetMessagingTimeout.argtypes = [pointer, ctypes.c_float]
+    ax.AXUIElementSetMessagingTimeout.restype = ctypes.c_int32
+    ax.AXUIElementCopyAttributeValue.argtypes = [pointer, pointer, ctypes.POINTER(pointer)]
+    ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+    cf.CFGetTypeID.argtypes = [pointer]; cf.CFGetTypeID.restype = ctypes.c_ulong
+    cf.CFArrayGetTypeID.restype = ctypes.c_ulong
+    cf.CFStringGetTypeID.restype = ctypes.c_ulong
+    cf.CFStringGetCString.argtypes = [pointer, pointer, ctypes.c_long, ctypes.c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    result = {'callerAXTrusted': bool(ax.AXIsProcessTrusted()), 'permissionRequested': False,
+              'candidateCount': len(pids), 'processes': []}
+    labels = {'AXRole': {'AXApplication', 'AXWindow', 'AXSheet', 'AXGroup', 'AXButton', 'AXStaticText',
+                         'AXPopUpButton', 'AXMenuBar', 'AXUnknown'},
+              'AXSubrole': {'AXDialog', 'AXSystemDialog', 'AXStandardWindow', 'AXFloatingWindow', 'AXUnknown'}}
+    keys = {name: cf.CFStringCreateWithCString(None, name.encode('ascii'), 0x08000100)
+            for name in ('AXWindows', 'AXChildren', 'AXRole', 'AXSubrole')}
+    try:
+        require(all(keys.values()), 'Native accessibility property keys were unavailable')
+        def copy(element, attribute):
+            if time.monotonic() + 0.25 >= deadline:
+                result['deadlineReached'] = True
+                return None, pointer()
+            value = pointer()
+            status = int(ax.AXUIElementCopyAttributeValue(element, keys[attribute], ctypes.byref(value)))
+            return status, value
+        for pid in pids[:2]:
+            row = {'pid': pid}; result['processes'].append(row)
+            app = ax.AXUIElementCreateApplication(pid)
+            if not app:
+                row['applicationCreated'] = False
+                continue
+            try:
+                row['messagingTimeoutStatus'] = int(ax.AXUIElementSetMessagingTimeout(app, 0.25))
+                if row['messagingTimeoutStatus'] != 0:
+                    continue
+                for attribute in ('AXWindows', 'AXChildren'):
+                    status, values = copy(app, attribute)
+                    if status is None:
+                        row[attribute] = {'attempted': False}
+                        return result
+                    observed = {'status': status}; row[attribute] = observed
+                    try:
+                        if status or not values:
+                            continue
+                        if cf.CFGetTypeID(values) != cf.CFArrayGetTypeID():
+                            observed['valueType'] = 'not-array'
+                            continue
+                        count = cf.CFArrayGetCount(values)
+                        observed.update(count=count, truncated=count > 4, roles=[])
+                        for index in range(min(count, 4)):
+                            element = cf.CFArrayGetValueAtIndex(values, index)
+                            item = {'messagingTimeoutStatus': int(ax.AXUIElementSetMessagingTimeout(element, 0.25))}
+                            observed['roles'].append(item)
+                            if item['messagingTimeoutStatus'] != 0:
+                                continue
+                            for name, allowed in labels.items():
+                                code, value = copy(element, name)
+                                if code is None:
+                                    return result
+                                item[name + 'Status'] = code
+                                try:
+                                    if code or not value:
+                                        continue
+                                    buffer = ctypes.create_string_buffer(96)
+                                    if cf.CFGetTypeID(value) == cf.CFStringGetTypeID() and cf.CFStringGetCString(value, buffer, len(buffer), 0x08000100):
+                                        text = buffer.value.decode('utf-8', errors='replace')
+                                        item[name] = text if text in allowed else 'other'
+                                finally:
+                                    if value: cf.CFRelease(value)
+                    finally:
+                        if values: cf.CFRelease(values)
+            finally:
+                cf.CFRelease(app)
+    finally:
+        for key in keys.values():
+            if key: cf.CFRelease(key)
+    return result
+
+
+def native_launch_context(pids, *, ax_pids=(), deadline):
     """Read only native session flags and WindowServer counts, never contents."""
     cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
     cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
@@ -150,6 +236,7 @@ def native_launch_context(pids):
     if status == 0:
         result['observerSession'] = {'id': session.value, 'hasGraphicAccess': bool(attributes.value & 0x10),
                                     'hasTTY': bool(attributes.value & 0x20), 'isRemote': bool(attributes.value & 0x1000)}
+    result['directAX'] = direct_accessibility(cf, ax_pids, deadline)
     windows = cg.CGWindowListCopyWindowInfo(0, 0)
     if not windows:
         result['windowListAvailable'] = False
@@ -348,7 +435,9 @@ class Journey:
         if probe.returncode == 0:
             snapshot['observer'] = observer_result(json.loads(probe.stdout))
         snapshot['probeStage'] = 'native-session-and-window-server'
-        snapshot['native'] = native_launch_context([row['pid'] for row in rows])
+        snapshot['native'] = native_launch_context([row['pid'] for row in rows],
+            ax_pids=[row['pid'] for row in rows if row['uid'] == row['euid'] == os.getuid()
+                     and row['role'] == 'user-install'], deadline=deadline)
         snapshot['probeStage'] = 'complete'
         return snapshot
 
