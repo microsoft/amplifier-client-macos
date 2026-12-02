@@ -5,6 +5,9 @@ this does not prove Apple's administrator-password UI or physical Intel hardware
 The clean browser proves normal TLS and the sign-in page, without authenticating
 as the runner. The canonical installed fixture separately proves a real model.
 No account password, authorization policy or browser credential is changed.
+Machine-trust removal requires separate administrator consent and is not part
+of this hosted trial. Its exact rule remains for the disposable guest lifecycle;
+the result records that removal and guest disposal were not observed.
 """
 import argparse
 import datetime
@@ -255,7 +258,8 @@ class Journey:
 
     def finish(self):
         cleanup = {'privateConnectionRemoved': False, 'serviceRemoved': False, 'trustRemoved': False,
-                   'remainingFiles': 'disposed by original GitHub-hosted job lifecycle',
+                   'trustRemoval': 'not attempted: interactive administrator consent is unavailable in this hosted trial',
+                   'remainingFiles': 'assigned to original GitHub-hosted job lifecycle; disposal not observed',
                    'guestDisposalObservedByThisProcess': False}
         live = self.installer is not None and self.installer.poll() is None
         cleanup['installerStillRunning'] = live
@@ -271,10 +275,9 @@ class Journey:
                         'The owned service changed before cleanup')
                 self.run([self.root / 'bin/amplifier-unified', 'service', 'uninstall'], timeout=45)
                 cleanup['serviceRemoved'] = not (Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist').exists()
-                identity, receipt = self.trust_receipt()
-                if receipt['phase'] == 'installed':
-                    self.run(['sudo', '-n', EXECUTABLE, 'remove-trust', identity], timeout=45)
-                    cleanup['trustRemoved'] = self.trust_receipt()[1]['phase'] == 'removed'
+                # Machine-trust removal can ask for another normal administrator
+                # approval. This guest has no consent credential. Do not launch
+                # that known pending operation or bypass the OS confirmation.
         except Exception as error:
             cleanup['errorType'] = type(error).__name__
         finally:
@@ -285,7 +288,7 @@ class Journey:
             cleanup['privateConnectionRemoved'] = not self.connection.exists()
         self.report['cleanup'] = cleanup
         self.report['ok'] = (self.report['ok'] and not live and cleanup['privateConnectionRemoved']
-                             and cleanup['serviceRemoved'] and cleanup['trustRemoved'])
+                             and cleanup['serviceRemoved'])
         self.report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         (self.output / 'result.json').write_text(json.dumps(self.report, indent=2) + '\n')
 

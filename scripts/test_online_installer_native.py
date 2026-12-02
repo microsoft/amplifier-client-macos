@@ -179,6 +179,41 @@ class JourneyBoundaryTests(unittest.TestCase):
             state.assert_not_called(); run.assert_not_called()
             self.assertTrue(journey.report['cleanup']['installerStillRunning'])
 
+    def test_scoped_hosted_cleanup_never_claims_or_attempts_admin_trust_removal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / 'home'; home.mkdir()
+            root = home / 'Amplifier'; root.mkdir()
+            registration = home / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist'
+            registration.parent.mkdir(parents=True); registration.write_bytes(b'owned registration')
+            args = SimpleNamespace(target='darwin-x86_64', expected_version='1.2.3', expected_source='a' * 40)
+            record = {'phase': 'complete', 'root': str(root), 'home': str(root / 'app'),
+                'launcher': str(root / 'bin/amplifier-unified'), 'bootstrap': str(root / 'bootstrap/python'),
+                'target': args.target, 'version': args.expected_version, 'revision': args.expected_source}
+            (root / 'consumer-installation.json').write_text(json.dumps(record))
+            journey = fixture.Journey.__new__(fixture.Journey)
+            journey.output = Path(temporary) / 'result'; journey.output.mkdir()
+            journey.private = home; journey.connection = home / 'absent-connection.json'
+            journey.root = root; journey.args = args; journey.initialized = True
+            journey.installer = SimpleNamespace(poll=lambda: 0); journey.installation_started = True
+            journey.registration_sha256 = hashlib.sha256(registration.read_bytes()).hexdigest()
+            journey.report = {'ok': True}
+            def uninstall(command, **kwargs):
+                self.assertEqual(command, [root / 'bin/amplifier-unified', 'service', 'uninstall'])
+                registration.unlink()
+            with (patch.object(Path, 'home', return_value=home),
+                  patch.object(fixture.common, 'owned_file', side_effect=lambda p: p.read_bytes()),
+                  patch.object(journey, 'state', return_value={'ok': True}) as state,
+                  patch.object(journey, 'run', side_effect=uninstall) as run,
+                  patch.object(journey, 'trust_receipt') as trust,
+                  patch.dict(os.environ, {'RUNNER_TEMP': temporary})):
+                journey.finish()
+            state.assert_called_once_with('cleanup'); run.assert_called_once(); trust.assert_not_called()
+            self.assertTrue(journey.report['ok'])
+            self.assertTrue(journey.report['cleanup']['serviceRemoved'])
+            self.assertFalse(journey.report['cleanup']['trustRemoved'])
+            self.assertFalse(journey.report['cleanup']['guestDisposalObservedByThisProcess'])
+            self.assertIn('not attempted', journey.report['cleanup']['trustRemoval'])
+
 
 class PrivateCleanupTests(unittest.TestCase):
     def test_removes_only_same_inode_and_refuses_link(self):

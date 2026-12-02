@@ -165,10 +165,13 @@ helper separately completes one real OpenAI response, then archives its owned
 chat and removes its temporary connection. Only that step receives the scoped
 API secret; its value never enters command arguments, logs or public evidence.
 
-Normal service removal and the installed native helper's exact `remove-trust`
-operation clean the completed trial. An uncertain Installer remains
-observation-only, with remaining resources assigned to the original disposable
-job lifecycle. A separate always-run step removes only the inode-bound private
-connection file. Only finite results and the credential-free sign-in screenshot
-are uploaded; system installation logs, profile contents and private helper
-files are excluded. Hosted and physical qualification stay separate.
+Normal service removal and the inode-bound private connection cleanup finish the
+hosted trial. Machine-trust removal can require a separate administrator
+confirmation; this trial has no interactive consent credential and does not start
+that operation. It reports trust removal as unverified and assigns the exact
+rule and remaining files to the disposable hosted-guest lifecycle, whose disposal
+the fixture does not observe. A successful result covers installed UI, effective
+trust, browser sign-in and real-model behavior, not complete trust cleanup or
+physical-Mac approval. An uncertain Installer remains observation-only. Only
+finite results and the credential-free sign-in screenshot are uploaded; system
+installation logs, profile contents and private helper files are excluded.
