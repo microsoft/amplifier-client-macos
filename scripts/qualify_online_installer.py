@@ -15,6 +15,8 @@ The opt-in first-confirmation mode has no API credential. An optional retained
 desktop selection reuses only the full journey's prelaunch verification/staging.
 It never continues the Installer and keeps the product/cleanup result failed;
 its one passive observation does not qualify installation or guest disposal.
+An absent-window capture may sample the same user helper once within the original
+deadline. Only fixed main-thread symbols survive; raw output stays private and is removed.
 """
 import argparse
 import ctypes
@@ -27,6 +29,7 @@ import platform
 import plistlib
 import pwd
 import re
+import resource
 import stat
 import subprocess
 import sys
@@ -145,6 +148,95 @@ def installer_role(command):
             (len(args) == 3 and args[1] == '--channel' and args[2] in ('recommended', 'preview', 'experimental'))):
         return args[0]
     return 'unrecognized'
+
+
+def native_process_identity(pid):
+    """Private libproc birth/owner/path witness; never publish these fields."""
+    require(type(pid) is int and 0 < pid <= 2147483647, 'Invalid sample process')
+    # Darwin proc_info.h: PROC_PIDTBSDINFO (3), struct proc_bsdinfo.
+    class BSDInfo(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint32) for name in (
+            'flags', 'status', 'xstatus', 'pid', 'ppid', 'uid', 'gid', 'ruid',
+            'rgid', 'svuid', 'svgid', 'reserved')] + [
+            ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32)] + [
+            (name, ctypes.c_uint32) for name in ('nfiles', 'pgid', 'jobc', 'tdev', 'tpgid')] + [
+            ('nice', ctypes.c_int32), ('startSeconds', ctypes.c_uint64),
+            ('startMicroseconds', ctypes.c_uint64)]
+    require(ctypes.sizeof(BSDInfo) == 136, 'Unsupported native process identity layout')
+    proc = ctypes.CDLL('/usr/lib/libproc.dylib')
+    proc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                 ctypes.c_void_p, ctypes.c_int]
+    proc.proc_pidinfo.restype = ctypes.c_int
+    proc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    proc.proc_pidpath.restype = ctypes.c_int
+    value = BSDInfo(); path = ctypes.create_string_buffer(4096)
+    require(proc.proc_pidinfo(pid, 3, 0, ctypes.byref(value), ctypes.sizeof(value)) == ctypes.sizeof(value)
+            and value.pid == pid and value.startSeconds > 0 and value.startMicroseconds < 1000000,
+            'The native process birth identity is unavailable')
+    size = proc.proc_pidpath(pid, path, len(path))
+    require(0 < size < len(path), 'The native process executable is unavailable')
+    return {'pid': value.pid, 'uid': value.ruid, 'euid': value.uid,
+            'startedSeconds': value.startSeconds, 'startedMicroseconds': value.startMicroseconds,
+            'executable': os.fsdecode(path.value)}
+
+
+# Exact symbols only. Unknown symbols, addresses, paths and other threads never
+# enter the result. These are observations, not inferred failure categories.
+WAIT_SAMPLE_SYMBOLS = {
+    'AmplifierPackageInstaller': (
+        'userInstall(channel:)', 'specialized userInstall(channel:)',
+        'static PackageAccount.current()', 'static PackageAccount.console()',
+        'static PackageApplication.shared.getter',
+        'closure #1 in variable initialization expression of static PackageApplication.shared'),
+    'SystemConfiguration': ('SCDynamicStoreCopyConsoleUser',),
+    'libsystem_info.dylib': ('getpwuid', 'getpwuid_r'),
+    'AppKit': ('+[NSApplication sharedApplication]', '-[NSApplication init]',
+        '-[NSApplication finishLaunching]', '-[NSApplication setActivationPolicy:]',
+        '-[NSApplication activateIgnoringOtherApps:]', '-[NSAlert runModal]',
+        '-[NSApplication runModalForWindow:]', '-[NSApplication beginModalSessionForWindow:]'),
+    'CoreFoundation': ('CFRunLoopRunSpecific', '__CFRunLoopRun', '__CFRunLoopServiceMachPort',
+        '_CFRunLoopRunSpecificWithOptions'),
+    'libsystem_kernel.dylib': ('mach_msg2_trap', 'mach_msg_trap', '__psynch_cvwait',
+        'semaphore_wait_trap', 'semaphore_timedwait_trap', '__ulock_wait', '__ulock_wait2',
+        '__psynch_mutexwait', 'kevent', 'kevent64'),
+    'libdispatch.dylib': ('_dispatch_sync_f_slow', '_dispatch_group_wait_slow',
+        '_dispatch_semaphore_wait_slow', '_dispatch_mach_send_and_wait_for_reply',
+        '__DISPATCH_WAIT_FOR_QUEUE__'),
+}
+WAIT_SAMPLE_MAX_BYTES = 512 * 1024
+
+
+def sample_frames(text, pid):
+    """Project only fixed main-thread symbols from this process's sample."""
+    require(len(text) <= WAIT_SAMPLE_MAX_BYTES, 'The process sample exceeded its bound')
+    headers = re.findall(r'^Process:\s+AmplifierPackageInstaller \[([0-9]+)\]\s*$', text, re.MULTILINE)
+    require(headers == [str(pid)], 'The process sample identity differs')
+    graph = False; main = False; found = False; frames = set()
+    for line in text.splitlines():
+        if line == 'Call graph:':
+            graph = True
+            continue
+        if line.startswith(('Total number in stack', 'Sort by top of stack', 'Binary Images:')):
+            graph = False
+        if not graph:
+            continue
+        if re.match(r'^\s+[0-9]+ Thread_[0-9]+\b', line):
+            main = bool(re.search(r'\bcom\.apple\.main-thread\b', line))
+            found = found or main
+            continue
+        if main:
+            frame = re.match(r'^[\s+!:|]*[0-9]+ (.{1,240}?)\s+\(in ([A-Za-z0-9_.]{1,64})\)(?: |$)', line)
+            if frame:
+                function, module = frame.groups()
+                if function in WAIT_SAMPLE_SYMBOLS.get(module, ()):
+                    frames.add((module, function))
+    return {'mainThreadObserved': found,
+            'frames': [{'module': module, 'function': function} for module, function in sorted(frames)]}
+
+
+def sample_file_limit():
+    # Child-only output bound, not a permission/entitlement change.
+    resource.setrlimit(resource.RLIMIT_FSIZE, (WAIT_SAMPLE_MAX_BYTES, WAIT_SAMPLE_MAX_BYTES))
 
 
 def native_window_counts(pids, user_pids, deadline):
@@ -539,13 +631,98 @@ class Journey:
             deadline)
         return snapshot
 
+    def sample_installer_wait(self, deadline):
+        """One private, same-account sample at the existing absent-window capture."""
+        result = {'observation': 'pre-deadline-no-confirmation', 'status': 'unsupported',
+                  'attempted': False, 'identityStable': None, 'privateFileCleanup': 'not-created'}
+        path = None; file_identity = None
+        def remaining():
+            return deadline - time.monotonic()
+        def witness(pid):
+            before = native_process_identity(pid)
+            require(before['uid'] == before['euid'] == os.getuid()
+                    and Path('/dev/console').stat().st_uid == os.getuid()
+                    and before['executable'] == str(EXECUTABLE), 'The sample target is not the owned user helper')
+            require(remaining() > 0, 'The sample observation deadline ended')
+            role = self.run(['/bin/ps', '-ww', '-p', str(pid), '-o', 'command='],
+                            timeout=min(0.5, remaining()), check=False)
+            after = native_process_identity(pid)
+            require(before == after and role.returncode == 0
+                    and installer_role(role.stdout.strip()) == 'user-install',
+                    'The sample target changed during its identity check')
+            return before
+        try:
+            # Reserve one second for sampling plus bounded process startup and
+            # both identity checks. Never extend the original observation bound.
+            if remaining() < 4:
+                result['status'] = 'no-budget'
+                return result
+            rows = self.report.get('firstConfirmationObservation', {}).get('processes', [])
+            selected = [row for row in rows if row.get('role') == 'user-install'
+                        and all(row.get(key) is True for key in (
+                            'realUidMatchesCaller', 'effectiveUidMatchesCaller', 'realUidMatchesConsole'))]
+            require(len(selected) == 1, 'No unique owned user helper is available for sampling')
+            pid = selected[0]['pid']; before = witness(pid)
+            if remaining() < 3:
+                result['status'] = 'no-budget'
+                return result
+            with tempfile.NamedTemporaryFile(dir=self.private, prefix='wait-', suffix='.txt', delete=False) as output:
+                path = Path(output.name); file_identity = os.fstat(output.fileno())
+                result['privateFileCleanup'] = 'unconfirmed'
+                require(file_identity.st_uid == os.getuid() and stat.S_ISREG(file_identity.st_mode)
+                        and file_identity.st_nlink == 1 and stat.S_IMODE(file_identity.st_mode) == 0o600,
+                        'The private process sample file is not owned')
+                result['attempted'] = True
+                sampled = subprocess.run(['/usr/bin/sample', str(pid), '1', '10', '-file', str(path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'},
+                    timeout=min(2, remaining() - 0.5), preexec_fn=sample_file_limit, check=False)
+                result['sampleExitCode'] = sampled.returncode
+                after = witness(pid)
+                result['identityStable'] = before == after
+                if before != after:
+                    result['status'] = 'identity-changed'
+                    return result
+                if sampled.returncode != 0:
+                    return result
+                current = os.fstat(output.fileno()); named = path.lstat()
+                require((current.st_dev, current.st_ino) == (named.st_dev, named.st_ino)
+                        and current.st_nlink == 1 and current.st_uid == os.getuid()
+                        and stat.S_ISREG(named.st_mode) and stat.S_IMODE(named.st_mode) == 0o600
+                        and 0 < current.st_size <= WAIT_SAMPLE_MAX_BYTES,
+                        'The private process sample changed or exceeded its bound')
+                projection = sample_frames(os.pread(output.fileno(), current.st_size, 0).decode('utf-8'), pid)
+                result.update(projection)
+                result['status'] = 'sampled' if projection['mainThreadObserved'] else 'unsupported'
+        except subprocess.TimeoutExpired:
+            result['status'] = 'unsupported'
+            result['sampleTimedOut'] = True
+        except Exception:
+            # No exception text, native output, identity fields or paths escape.
+            result['status'] = 'unsupported'
+        finally:
+            if path is not None and file_identity is not None:
+                try:
+                    current = path.lstat()
+                    require((current.st_dev, current.st_ino, current.st_uid) ==
+                            (file_identity.st_dev, file_identity.st_ino, os.getuid())
+                            and stat.S_ISREG(current.st_mode) and current.st_nlink == 1,
+                            'The private sample file changed before cleanup')
+                    path.unlink()
+                    result['privateFileCleanup'] = 'removed'
+                except Exception:
+                    result['privateFileCleanup'] = 'unconfirmed'
+        return result
+
     def observe_first_confirmation(self):
         # Same 90-second first-confirmation bound. One snapshot at confirmation
-        # or at 80 seconds leaves its bounded native reads inside that budget.
+        # or at 80 seconds leaves bounded native reads/sample inside that budget.
+        # Polling continues after an absent-window sample; a late confirmation
+        # remains success, and the earlier sample is not a terminal failure fact.
         started = time.monotonic(); deadline = started + 90; captured = False
         title = 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name
         self.report['firstConfirmationObserved'] = False
-        def capture():
+        def capture(sample_wait=False):
             nonlocal captured
             if captured:
                 return
@@ -556,6 +733,8 @@ class Journey:
                 # An unavailable observation must not mask the original wait or
                 # installer failure, nor expose a native error message.
                 self.report['firstConfirmationObservationError'] = {'errorType': type(error).__name__}
+            if sample_wait:
+                self.report['firstConfirmationWaitSample'] = self.sample_installer_wait(deadline)
         try:
             while time.monotonic() < deadline:
                 require(self.installer.poll() is None, 'Installer exited before its native confirmation')
@@ -566,7 +745,7 @@ class Journey:
                     capture()
                     return
                 if time.monotonic() >= started + 80:
-                    capture()
+                    capture(sample_wait=True)
                 time.sleep(min(1, max(0, deadline - time.monotonic())))
             raise TimeoutError('The original Installer operation has not reached its expected confirmation')
         finally:

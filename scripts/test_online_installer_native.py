@@ -911,7 +911,7 @@ class FirstConfirmationObservationTests(unittest.TestCase):
         return journey
 
     def test_clean_zero_windows_keeps_original_timeout_and_one_passive_snapshot(self):
-        journey = self.observation(); clock = SimpleNamespace(now=0.0)
+        journey = self.observation(); clock = SimpleNamespace(now=0.0); samples = []
         def sleep(seconds):
             self.assertGreaterEqual(seconds, 0)
             clock.now += seconds
@@ -921,12 +921,14 @@ class FirstConfirmationObservationTests(unittest.TestCase):
         with (patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
               patch.object(fixture.time, 'sleep', side_effect=sleep),
               patch.object(journey, 'window', return_value=view) as window,
+              patch.object(journey, 'sample_installer_wait', side_effect=lambda deadline: samples.append((clock.now, deadline))),
               patch.object(journey, 'first_confirmation_snapshot', return_value={'available': True}) as snapshot):
             with self.assertRaises(TimeoutError):
                 journey.observe_first_confirmation()
         self.assertEqual(clock.now, 90.0)
         snapshot.assert_called_once()
         self.assertEqual(snapshot.call_args.args, (90.0,))
+        self.assertEqual(samples, [(80.0, 90.0)])
         self.assertGreater(window.call_count, 0)
         for call in window.call_args_list:
             self.assertEqual(call.args[0] if call.args else call.kwargs.get('action', 'inspect'), 'inspect')
@@ -959,14 +961,42 @@ class FirstConfirmationObservationTests(unittest.TestCase):
         with (patch.object(fixture.time, 'monotonic', return_value=0),
               patch.object(fixture.pwd, 'getpwuid', return_value=SimpleNamespace(pw_name='runner')),
               patch.object(journey, 'window', return_value=view) as window,
+              patch.object(journey, 'sample_installer_wait') as sample,
               patch.object(journey, 'first_confirmation_snapshot', return_value={'available': True}) as snapshot):
             journey.observe_first_confirmation()
         window.assert_called_once_with(button='Continue', title=title, deadline=90)
         snapshot.assert_called_once_with(90)
+        sample.assert_not_called()
         self.assertTrue(journey.report['firstConfirmationObserved'])
         self.assertFalse(journey.report['ok'])
         self.assertNotIn(title, json.dumps(journey.report))
         self.assertNotIn('PRIVATE-EXTRA-TEXT', json.dumps(journey.report))
+
+    def test_one_passive_sample_preserves_late_confirmation_before_original_deadline(self):
+        journey = self.observation(); clock = SimpleNamespace(now=0.0); samples = []
+        title = 'Set up Amplifier for runner'
+        def sleep(seconds):
+            self.assertLessEqual(seconds, 90.0 - clock.now)
+            clock.now += seconds
+        def window(**kwargs):
+            self.assertEqual(kwargs, {'button': 'Continue', 'title': title, 'deadline': 90.0})
+            return {'present': clock.now >= 85.0, 'pid': 123, 'texts': [title],
+                    'buttons': [{'name': 'Continue', 'enabled': True}]}
+        def sample(deadline):
+            samples.append((clock.now, deadline))
+            clock.now += 1.0
+        with (patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
+              patch.object(fixture.time, 'sleep', side_effect=sleep),
+              patch.object(fixture.pwd, 'getpwuid', return_value=SimpleNamespace(pw_name='runner')),
+              patch.object(journey, 'window', side_effect=window),
+              patch.object(journey, 'sample_installer_wait', side_effect=sample),
+              patch.object(journey, 'first_confirmation_snapshot', return_value={}) as snapshot):
+            journey.observe_first_confirmation()
+        self.assertEqual(samples, [(80.0, 90.0)])
+        snapshot.assert_called_once_with(90.0)
+        self.assertEqual(clock.now, 85.0)
+        self.assertTrue(journey.report['firstConfirmationObserved'])
+        self.assertFalse(journey.report['ok'])
 
     def test_window_clamps_each_subprocess_to_remaining_deadline(self):
         for action in ('inspect', 'click'):
@@ -1252,6 +1282,10 @@ console.log(run(['com.microsoft.amplifier.online-installer']));
     @unittest.skipUnless(sys.platform == 'darwin', 'Requires the native macOS APIs')
     def test_native_counts_for_own_process_preserve_closed_unknown_or_count_shape(self):
         pid = os.getpid()
+        identity = fixture.native_process_identity(pid)
+        self.assertEqual((identity['pid'], identity['uid'], identity['euid']), (pid, os.getuid(), os.geteuid()))
+        self.assertTrue(Path(identity['executable']).is_absolute())
+        self.assertEqual(identity, fixture.native_process_identity(pid))
         result = fixture.native_window_counts([pid], [pid], time.monotonic() + 2)
         required = {'callerAXTrusted', 'permissionRequested', 'screenCapturePreflightAllowed',
                     'directAX', 'directAXTruncated', 'windowListAvailable'}
@@ -1294,6 +1328,219 @@ console.log(run(['com.microsoft.amplifier.online-installer']));
             self.assertLessEqual(count['onScreen'], count['total'])
         else:
             self.assertNotIn('windowCounts', result)
+
+
+class FirstConfirmationWaitSampleTests(unittest.TestCase):
+    def sample_text(self, pid=123):
+        return f'''Process: AmplifierPackageInstaller [{pid}]
+Path: /private/PRIVATE-PATH/AmplifierPackageInstaller
+Call graph:
+    100 Thread_1 DispatchQueue_1: com.apple.main-thread (serial)
+    + 100 userInstall(channel:) (in AmplifierPackageInstaller) + 42 [0x1234]
+    + 100 -[NSAlert runModal] (in AppKit) + 10 [0x2345]
+    + 100 -[NSAlert runModal] (in AppKit) + 20 [0x3456]
+    + 100 PRIVATE-FUNCTION (in AppKit) + 0
+    + 100 mach_msg2_trap (in PRIVATE_MODULE) + 0
+    50 Thread_2 PRIVATE-THREAD
+    + 50 semaphore_wait_trap (in libsystem_kernel.dylib) + 0
+Binary Images:
+    + 100 CFRunLoopRunSpecific (in CoreFoundation) + 0 PRIVATE-IMAGE
+'''
+
+    def test_parser_retains_only_exact_main_thread_symbols_and_no_private_content(self):
+        self.assertEqual(fixture.sample_frames(self.sample_text(), 123), {
+            'mainThreadObserved': True, 'frames': [
+                {'module': 'AmplifierPackageInstaller', 'function': 'userInstall(channel:)'},
+                {'module': 'AppKit', 'function': '-[NSAlert runModal]'}]})
+        other_thread = self.sample_text().replace('com.apple.main-thread', 'PRIVATE-OTHER-QUEUE')
+        self.assertEqual(fixture.sample_frames(other_thread, 123), {'mainThreadObserved': False, 'frames': []})
+        no_graph = self.sample_text().replace('Call graph:', 'PRIVATE-UNSUPPORTED-GRAPH')
+        self.assertEqual(fixture.sample_frames(no_graph, 123), {'mainThreadObserved': False, 'frames': []})
+        for invalid in (self.sample_text(456), self.sample_text() + 'Process: AmplifierPackageInstaller [123]\n',
+                        'x' * (fixture.WAIT_SAMPLE_MAX_BYTES + 1)):
+            with self.subTest(length=len(invalid)), self.assertRaises(ValueError):
+                fixture.sample_frames(invalid, 123)
+
+    def test_native_birth_reader_refuses_incomplete_or_changed_identity(self):
+        for failure in (None, 'short-info', 'different-pid', 'missing-birth', 'invalid-microseconds',
+                        'empty-path', 'truncated-path'):
+            with self.subTest(failure=failure):
+                proc = unittest.mock.MagicMock()
+                def info(pid, flavor, arg, pointer, size):
+                    self.assertEqual((pid, flavor, arg, size), (123, 3, 0, 136))
+                    value = pointer._obj
+                    value.pid = 124 if failure == 'different-pid' else pid
+                    value.ruid = 501; value.uid = 502
+                    value.startSeconds = 0 if failure == 'missing-birth' else 100
+                    value.startMicroseconds = 1000000 if failure == 'invalid-microseconds' else 25
+                    return size - 1 if failure == 'short-info' else size
+                def path(pid, buffer, size):
+                    self.assertEqual((pid, size), (123, 4096))
+                    buffer.value = b'/private/PRIVATE-EXECUTABLE'
+                    return 0 if failure == 'empty-path' else size if failure == 'truncated-path' else len(buffer.value)
+                proc.proc_pidinfo.side_effect = info
+                proc.proc_pidpath.side_effect = path
+                with patch.object(fixture.ctypes, 'CDLL', return_value=proc):
+                    if failure:
+                        with self.assertRaises(ValueError): fixture.native_process_identity(123)
+                    else:
+                        self.assertEqual(fixture.native_process_identity(123), {'pid': 123, 'uid': 501, 'euid': 502,
+                            'startedSeconds': 100, 'startedMicroseconds': 25,
+                            'executable': '/private/PRIVATE-EXECUTABLE'})
+        for pid in (True, 0, -1, 2147483648):
+            with self.subTest(pid=pid), patch.object(fixture.ctypes, 'CDLL') as native:
+                with self.assertRaises(ValueError): fixture.native_process_identity(pid)
+                native.assert_not_called()
+
+    def sample_case(self, *, rows=None, identity_changes=None, identities=None, console_uid=None,
+                    role='user-install', budget=10.0, role_elapsed=0.0, outcome='success'):
+        with tempfile.TemporaryDirectory() as temporary:
+            journey = fixture.Journey.__new__(fixture.Journey); journey.private = Path(temporary)
+            row = {'pid': 123, 'role': 'user-install', 'realUidMatchesCaller': True,
+                   'effectiveUidMatchesCaller': True, 'realUidMatchesConsole': True}
+            journey.report = {'firstConfirmationObservation': {'processes': [row] if rows is None else rows}}
+            identity = {'pid': 123, 'uid': os.getuid(), 'euid': os.getuid(),
+                        'startedSeconds': 100, 'startedMicroseconds': 25, 'executable': str(fixture.EXECUTABLE)}
+            identity.update(identity_changes or {})
+            clock = SimpleNamespace(now=0.0); assertion_failures = []
+            def checked(function):
+                def invoke(*args, **kwargs):
+                    try:
+                        return function(*args, **kwargs)
+                    except AssertionError as error:
+                        assertion_failures.append(error)
+                        raise
+                return invoke
+            original_stat = Path.stat
+            def stat(path, *args, **kwargs):
+                if str(path) == '/dev/console':
+                    return SimpleNamespace(st_uid=os.getuid() if console_uid is None else console_uid)
+                return original_stat(path, *args, **kwargs)
+            def read_role(command, **kwargs):
+                self.assertEqual(command, ['/bin/ps', '-ww', '-p', '123', '-o', 'command='])
+                self.assertGreater(kwargs['timeout'], 0)
+                self.assertLessEqual(kwargs['timeout'], min(0.5, budget - clock.now))
+                self.assertFalse(kwargs['check'])
+                clock.now += role_elapsed
+                return SimpleNamespace(stdout=str(fixture.EXECUTABLE) + ' ' + role, returncode=0)
+            def sample(command, **kwargs):
+                self.assertEqual(command[:5], ['/usr/bin/sample', '123', '1', '10', '-file'])
+                path = Path(command[5])
+                self.assertEqual(path.parent, journey.private)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.stat().st_uid, os.getuid())
+                for stream in ('stdin', 'stdout', 'stderr'):
+                    self.assertEqual(kwargs[stream], subprocess.DEVNULL)
+                self.assertEqual(kwargs['env'], {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'})
+                self.assertIs(kwargs['preexec_fn'], fixture.sample_file_limit)
+                self.assertGreater(kwargs['timeout'], 0)
+                self.assertLessEqual(kwargs['timeout'], min(2, budget - clock.now - 0.5))
+                self.assertFalse(kwargs['check'])
+                content = self.sample_text(456 if outcome == 'wrong-header' else 123)
+                path.write_text('x' * (fixture.WAIT_SAMPLE_MAX_BYTES + 1) if outcome == 'oversize' else content)
+                if outcome == 'replacement':
+                    path.rename(path.with_suffix('.held'))
+                    path.write_text('PRIVATE-REPLACEMENT')
+                if outcome == 'timeout':
+                    raise subprocess.TimeoutExpired('PRIVATE-COMMAND', 2, output='PRIVATE-OUTPUT', stderr='PRIVATE-ERROR')
+                return SimpleNamespace(returncode=7 if outcome == 'nonzero' else 0)
+            with (patch.object(Path, 'stat', stat),
+                  patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
+                  patch.object(fixture, 'native_process_identity', return_value=identity, side_effect=identities) as native,
+                  patch.object(journey, 'run', side_effect=checked(read_role)) as process,
+                  patch.object(fixture.subprocess, 'run', side_effect=checked(sample)) as sampled,
+                  patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': 'PRIVATE-KEY'})):
+                result = journey.sample_installer_wait(budget)
+            if assertion_failures:
+                raise assertion_failures[0]
+            self.assertTrue(set(result) <= {'observation', 'status', 'attempted', 'identityStable',
+                'privateFileCleanup', 'sampleExitCode', 'sampleTimedOut', 'mainThreadObserved', 'frames'})
+            self.assertNotIn('PRIVATE-', json.dumps(result))
+            self.assertNotIn(temporary, json.dumps(result))
+            return result, {'native': native.call_count, 'roles': process.call_count, 'samples': sampled.call_count,
+                            'remainingFiles': len(list(journey.private.iterdir()))}
+
+    def test_one_owned_sample_retains_finite_projection_and_removes_private_file(self):
+        result, calls = self.sample_case()
+        self.assertEqual(result, {'observation': 'pre-deadline-no-confirmation', 'status': 'sampled',
+            'attempted': True, 'identityStable': True, 'privateFileCleanup': 'removed', 'sampleExitCode': 0,
+            **fixture.sample_frames(self.sample_text(), 123)})
+        self.assertEqual(calls, {'native': 4, 'roles': 2, 'samples': 1, 'remainingFiles': 0})
+        with patch.object(fixture.resource, 'setrlimit') as limit:
+            fixture.sample_file_limit()
+        limit.assert_called_once_with(fixture.resource.RLIMIT_FSIZE, (512 * 1024, 512 * 1024))
+
+    def test_ambiguous_or_unowned_targets_are_never_sampled(self):
+        row = {'pid': 123, 'role': 'user-install', 'realUidMatchesCaller': True,
+               'effectiveUidMatchesCaller': True, 'realUidMatchesConsole': True}
+        cases = [[], [row, dict(row, pid=124)], [dict(row, role='install')]]
+        cases += [[dict(row, **{key: value})] for key in
+                  ('realUidMatchesCaller', 'effectiveUidMatchesCaller', 'realUidMatchesConsole')
+                  for value in (False, 1)]
+        for rows in cases:
+            with self.subTest(rows=rows):
+                result, calls = self.sample_case(rows=rows)
+                self.assertEqual(result['status'], 'unsupported')
+                self.assertFalse(result['attempted'])
+                self.assertEqual(calls, {'native': 0, 'roles': 0, 'samples': 0, 'remainingFiles': 0})
+        for changes in ({'uid': os.getuid() + 1}, {'euid': os.getuid() + 1}, {'executable': '/private/PRIVATE-OTHER'}):
+            with self.subTest(changes=changes):
+                result, calls = self.sample_case(identity_changes=changes)
+                self.assertFalse(result['attempted']); self.assertEqual(calls['samples'], 0)
+                self.assertEqual(calls['remainingFiles'], 0)
+        for kwargs in ({'console_uid': os.getuid() + 1}, {'role': 'install'},
+                       {'role': 'user-install --PRIVATE-ARGUMENT'}):
+            with self.subTest(kwargs=kwargs):
+                result, calls = self.sample_case(**kwargs)
+                self.assertFalse(result['attempted']); self.assertEqual(calls['samples'], 0)
+
+    def test_birth_reuse_before_or_after_sample_never_accepts_projection(self):
+        old = {'pid': 123, 'uid': os.getuid(), 'euid': os.getuid(), 'startedSeconds': 100,
+               'startedMicroseconds': 25, 'executable': str(fixture.EXECUTABLE)}
+        newer = dict(old, startedMicroseconds=26)
+        for identities, expected_samples, expected_status in (([old, newer], 0, 'unsupported'),
+                                                              ([old, old, newer, newer], 1, 'identity-changed')):
+            with self.subTest(expected_samples=expected_samples):
+                result, calls = self.sample_case(identities=identities)
+                self.assertEqual(result['status'], expected_status)
+                self.assertEqual(calls['samples'], expected_samples)
+                self.assertNotIn('frames', result)
+                self.assertEqual(calls['remainingFiles'], 0)
+                if expected_samples:
+                    self.assertIs(result['identityStable'], False)
+
+    def test_insufficient_budget_is_explicit_without_creating_sample_file(self):
+        for kwargs, native_count in (({'budget': 3.9}, 0), ({'budget': 4, 'role_elapsed': 1.2}, 2)):
+            with self.subTest(kwargs=kwargs):
+                result, calls = self.sample_case(**kwargs)
+                self.assertEqual(result['status'], 'no-budget')
+                self.assertFalse(result['attempted'])
+                self.assertEqual(result['privateFileCleanup'], 'not-created')
+                self.assertEqual(calls['samples'], 0); self.assertEqual(calls['native'], native_count)
+                self.assertEqual(calls['remainingFiles'], 0)
+
+    def test_timeout_nonzero_oversize_and_wrong_header_preserve_cleanup_without_raw_output(self):
+        for outcome in ('timeout', 'nonzero', 'oversize', 'wrong-header'):
+            with self.subTest(outcome=outcome):
+                result, calls = self.sample_case(outcome=outcome)
+                self.assertEqual(result['status'], 'unsupported')
+                self.assertTrue(result['attempted'])
+                self.assertEqual(result['privateFileCleanup'], 'removed')
+                self.assertNotIn('frames', result)
+                self.assertEqual(calls['samples'], 1); self.assertEqual(calls['remainingFiles'], 0)
+                if outcome == 'timeout':
+                    self.assertIs(result['sampleTimedOut'], True)
+                    self.assertIsNone(result['identityStable'])
+                if outcome == 'nonzero':
+                    self.assertEqual(result['sampleExitCode'], 7)
+
+    def test_cleanup_refuses_replacement_without_deleting_other_named_file(self):
+        result, calls = self.sample_case(outcome='replacement')
+        self.assertEqual(result['status'], 'unsupported')
+        self.assertEqual(result['privateFileCleanup'], 'unconfirmed')
+        self.assertEqual(calls['samples'], 1)
+        self.assertEqual(calls['remainingFiles'], 2)
+        self.assertNotIn('frames', result)
 
 
 class PrivateCleanupTests(unittest.TestCase):
