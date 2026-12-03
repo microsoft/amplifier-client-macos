@@ -48,6 +48,8 @@ enum ConnectionAction { case pause, resume, forget }
     private let guidedConnection: (() -> Void)?
     private let openWorkspace: ((String, String) throws -> Void)?
     private let useThisMac: (() -> Void)?
+    private let repairLocal: ((String) -> Void)?
+    private let repairButton = NSButton(title: "Repair Amplifier…", target: nil, action: nil)
     private let pair: ((String, @escaping (String) -> Void) async throws -> String)?
     private let connect: (String, String, String) throws -> Void
     private let connectionAction: ((ConnectionAction, String) throws -> Void)?
@@ -55,11 +57,11 @@ enum ConnectionAction { case pause, resume, forget }
     private let forgetButton = NSButton(title: "Forget…", target: nil, action: nil)
 
     init(defaults: UserDefaults, recoveryPath: String?, artwork: @escaping (String, String, String) -> NSImage?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
         self.defaults = defaults; self.artwork = artwork
         self.selectService = selectService; self.renameService = renameService
         self.guidedConnection = guidedConnection
-        self.openWorkspace = openWorkspace; self.useThisMac = useThisMac
+        self.openWorkspace = openWorkspace; self.useThisMac = useThisMac; self.repairLocal = repairLocal
         self.preferenceChanged = preferenceChanged; self.connect = connect; self.connectionAction = connectionAction; self.pair = pair; self.manageDevices = manageDevices
         let window = EditingWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 508),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -213,7 +215,13 @@ enum ConnectionAction { case pause, resume, forget }
             file.frame = NSRect(x: 232, y: 244, width: 260, height: 32); file.bezelStyle = .rounded
             connection.addSubview(file)
         }
-        connection.addSubview(label(openWorkspace == nil ? "Approve this Mac in that service’s browser. Other connections stay active." : "Sign in normally in the workspace. Tempo uses separate device approval.", y: 202, secondary: true))
+        connection.addSubview(label(openWorkspace == nil ? "Approve this Mac in that service’s browser. Other connections stay active." : "Sign in normally in the workspace. Tempo uses separate device approval.", y: 202, width: repairLocal == nil ? 492 : 232, secondary: true))
+        if repairLocal != nil {
+            repairButton.frame = NSRect(x: 246, y: 204, width: 246, height: 28)
+            repairButton.bezelStyle = .rounded; repairButton.target = self; repairButton.action = #selector(repairSelectedComputer)
+            repairButton.setAccessibilityLabel("Repair Amplifier on the selected local computer")
+            connection.addSubview(repairButton)
+        }
         manualButton.frame = NSRect(x: 16, y: 174, width: 210, height: 28)
         manualButton.isBordered = false; manualButton.alignment = .left; manualButton.contentTintColor = .linkColor
         manualButton.target = self; manualButton.action = #selector(toggleManual)
@@ -263,6 +271,10 @@ enum ConnectionAction { case pause, resume, forget }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     @objc private func openLocalComputer() { useThisMac?() }
+    @objc private func repairSelectedComputer() {
+        guard repairButton.isEnabled, pairingTask == nil, let record = editedService, record.managedLocal != nil else { return }
+        repairLocal?(record.id)
+    }
     @objc private func openSelectedWorkspace() {
         do { try openWorkspace?(address.stringValue, serviceName.stringValue); didRegister(address.stringValue); result.stringValue = "" }
         catch { result.textColor = .systemRed; result.stringValue = error.localizedDescription }
@@ -270,10 +282,15 @@ enum ConnectionAction { case pause, resume, forget }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {
         if let catalogError {
             result.stringValue = catalogError; result.textColor = .systemRed
-            [servicePicker, defaultButton, addServiceButton, pairingButton, manualButton, renameButton, pauseButton, forgetButton].forEach { $0.isEnabled = false }
+            [servicePicker, defaultButton, addServiceButton, pairingButton, manualButton, renameButton, pauseButton, forgetButton, repairButton].forEach { $0.isEnabled = false }
             manualControls.forEach { ($0 as? NSControl)?.isEnabled = false }
             return
         }
+        // A fresh catalog read ends its earlier refusal. Keep an active
+        // connection's Cancel available, while manual entry stays fenced.
+        pairingButton.isEnabled = true
+        manualButton.isEnabled = pairingTask == nil
+        manualControls.forEach { ($0 as? NSControl)?.isEnabled = pairingTask == nil }
         let changed = records != services || preferredID != displayedPreferredID
         services = records; self.statuses = statuses; displayedPreferredID = preferredID
         if changed {
@@ -425,6 +442,7 @@ enum ConnectionAction { case pause, resume, forget }
     private func refreshConnectionActions() {
         let busy = pairingTask != nil
         let record = editedService
+        repairButton.isEnabled = !busy && record?.managedLocal != nil && repairLocal != nil
         let available = connectionAction != nil && record != nil && !busy
         pauseButton.title = record?.paused == true ? "Resume" : "Disconnect"
         pauseButton.isEnabled = available; forgetButton.isEnabled = available

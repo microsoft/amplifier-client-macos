@@ -170,6 +170,15 @@ Quit remains a real quit; this is not a keep-alive service or crash restart loop
 
 ## Connection approval and updates
 
+**Repair This Mac…** in the native File menu uses the single explicitly managed
+local installation; if more than one is present, open Computers to choose one.
+The selected local computer's **Repair Amplifier…** control never chooses the
+default or a remote computer instead. Repair opens the existing native plan,
+with no generic preliminary Continue. It preserves paused connections and
+stopped services; unverified identity or HTTPS trust leads to clear signed-package
+guidance rather than an automatic elevated or repeated operation. Web settings
+has no native Repair bridge and must not imply otherwise.
+
 The standard online package uses Apple Installer and one confirmation of the
 actual **Install Amplifier**, **Update Amplifier** or **Repair Amplifier** action
 returned by Unified. Show its selected version, installed version when known,

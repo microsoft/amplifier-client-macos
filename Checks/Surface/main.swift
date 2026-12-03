@@ -610,10 +610,14 @@ MainActor.assumeIsolated {
     var catalog = ServiceRegistry()
     let office = try! catalog.register(address: "https://office.example", name: "Office", reapproved: false)
     let lab = try! catalog.register(address: "http://localhost:8941", name: "Local", reapproved: false)
+    var localRecord = lab
+    localRecord.managedLocal = try! ManagedLocalInstallation(root: "/example/installed", home: "/example/data", origin: lab.address)
+    catalog.replace(localRecord)
     precondition(catalog.preferredID == office.id, "Adding a computer must preserve the existing default")
     catalog.preferredID = lab.id
     var managed: SettingsWindow!
     var changedIDs: [String] = []
+    var repairIDs: [String] = []
     @MainActor func refreshServices() { managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [office.id: "Ready", lab.id: "Unavailable"]) }
     managed = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in },
         connectionAction: { action, id in
@@ -624,7 +628,7 @@ MainActor.assumeIsolated {
         renameService: { id, name in
             var record = catalog.services.first { $0.id == id }!; record.name = name
             catalog.replace(record); refreshServices()
-        }, connect: { address, _, name in
+        }, repairLocal: { id in repairIDs.append(id) }, connect: { address, _, name in
             try catalog.register(address: address, name: name, reapproved: false); refreshServices()
         })
     refreshServices(); managed.showConnection()
@@ -632,12 +636,28 @@ MainActor.assumeIsolated {
     let page = managedTabs.tabViewItems[2].view!
     let servicePicker = page.subviews.compactMap { $0 as? NSPopUpButton }.first!
     let serviceButtons = page.subviews.compactMap { $0 as? NSButton }
+    let repair = serviceButtons.first { $0.title == "Repair Amplifier…" }!
+    precondition(repair.isEnabled)
+    repair.performClick(nil)
+    precondition(repairIDs == [lab.id] && catalog.preferredID == lab.id && !catalog.services[1].paused,
+                 "Repair captures only the managed local selection, without changing its preferences")
+    managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [:], catalogError: "Saved computers are unavailable.")
+    NSApp.sendAction(repair.action!, to: repair.target, from: repair)
+    precondition(!repair.isEnabled && repairIDs == [lab.id], "Unreadable saved computers cannot authorize Repair")
+    refreshServices()
+    precondition(repair.isEnabled)
+    precondition(serviceButtons.first { $0.title == "Use an access token…" }!.isEnabled &&
+                 serviceButtons.first { $0.title == "Connect" }!.isEnabled,
+                 "A fresh catalog read restores the ordinary connection controls")
     let addressField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Amplifier address" }!
     let nameField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Service name" }!
     precondition(servicePicker.numberOfItems == 2 && !addressField.isEnabled)
     let makeDefault = serviceButtons.first { $0.accessibilityLabel() == "Make this computer the default" }!
     precondition(catalog.preferredID == lab.id && !makeDefault.isEnabled)
     servicePicker.selectItem(at: 0); NSApp.sendAction(servicePicker.action!, to: servicePicker.target, from: servicePicker)
+    precondition(!repair.isEnabled)
+    NSApp.sendAction(repair.action!, to: repair.target, from: repair)
+    precondition(repairIDs == [lab.id], "Remote selections cannot request local Repair even through a stale control action")
     precondition(catalog.preferredID == lab.id && addressField.stringValue == office.address && makeDefault.isEnabled,
                  "Inspecting another computer must not change the default destination")
     refreshServices()
@@ -650,6 +670,7 @@ MainActor.assumeIsolated {
     precondition(changedIDs == [office.id] && catalog.services[0].paused && !catalog.services[1].paused)
     servicePause.performClick(nil)
     serviceButtons.first { $0.title == "Add…" }!.performClick(nil)
+    precondition(!repair.isEnabled, "A new address is not an installed local Repair target")
     addressField.stringValue = "https://third.example"; nameField.stringValue = "Third service"
     refreshServices()
     precondition(addressField.stringValue == "https://third.example" && nameField.stringValue == "Third service" && addressField.isEnabled)

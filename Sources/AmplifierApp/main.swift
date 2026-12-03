@@ -3,6 +3,7 @@ import AppKit
 import Carbon
 import ClientCore
 import HostSetupKit
+import PackageInstallerKit
 import WorkspaceKit
 import CryptoKit
 import Darwin
@@ -223,6 +224,7 @@ enum Keychain {
         file.addItem(withTitle: "Switch Computer…", action: #selector(switchWorkspaceComputer), keyEquivalent: "").target = self
         file.addItem(withTitle: "Manage Computers…", action: #selector(showServiceSettings), keyEquivalent: "").target = self
         file.addItem(withTitle: "Use This Mac…", action: #selector(showLocalComputer), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Repair This Mac…", action: #selector(repairThisMac), keyEquivalent: "").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = section("Edit")
@@ -955,6 +957,44 @@ enum Keychain {
         let alert = NSAlert(); alert.messageText = "Amplifier needs attention"
         alert.informativeText = error.localizedDescription; alert.addButton(withTitle: "OK"); alert.runModal()
     }
+    @objc private func repairThisMac() {
+        // File's local action never uses a remote/default computer as a target.
+        let local = registry.services.filter { $0.managedLocal != nil }
+        guard local.count == 1 else { showServiceSettings(); return }
+        repairLocalComputer(local[0].id)
+    }
+    private func repairLocalComputer(_ id: String) {
+        guard registryReady, !localOperation, !quitting,
+              let service = registry.services.first(where: { $0.id == id }), let local = service.managedLocal else { return }
+        localOperation = true
+        Task {
+            defer { localOperation = false }
+            do {
+                try requireAvailableInstaller()
+                let entry = try await Task.detached { try OnlineBootstrap.repairEntry(for: local) }.value
+                guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
+                    throw CompanionError.changedService
+                }
+                try requireAvailableInstaller()
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.arguments = entry.arguments
+                configuration.createsNewApplicationInstance = false
+                let _: NSRunningApplication = try await withCheckedThrowingContinuation { continuation in
+                    NSWorkspace.shared.openApplication(at: entry.application, configuration: configuration) { app, error in
+                        if let error { continuation.resume(throwing: error) }
+                        else if let app { continuation.resume(returning: app) }
+                        else { continuation.resume(throwing: OnlineBootstrap.repairUnavailable) }
+                    }
+                }
+            } catch { showLocalError(error) }
+        }
+    }
+    private func requireAvailableInstaller() throws {
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.amplifier.online-installer")
+            .allSatisfy({ $0.isTerminated }) else {
+            throw PackageFailure.refused("Amplifier Setup is already open. Finish that operation before starting another Repair.")
+        }
+    }
     @objc private func showLocalComputer() {
         guard !localOperation else { startupWindow?.show(); return }
         guard registryReady else { showServiceSettings(); return }
@@ -1125,7 +1165,7 @@ enum Keychain {
                     var next = self.registry
                     let service = try next.registerWorkspace(address: address, name: name)
                     try self.saveRegistry(next); self.connect(); self.openWorkspace(service)
-                }, useThisMac: { [weak self] in self?.showLocalComputer() }, pair: { address, showCode in
+                }, useThisMac: { [weak self] in self?.showLocalComputer() }, repairLocal: { [weak self] id in self?.repairLocalComputer(id) }, pair: { address, showCode in
                     let endpoint = try Endpoint(address)
                     var random = [UInt8](repeating: 0, count: 32)
                     guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw PairingError.unavailable }
