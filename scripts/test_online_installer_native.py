@@ -516,7 +516,7 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
     def test_app_only_fresh_guards_precede_acquisition_and_only_desktop_startup_is_admitted(self):
         for blocked in (None, 'host', 'profile', 'preferences', 'running-app', 'console', 'elevated', 'embedded-host', 'auto-update'):
             with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary); journey = self.journey(root)
+                root = Path(temporary).resolve(); journey = self.journey(root)
                 profile = root / 'owned-profile'
                 if blocked == 'profile': profile.mkdir()
                 handoff = object(); source = SimpleNamespace(shared_module=unittest.mock.Mock(return_value=handoff))
@@ -572,7 +572,7 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
     def test_startup_requires_observed_intel_slice_and_onscreen_window(self):
         for case in ('visible', 'hidden', 'arm-slice', 'changed-birth', 'truncated'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
-                journey = self.journey(Path(temporary)); journey.desktop_app = journey.private / 'Amplifier.app'
+                journey = self.journey(Path(temporary).resolve()); journey.desktop_app = journey.private / 'Amplifier.app'
                 identity = {'pid': 123, 'uid': os.getuid(), 'euid': os.getuid(), 'startedSeconds': 100,
                             'startedMicroseconds': 1, 'executable': str(journey.desktop_app / 'Contents/MacOS/Amplifier')}
                 process = unittest.mock.Mock(pid=123, poll=lambda: None); clock = SimpleNamespace(now=0.0)
@@ -606,7 +606,7 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
     def test_normal_quit_refusal_or_timeout_is_distinct_from_forced_cleanup(self):
         for outcome in ('normal', 'refused', 'timeout', 'invalid', 'changed'):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
-                journey = self.journey(Path(temporary)); alive = SimpleNamespace(value=True)
+                journey = self.journey(Path(temporary).resolve()); alive = SimpleNamespace(value=True)
                 process = unittest.mock.Mock(pid=123, poll=lambda: None if alive.value else 0)
                 journey.desktop = process
                 def wait(timeout):
@@ -634,7 +634,7 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
     def test_actual_process_witness_refuses_reused_birth_or_changed_console(self):
         for changed in (None, 'birth', 'console', 'exited'):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
-                journey = self.journey(Path(temporary))
+                journey = self.journey(Path(temporary).resolve())
                 identity = {'pid': 123, 'uid': 501, 'euid': 501, 'startedSeconds': 100,
                             'startedMicroseconds': 25, 'executable': '/synthetic/Amplifier'}
                 journey.desktop = SimpleNamespace(pid=123, poll=lambda: 0 if changed == 'exited' else None)
@@ -651,7 +651,7 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
 
     def test_owned_path_cleanup_refuses_replacement_foreign_mode_and_symlink_roots(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary); owner = root / 'owned'; owner.mkdir(mode=0o700)
+            root = Path(temporary).resolve(); owner = root / 'owned'; owner.mkdir(mode=0o700)
             outside = root / 'outside'; outside.write_text('preserve')
             (owner / 'file').write_text('owned')
             (owner / 'link').symlink_to(outside)
@@ -672,7 +672,7 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
 
     def test_cleanup_binds_full_open_parent_identity_not_only_inode(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / 'owned'; path.write_text('preserve')
+            path = Path(temporary).resolve() / 'owned'; path.write_text('preserve')
             identity = fixture.owned_path_identity(path)
             parent = path.parent.lstat()
             for field, value in (('st_dev', parent.st_dev + 1), ('st_uid', parent.st_uid + 1),
@@ -710,7 +710,7 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
     def test_unconfirmed_helpers_preserve_profiles_and_forced_cleanup_never_qualifies(self):
         for mode in ('normal', 'forced', 'unknown-helper', 'changed-parent'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary); journey = self.journey(root)
+                root = Path(temporary).resolve(); journey = self.journey(root)
                 profile = root / 'new-profile'; profile.mkdir(mode=0o700)
                 journey.desktop_app = journey.private / 'Amplifier.app'; journey.desktop_app.mkdir()
                 journey.desktop_profile_admitted = True; journey.report['ok'] = True
@@ -739,7 +739,7 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
     def test_original_transport_cleanup_requires_its_bound_digest(self):
         for changed in (False, True):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
-                journey = self.journey(Path(temporary)); journey.desktop_profile_admitted = True
+                journey = self.journey(Path(temporary).resolve()); journey.desktop_profile_admitted = True
                 original = journey.output / 'desktop-original'; original.mkdir(mode=0o700)
                 transport = original.with_suffix('.transport.zip'); transport.write_bytes(b'owned original transport')
                 journey.report = {'ok': True, 'desktopOriginal': {'proof': {'transportSha256': fixture.common.sha(transport)}}}
