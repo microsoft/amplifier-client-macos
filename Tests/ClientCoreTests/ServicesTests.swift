@@ -71,6 +71,56 @@ final class ServicesTests: XCTestCase {
         let new = try RegisteredService(address: a.address)
         XCTAssertFalse(target.matches(service: new, hostIdentity: "same-host"), "Forget/re-add must not retarget a captured draft")
     }
+    func testRestoredDraftTargetPreservesExactIdentityAcrossServiceChanges() throws {
+        var registry = ServiceRegistry()
+        let original = try registry.register(address: "https://draft.example:443", name: "Original", reapproved: false)
+        let other = try registry.register(address: "https://other.example", name: "Other", reapproved: false)
+        for sessionID in [nil, "", "chat|A: café"] as [String?] {
+            let target = ServiceTarget(service: original, hostIdentity: "host|original", sessionID: sessionID)
+            let restored = try JSONDecoder().decode(ServiceTarget.self, from: JSONEncoder().encode(target))
+            XCTAssertEqual(restored, target); XCTAssertEqual(restored.key, target.key)
+            XCTAssertEqual(restored.sessionID, sessionID)
+            XCTAssertEqual(restored.address, "https://draft.example:443", "Keep the saved credential-account spelling")
+            registry.preferredID = other.id
+            XCTAssertTrue(restored.matches(service: original, hostIdentity: "host|original"))
+            XCTAssertFalse(restored.matches(service: other, hostIdentity: "host|original"))
+            var renamed = original; renamed.name = "New name"; registry.replace(renamed)
+            XCTAssertTrue(restored.matches(service: renamed, hostIdentity: "host|original"))
+            renamed.paused = true; registry.replace(renamed)
+            XCTAssertFalse(restored.matches(service: renamed, hostIdentity: "host|original"))
+            renamed.paused = false
+            XCTAssertFalse(restored.matches(service: renamed, hostIdentity: "replacement-host"))
+            let replacement = try RegisteredService(address: original.address, name: original.name)
+            XCTAssertFalse(restored.matches(service: replacement, hostIdentity: "host|original"), "Re-adding the same origin must not retarget restored input")
+            XCTAssertEqual(registry.preferredID, other.id)
+        }
+    }
+    func testPersistedDraftTargetRejectsInvalidOrNoncanonicalIdentity() throws {
+        let service = try RegisteredService(address: "https://draft.example:8443")
+        let target = ServiceTarget(service: service, hostIdentity: "host", sessionID: nil)
+        let good = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(target)) as? [String: Any])
+        let changes: [[String: Any]] = [
+            ["serviceID": "not-a-uuid"], ["serviceID": ""], ["hostIdentity": ""],
+            ["address": "https://DRAFT.example:8443"], ["address": "https://draft.example:8443/"],
+            ["address": " https://draft.example:8443 "], ["address": "https://draft.example:8443?chat=other"],
+            ["address": "https://draft.example:8443#other"], ["address": "https://user@draft.example:8443"],
+            ["address": "https://draft.example:8443/nested"], ["address": "http://remote.example"],
+            ["sessionID": 42]
+        ]
+        for change in changes {
+            let input = good.merging(change) { _, value in value }
+            XCTAssertThrowsError(try JSONDecoder().decode(ServiceTarget.self,
+                from: JSONSerialization.data(withJSONObject: input)), String(describing: change))
+        }
+        for key in ["serviceID", "address", "hostIdentity"] {
+            var missing = good; missing.removeValue(forKey: key)
+            XCTAssertThrowsError(try JSONDecoder().decode(ServiceTarget.self,
+                from: JSONSerialization.data(withJSONObject: missing)), key)
+        }
+        var explicitNull = good; explicitNull["sessionID"] = NSNull()
+        XCTAssertNil(try JSONDecoder().decode(ServiceTarget.self,
+            from: JSONSerialization.data(withJSONObject: explicitNull)).sessionID)
+    }
     func testAttentionAndRepliesWithCollidingIDsRemainIndependent() throws {
         let data = snapshotData(host: "cloned-host", fingerprint: "one")
         var snapshot = try JSONDecoder().decode(ObservationSnapshot.self, from: data)

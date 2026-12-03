@@ -1,5 +1,20 @@
 # Contract and host compatibility record
 
+## Native unsent-draft candidate (2026-12-03)
+
+The private native journal has an optional `composerDraft` beside its existing
+pending replies. Older journals without that field load unchanged. The draft
+retains an exact service, address, host and optional chat, plus untrimmed text;
+loading it creates no message, chat or command identity. A changed, forgotten,
+paused or unavailable destination is never replaced by the preferred computer.
+The existing native Send transaction removes the draft only when the new pending
+reply has been saved successfully. Notification replies do not clear it.
+
+This source slice covers native Tempo close/confirmed-quit/explicit-reopen
+continuity. It adds no host wire interface, webpage checkpoint, workspace
+restoration or unattended Sparkle behavior. Native source CI and actual signed
+client adoption remain separate evidence.
+
 ## Standard online package candidate (2026-12-01)
 
 The standard package consumes Unified's canonical bootstrap and public
