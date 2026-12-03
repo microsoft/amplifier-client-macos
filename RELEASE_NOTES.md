@@ -11,8 +11,7 @@ previous setup choice, and you can keep using Amplifier while access is checked.
 
 These setup choices require the matching signed Amplifier Installer package,
 which delivers the app and its installed helper together with Unified 0.141.45
-support. An app-only update does not replace that helper. Signed-package delivery
-and actual installed setup remain separate release gates.
+support. An app-only update does not replace that helper.
 
 # Amplifier for Mac 0.1.18
 
