@@ -286,6 +286,11 @@ enum ConnectionAction { case pause, resume, forget }
             manualControls.forEach { ($0 as? NSControl)?.isEnabled = false }
             return
         }
+        // A fresh catalog read ends its earlier refusal. Keep an active
+        // connection's Cancel available, while manual entry stays fenced.
+        pairingButton.isEnabled = true
+        manualButton.isEnabled = pairingTask == nil
+        manualControls.forEach { ($0 as? NSControl)?.isEnabled = pairingTask == nil }
         let changed = records != services || preferredID != displayedPreferredID
         services = records; self.statuses = statuses; displayedPreferredID = preferredID
         if changed {

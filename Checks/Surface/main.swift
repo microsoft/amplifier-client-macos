@@ -646,6 +646,9 @@ MainActor.assumeIsolated {
     precondition(!repair.isEnabled && repairIDs == [lab.id], "Unreadable saved computers cannot authorize Repair")
     refreshServices()
     precondition(repair.isEnabled)
+    precondition(serviceButtons.first { $0.title == "Use an access token…" }!.isEnabled &&
+                 serviceButtons.first { $0.title == "Connect" }!.isEnabled,
+                 "A fresh catalog read restores the ordinary connection controls")
     let addressField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Amplifier address" }!
     let nameField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Service name" }!
     precondition(servicePicker.numberOfItems == 2 && !addressField.isEnabled)
