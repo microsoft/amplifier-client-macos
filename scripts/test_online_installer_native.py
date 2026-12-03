@@ -699,6 +699,10 @@ assert Path({str(ready)!r}).exists()
 
 
 class FirstConfirmationObservationTests(unittest.TestCase):
+    def desktop_original(self):
+        return json.dumps({'runId': 123, 'attempt': 1, 'artifactId': 456,
+            'source': 'a' * 40, 'version': '0.1.17', 'build': 18, 'sha256': 'b' * 64})
+
     def journey(self, root):
         home = root / 'home'; home.mkdir()
         private = home / 'Library/Caches/AmplifierOnlineQualification' / ('a' * 32)
@@ -718,12 +722,24 @@ class FirstConfirmationObservationTests(unittest.TestCase):
         journey.registration_sha256 = None
         return journey, home
 
-    def test_no_key_path_verifies_only_original_package_and_never_admits_installation_actions(self):
-        for outcome in ('observed', 'timeout'):
-            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+    def test_no_key_path_verifies_only_selected_originals_before_passive_observation(self):
+        cases = [(None, 'observed'), (None, 'timeout')] + [
+            (self.desktop_original(), outcome) for outcome in
+            ('observed', 'timeout', 'desktop-refused', 'missing-browser')]
+        for desktop, outcome in cases:
+            with self.subTest(desktop=bool(desktop), outcome=outcome), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve(); journey, home = self.journey(root)
+                journey.args.desktop_original = desktop
                 package = root / 'original.pkg'
-                acquisition = unittest.mock.Mock(return_value={'artifactId': 42})
+                chrome = root / 'browser'
+                if desktop and outcome != 'missing-browser':
+                    chrome.write_bytes(b'existing browser')
+                events = []; commands = []
+                desktop_proof = {'artifactId': 456, 'source': 'a' * 40}
+                def acquire(*args, **kwargs):
+                    events.append(kwargs['name'])
+                    return desktop_proof if kwargs['name'] == 'Amplifier-macOS-signed' else {'artifactId': 42}
+                acquisition = unittest.mock.Mock(side_effect=acquire)
                 handoff = SimpleNamespace(Github=lambda: SimpleNamespace(artifact=acquisition))
                 package_owner = SimpleNamespace(shared_module=lambda *args: handoff)
                 installer = SimpleNamespace(poll=lambda: None)
@@ -732,56 +748,108 @@ class FirstConfirmationObservationTests(unittest.TestCase):
                     if str(path) == '/dev/console':
                         return SimpleNamespace(st_uid=os.getuid())
                     return original_stat(path, *args, **kwargs)
-                observed = unittest.mock.Mock(side_effect=(
-                    TimeoutError('The original confirmation remained unavailable')
-                    if outcome == 'timeout' else None))
+                def check_desktop(*args):
+                    if outcome == 'desktop-refused':
+                        raise fixture.Refusal('The selected desktop was refused')
+                    return root / 'retained-desktop.zip'
+                def run(command, **kwargs):
+                    commands.append(command)
+                    if command[0] == '/usr/bin/ditto':
+                        executable = Path(command[-1]) / 'Amplifier.app/Contents/MacOS/Amplifier'
+                        executable.parent.mkdir(parents=True)
+                        executable.write_bytes(b'synthetic signed executable')
+                    return SimpleNamespace(stdout='arm64 x86_64' if command[0] == 'lipo' else '', returncode=0)
+                def launch(*args, **kwargs):
+                    if desktop:
+                        self.assertTrue(journey.report['desktopOriginal']['signatureStapleGatekeeper'])
+                    self.assertEqual(commands[-3:], [['pkgutil', '--check-signature', package],
+                        ['xcrun', 'stapler', 'validate', package],
+                        ['spctl', '--assess', '--type', 'install', '--verbose=2', package]])
+                    events.append('installer-launched')
+                    return installer
+                def observe():
+                    self.assertEqual(events[-1], 'installer-launched')
+                    events.append('passive-observation')
+                    if outcome == 'timeout':
+                        raise TimeoutError('The original confirmation remained unavailable')
+                observed = unittest.mock.Mock(side_effect=observe)
                 with ExitStack() as stack:
                     for context in (
                         patch.object(Path, 'home', return_value=home), patch.object(Path, 'stat', stat),
-                        patch.object(fixture, 'CHROME', root / 'absent-browser'),
+                        patch.object(fixture, 'CHROME', chrome),
                         patch.object(fixture, 'INSTALLED', root / 'absent-installer'),
                         patch.object(fixture, 'INSTALLED_DESKTOP', root / 'absent-desktop'),
                         patch.object(fixture.platform, 'machine', return_value='x86_64'),
+                        patch.object(fixture.platform, 'mac_ver', return_value=('26.2', (), '')),
                         patch.object(fixture, 'intel_host'), patch.object(fixture.common, 'hosted_guard'),
                         patch.object(fixture.common, 'preflight_state_owner'),
                         patch.object(fixture.common, 'module', return_value=package_owner),
                         patch.object(fixture, 'check_candidate', return_value=({'asset': {}}, package)),
-                        patch.object(fixture.subprocess, 'Popen', return_value=installer),
-                        patch.object(journey, 'run', return_value=SimpleNamespace(stdout='', returncode=0)),
+                        patch.object(fixture.subprocess, 'Popen', side_effect=launch),
+                        patch.object(journey, 'run', side_effect=run),
                         patch.object(journey, 'observe_first_confirmation', observed),
                     ):
                         stack.enter_context(context)
+                    prepare = stack.enter_context(patch.object(journey, 'prepare_desktop', wraps=journey.prepare_desktop))
+                    validate = stack.enter_context(patch.object(fixture, 'check_desktop', side_effect=check_desktop))
                     prohibited = {name: stack.enter_context(patch.object(journey, name)) for name in (
-                        'prepare_desktop', 'desktop_execution', 'wait_button', 'window',
+                        'desktop_execution', 'wait_button', 'window',
                         'state', 'trust_receipt', 'browser')}
                     if outcome == 'timeout':
                         with self.assertRaises(TimeoutError):
                             journey.execute('')
+                    elif outcome in ('desktop-refused', 'missing-browser'):
+                        with self.assertRaises(fixture.Refusal):
+                            journey.execute('')
                     else:
                         journey.execute('')
-                    observed.assert_called_once_with()
-                    acquisition.assert_called_once()
-                    self.assertEqual(acquisition.call_args.kwargs['workflows'], ['online-installer-candidate.yml'])
-                    self.assertEqual(acquisition.call_args.kwargs['name'], 'amplifier-online-installer-macos')
-                    fixture.subprocess.Popen.assert_called_once_with(
-                        ['sudo', '-n', '/usr/sbin/installer', '-pkg', str(package), '-target', '/'],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    commands = [call.args[0] for call in journey.run.call_args_list]
-                    self.assertIn(['pkgutil', '--check-signature', package], commands)
-                    self.assertIn(['xcrun', 'stapler', 'validate', package], commands)
-                    self.assertIn(['spctl', '--assess', '--type', 'install', '--verbose=2', package], commands)
+                    if outcome == 'missing-browser':
+                        acquisition.assert_not_called(); prepare.assert_not_called()
+                        journey.run.assert_not_called()
+                    else:
+                        self.assertEqual(acquisition.call_args_list[0], unittest.mock.call(fixture.REPOSITORY,
+                            {'runId': '42', 'attempt': 1, 'source': 'c' * 40},
+                            workflows=['online-installer-candidate.yml'], name='amplifier-online-installer-macos',
+                            destination=journey.output / 'original'))
+                        self.assertEqual(acquisition.call_count, 2 if desktop else 1)
+                        if desktop:
+                            prepare.assert_called_once_with(handoff)
+                            acquisition.assert_called_with(fixture.REPOSITORY,
+                                {'runId': '123', 'attempt': 1, 'source': 'a' * 40},
+                                workflows=['release.yml'], name='Amplifier-macOS-signed',
+                                destination=journey.output / 'desktop-original')
+                            validate.assert_called_once_with(journey.output / 'desktop-original', desktop_proof,
+                                json.loads(desktop), '26.2')
+                        else:
+                            prepare.assert_not_called(); validate.assert_not_called()
+                    if outcome in ('desktop-refused', 'missing-browser'):
+                        observed.assert_not_called(); fixture.subprocess.Popen.assert_not_called()
+                    else:
+                        observed.assert_called_once_with()
+                        fixture.subprocess.Popen.assert_called_once_with(
+                            ['sudo', '-n', '/usr/sbin/installer', '-pkg', str(package), '-target', '/'],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        if desktop:
+                            self.assertEqual([command[0] for command in commands[1:-3]],
+                                             ['/usr/bin/ditto', 'codesign', 'xcrun', 'spctl', 'lipo'])
+                            self.assertEqual(journey.report['desktopOriginal']['proof'], desktop_proof)
                     for operation in prohibited.values():
                         operation.assert_not_called()
                 self.assertFalse(journey.report['ok'])
                 self.assertFalse(journey.connection.exists())
                 self.assertFalse((journey.output / 'private-cleanup.json').exists())
-                self.assertTrue(journey.installation_started)
+                self.assertEqual(journey.installation_started, outcome in ('observed', 'timeout'))
+                self.assertIsNone(journey.desktop)
 
     def test_observation_cleanup_never_claims_or_performs_service_trust_or_model_cleanup(self):
-        for exit_code in (None, 7):
-            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as temporary:
+        for desktop, exit_code in ((None, None), (None, 7), (self.desktop_original(), None), (self.desktop_original(), 7)):
+            with self.subTest(desktop=bool(desktop), exit_code=exit_code), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve(); journey, home = self.journey(root)
+                journey.args.desktop_original = desktop
                 journey.installer = SimpleNamespace(poll=lambda: exit_code)
+                if desktop:
+                    journey.desktop_app = journey.private / 'desktop/Amplifier.app'
+                    journey.desktop_app.mkdir(parents=True)
                 # Even contradictory later-stage flags cannot admit ordinary
                 # cleanup effects in the explicitly observation-only mode.
                 journey.initialized = True; journey.installation_started = True
@@ -790,10 +858,12 @@ class FirstConfirmationObservationTests(unittest.TestCase):
                 journey.report['failure'] = {'phase': 'native-package-install', 'errorType': 'TimeoutError'}
                 with (patch.object(journey, 'state') as state,
                       patch.object(journey, 'run') as run,
+                      patch.object(journey, 'stop_desktop') as stop_desktop,
                       patch.object(journey, 'trust_receipt') as trust,
                       patch.dict(os.environ, {'RUNNER_TEMP': temporary})):
                     journey.finish()
                 state.assert_not_called(); run.assert_not_called(); trust.assert_not_called()
+                stop_desktop.assert_not_called()
                 self.assertFalse(journey.report['ok'])
                 self.assertEqual(journey.report['failure']['errorType'], 'TimeoutError')
                 cleanup = journey.report['cleanup']
@@ -803,6 +873,35 @@ class FirstConfirmationObservationTests(unittest.TestCase):
                 self.assertFalse(cleanup['guestDisposalObservedByThisProcess'])
                 self.assertFalse(journey.connection.exists())
                 self.assertIn('not observed', cleanup['remainingFiles'])
+                self.assertNotIn('desktopMainProcessExited', cleanup)
+                if desktop:
+                    self.assertTrue(journey.desktop_app.exists())
+                    self.assertIn('execution not attempted', cleanup['desktopCleanup'])
+                    self.assertIn('removal unobserved', cleanup['desktopCleanup'])
+                else:
+                    self.assertNotIn('desktopCleanup', cleanup)
+
+    def test_optional_desktop_report_describes_preflight_without_execution(self):
+        for desktop in (None, self.desktop_original()):
+            with self.subTest(desktop=bool(desktop)):
+                args = SimpleNamespace(observe_first_confirmation=True, desktop_original=desktop,
+                    output=Path('/synthetic/result'), target='darwin-x86_64')
+                with (patch.object(fixture.common, 'hosted_guard'), patch.object(fixture, 'intel_host'),
+                      patch.object(fixture.sys, 'platform', 'darwin'),
+                      patch.object(fixture.os, 'getuid', return_value=501),
+                      patch.object(fixture.pwd, 'getpwuid', return_value=SimpleNamespace(
+                          pw_name='runner', pw_dir='/Users/runner')),
+                      patch.object(Path, 'home', return_value=Path('/Users/runner')),
+                      patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=501)),
+                      patch.object(Path, 'mkdir'),
+                      patch.dict(os.environ, {'RUNNER_TEMP': '/synthetic'})):
+                    journey = fixture.Journey(args)
+                self.assertFalse(journey.report['ok'])
+                self.assertTrue(journey.report['observationOnly'])
+                self.assertEqual(journey.report['desktopScope'],
+                    'Retained signed desktop preflight only; no desktop execution' if desktop else
+                    'Not acquired or executed in first-confirmation observation')
+                self.assertIsNone(journey.desktop)
 
     def observation(self, *, installer_exit=None):
         journey = fixture.Journey.__new__(fixture.Journey)
@@ -919,7 +1018,11 @@ class FirstConfirmationObservationTests(unittest.TestCase):
         self.assertIn('if: ${{ inputs.observe_first_confirmation }}', diagnostic[0])
         self.assertNotIn('secrets.', diagnostic[0])
         self.assertNotIn('CONSUMER_QUALIFICATION_OPENAI_API_KEY', diagnostic[0])
-        self.assertNotIn('--desktop-original', diagnostic[0])
+        self.assertIn('--desktop-original "$DESKTOP_ORIGINAL"', diagnostic[0])
+        self.assertIn('DESKTOP_ORIGINAL: ${{ inputs.desktop_original }}', workflow)
+        desktop = re.search(r'^      desktop_original:\n((?:        .*\n)+)', workflow, re.MULTILINE).group(1)
+        self.assertIn('required: false', desktop)
+        self.assertIn('type: string', desktop)
         normal = [block for block in blocks if 'CONSUMER_QUALIFICATION_OPENAI_API_KEY:' in block]
         self.assertEqual(len(normal), 1)
         self.assertIn('if: ${{ !inputs.observe_first_confirmation }}', normal[0])
@@ -929,21 +1032,58 @@ class FirstConfirmationObservationTests(unittest.TestCase):
         self.assertIn('default: false', mode)
         self.assertIn('type: boolean', mode)
 
-    def test_accidental_api_key_is_refused_before_any_owned_resource(self):
-        argv = ['qualify_online_installer.py', '--observe-first-confirmation',
+    def observation_arguments(self, desktop=None):
+        return ['qualify_online_installer.py', '--observe-first-confirmation',
             '--candidate-run', '42', '--candidate-attempt', '1', '--artifact', '43',
             '--native-source', 'a' * 40, '--bootstrap-source', 'b' * 40,
             '--bootstrap-sha256', 'c' * 64, '--qualification-source', 'd' * 40,
             '--expected-version', '1.2.3', '--expected-source', 'd' * 40,
             '--target', 'darwin-x86_64', '--state-owner', '/synthetic/state-owner',
-            '--output', '/synthetic/output']
-        with (patch.object(fixture.sys, 'argv', argv),
-              patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': 'PRIVATE-SENTINEL'}),
-              patch.object(fixture, 'Journey') as journey):
-            with self.assertRaises(fixture.Refusal) as refused:
-                fixture.main()
-            journey.assert_not_called()
-            self.assertNotIn('PRIVATE-SENTINEL', str(refused.exception))
+            '--output', '/synthetic/output'] + ([] if desktop is None else ['--desktop-original', desktop])
+
+    def test_supplied_desktop_selection_is_refused_before_journey_resources(self):
+        selected = json.loads(self.desktop_original())
+        for desktop in ('{', '{}', '[]', 'x' * 1025,
+                        json.dumps(dict(selected, attempt=True)), json.dumps(dict(selected, extra='unbound'))):
+            with (self.subTest(desktop=desktop),
+                  patch.object(fixture.sys, 'argv', self.observation_arguments(desktop)),
+                  patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': ''}),
+                  patch.object(fixture, 'Journey') as journey):
+                with self.assertRaises(ValueError):
+                    fixture.main()
+                journey.assert_not_called()
+
+    def test_optional_desktop_selection_keeps_main_keyless_and_observation_unsuccessful(self):
+        for desktop in (None, '', self.desktop_original()):
+            with self.subTest(desktop=bool(desktop)):
+                journey = unittest.mock.Mock(report={'ok': False})
+                def construct(args):
+                    self.assertEqual(args.desktop_original, desktop)
+                    if desktop:
+                        selection.assert_called_once_with(desktop)
+                    else:
+                        selection.assert_not_called()
+                    return journey
+                with (patch.object(fixture.sys, 'argv', self.observation_arguments(desktop)),
+                      patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': ''}),
+                      patch.object(fixture, 'desktop_selection', wraps=fixture.desktop_selection) as selection,
+                      patch.object(fixture, 'Journey', side_effect=construct) as constructor,
+                      patch('builtins.print')):
+                    self.assertEqual(fixture.main(), 1)
+                constructor.assert_called_once()
+                journey.execute.assert_called_once_with('')
+                journey.finish.assert_called_once_with()
+
+    def test_accidental_api_key_is_refused_before_any_owned_resource(self):
+        for desktop in (None, self.desktop_original()):
+            with (self.subTest(desktop=bool(desktop)),
+                  patch.object(fixture.sys, 'argv', self.observation_arguments(desktop)),
+                  patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': 'PRIVATE-SENTINEL'}),
+                  patch.object(fixture, 'Journey') as journey):
+                with self.assertRaises(fixture.Refusal) as refused:
+                    fixture.main()
+                journey.assert_not_called()
+                self.assertNotIn('PRIVATE-SENTINEL', str(refused.exception))
 
     def test_launch_observer_distinguishes_zero_windows_from_unavailable_data_without_content(self):
         node = shutil.which('node'); self.assertIsNotNone(node)

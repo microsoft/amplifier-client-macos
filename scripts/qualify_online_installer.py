@@ -11,7 +11,8 @@ the result records that removal and guest disposal were not observed.
 The separately selected signed desktop app is only launched and observed in
 the same disposable account. This is not an in-app update, authenticated native
 chat, workspace-layout or Save-panel qualification. No desktop app is rebuilt.
-The opt-in first-confirmation mode has no API credential or desktop acquisition.
+The opt-in first-confirmation mode has no API credential. An optional retained
+desktop selection reuses only the full journey's prelaunch verification/staging.
 It never continues the Installer and keeps the product/cleanup result failed;
 its one passive observation does not qualify installation or guest disposal.
 """
@@ -378,7 +379,10 @@ class Journey:
             'startedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
         if getattr(args, 'observe_first_confirmation', False):
             self.report['observationOnly'] = True
-            self.report['desktopScope'] = 'Not acquired or executed in first-confirmation observation'
+            self.report['desktopScope'] = (
+                'Retained signed desktop preflight only; no desktop execution'
+                if getattr(args, 'desktop_original', None)
+                else 'Not acquired or executed in first-confirmation observation')
 
     def run(self, command, *, input=None, timeout=60, check=True):
         command = [str(x) for x in command]
@@ -624,6 +628,7 @@ class Journey:
     def execute(self, key):
         a = self.args
         observation = getattr(a, 'observe_first_confirmation', False)
+        desktop_preflight = not observation or bool(getattr(a, 'desktop_original', None))
         common.hosted_guard(os.environ, sys.platform, os.getuid(), Path.home(),
                             pwd.getpwuid(os.getuid()).pw_dir, Path('/dev/console').stat().st_uid)
         intel_host(sys.platform, platform.machine(), platform.mac_ver()[0])
@@ -633,7 +638,7 @@ class Journey:
             Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist',
             Path.home() / '.amplifier-unified', Path.home() / '.amplifier']),
             'This runner already contains an installation; keep it unchanged')
-        if not observation:
+        if desktop_preflight:
             require(CHROME.is_file(), 'This runner lacks the existing Chrome browser')
         common.preflight_state_owner(a.state_owner, a.qualification_source, self.run)
         require(not key if observation else bool(key),
@@ -648,7 +653,7 @@ class Journey:
             workflows=['online-installer-candidate.yml'], name='amplifier-online-installer-macos', destination=folder)
         metadata, package = check_candidate(folder, proof, a)
         self.report.update(original=proof, package=metadata['asset'], nativeSource=a.native_source)
-        if not observation:
+        if desktop_preflight:
             self.phase = 'retained-desktop-verification'
             self.prepare_desktop(handoff)
         self.phase = 'native-package-verification'
@@ -720,6 +725,9 @@ class Journey:
             # The original package may still own its first modal confirmation.
             cleanup['privateConnectionRemoved'] = not self.connection.exists()
             cleanup['packageProcessesAndFiles'] = 'Hosted job lifecycle; removal unobserved'
+            if getattr(self.args, 'desktop_original', None):
+                cleanup['desktopCleanup'] = ('Preflight only; desktop execution not attempted. Any staged desktop files '
+                    'are assigned to the hosted job lifecycle; removal unobserved')
             self.report['cleanup'] = cleanup
             self.report['ok'] = False
             self.report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -778,7 +786,7 @@ def main():
     parser.add_argument('--state-owner', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    if not args.observe_first_confirmation:
+    if not args.observe_first_confirmation or args.desktop_original:
         desktop_selection(args.desktop_original)
     # The opt-in workflow step has no secret reference. Refuse accidental key
     # injection before creating or launching any owned resource.
