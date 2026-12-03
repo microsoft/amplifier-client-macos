@@ -912,8 +912,46 @@ enum Keychain {
             progress.starting()
             _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value
         }
-        guard registry.services.contains(service) else { throw CompanionError.changedService }
-        if progress.finish() { workspaces.open(service, newWindow: newWindow) }
+        guard !quitting, registryReady, registry.services.contains(service) else { throw CompanionError.changedService }
+        if progress.finish() {
+            workspaces.open(service, newWindow: newWindow)
+            await continueComputerSetup(for: service)
+        }
+    }
+    /// Only an explicit fresh setup choice followed by opening that exact local
+    /// installation can send Connect. Login/background launch only registers
+    /// the handoff; subsequent opens observe an already submitted request.
+    private func continueComputerSetup(for service: RegisteredService) async {
+        guard registryReady, !quitting, !service.paused, let local = service.managedLocal,
+              registry.services.contains(service) else { return }
+        var sentConnect = false
+        var newChoice = false
+        do {
+            guard let pending = try InstalledAppHandoff.pending(), pending.installation == local,
+                  pending.computerSetup?.choice == .enabled else { return }
+            newChoice = pending.computerSetup?.phase == .pending
+            let admitted = try pending.admitComputerSetup()
+            sentConnect = admitted.mode == .connect
+            let result = try await Task.detached {
+                try HostSetupRunner.computerSetup(admitted.handoff, mode: admitted.mode)
+            }.value
+            guard registryReady, !quitting, registry.services.contains(service) else { return }
+            // If input cleanup cannot finish, keep it for passive observation
+            // next time. That does not turn confirmed readiness into a failure.
+            try? admitted.handoff.removeAfterComputerSetup(result)
+            // Current readiness may be true while the original request remains
+            // unknown. Keep its correlation without resurfacing an old error.
+            if sentConnect && !result.ready {
+                showComputerSetupNotice(result.message)
+            }
+        } catch {
+            guard newChoice, registryReady, !quitting, registry.services.contains(service) else { return }
+            showComputerSetupNotice("Browser and app access has no confirmed result. You can check it in Computers. Amplifier is ready to use; the access request will not be repeated automatically.")
+        }
+    }
+    private func showComputerSetupNotice(_ message: String) {
+        let alert = NSAlert(); alert.messageText = "Finish connecting this Mac"
+        alert.informativeText = message; alert.addButton(withTitle: "OK"); alert.runModal()
     }
     /// Normal application launch/reopen is also the Installer handoff. No
     /// external URL, unverified origin or shared-preferences writer is added.

@@ -21,6 +21,7 @@ final class LegacyConnectionTests: XCTestCase {
         let value = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         let changes: [[String: Any]] = [["schemaVersion": 2], ["ok": true], ["ready": true],
             ["stopped": true], ["launcher": "/example/launcher"],
+            ["setupKind": "fresh"], ["setupOperation": ["id": String(repeating: "a", count: 32), "root": "/example"]],
             ["installation": ["root": "/example", "home": "/example/home", "origin": "https://localhost:8941"]],
             ["trust": ["schemaVersion": 1, "installationID": String(repeating: "a", count: 32),
                 "root": "/example", "home": "/example/home", "origin": "https://localhost:8941",
@@ -235,6 +236,42 @@ final class LegacyConnectionTests: XCTestCase {
         XCTAssertTrue(value.ok); XCTAssertTrue(value.ready)
         XCTAssertNotNil(value.trust); XCTAssertNotNil(value.launcher)
         XCTAssertEqual(value.trust?.installationID, String(repeating: "a", count: 32))
+        XCTAssertEqual(value.setupKind, "fresh")
+        XCTAssertEqual(value.setupOperation, result.operation)
+        XCTAssertTrue(value.canOfferComputerSetup)
+    }
+    func testComputerSetupOfferRequiresActualFreshResultAndExactOperation() throws {
+        let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+        let retainedKinds: [String?] = ["consumer", "script", nil]
+        for kind in retainedKinds {
+            let result = try installed(kind: kind)
+            let value = try report(result, trusted: true)
+            XCTAssertEqual(value.setupKind, kind)
+            XCTAssertEqual(value.setupOperation, result.operation)
+            XCTAssertTrue(value.canOpen)
+            XCTAssertFalse(value.canOfferComputerSetup, "An absent repair flag does not mean a fresh installation")
+            try value.validate(for: account)
+        }
+        let fresh = try installed(kind: "fresh")
+        try validIdentity.write(to: identity(fresh))
+        let original = try report(fresh)
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        let changes: [[String: Any]] = [
+            ["setupKind": "blocked"], ["setupKind": "unknown"], ["setupOperation": NSNull()],
+            ["setupOperation": ["id": String(repeating: "a", count: 32), "root": "/another/install"]],
+            ["setupOperation": ["id": String(repeating: "a", count: 32) + "\n", "root": fresh.root!]]
+        ]
+        for change in changes {
+            let data = try JSONSerialization.data(withJSONObject: encoded.merging(change) { _, new in new })
+            XCTAssertThrowsError(try JSONDecoder().decode(UserInstallReport.self, from: data).validate(for: account))
+        }
+        // A stopped installation may save a choice without starting or claiming readiness.
+        var stopped = encoded
+        stopped["ready"] = false; stopped["stopped"] = true; stopped["trust"] = NSNull()
+        let value = try JSONDecoder().decode(UserInstallReport.self,
+            from: JSONSerialization.data(withJSONObject: stopped))
+        try value.validate(for: account)
+        XCTAssertFalse(value.ready); XCTAssertTrue(value.stopped); XCTAssertTrue(value.canOfferComputerSetup)
     }
 }
 #endif

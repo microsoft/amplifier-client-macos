@@ -58,10 +58,29 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
             ? "Amplifier is in Applications. Closing a window keeps work running; Quit stops this Mac’s service after confirmation."
             : "Open Amplifier to start this Mac’s service. Choose Done to leave it stopped."
         finish.addButton(withTitle: "Open Amplifier"); finish.addButton(withTitle: "Done")
+        let prior = try InstalledAppHandoff.pending()
+        let offerComputer = report.canOfferComputerSetup && (prior == nil || prior?.installation == report.installation) &&
+            prior?.computerSetup == nil
+        let computerChoice = NSButton(checkboxWithTitle: "Use this Mac’s browser and apps", target: nil, action: nil)
+        if offerComputer {
+            computerChoice.state = .on
+            computerChoice.frame = NSRect(x: 0, y: 0, width: 390, height: 24)
+            finish.accessoryView = computerChoice
+            finish.informativeText += "\n\nWhen you open Amplifier, macOS will ask for any needed access. Uncheck this to connect later in Computers."
+        }
         // A stopped installation stays stopped on Return or Escape. Starting it
         // remains the explicit Open choice, never a trailing setup keystroke.
-        if PackageApplication.present(finish, defaultButton: report.stopped ? 1 : 0,
-                                      cancelButton: 1) == .alertFirstButtonReturn {
+        let completion = PackageApplication.present(finish, defaultButton: report.stopped ? 1 : 0,
+                                                     cancelButton: 1)
+        if offerComputer, let installation = report.installation, let operation = report.setupOperation {
+            do {
+                let setup = InstalledComputerSetup(operation: operation, enabled: computerChoice.state == .on)
+                try InstalledAppHandoff(installation, computerSetup: setup).saveFreshChoice()
+            } catch {
+                alert("Amplifier is installed", "Browser and app access could not be saved. Open Computers in Amplifier when you want to connect this Mac. No access request was repeated.")
+            }
+        }
+        if completion == .alertFirstButtonReturn {
             guard NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Amplifier.app")) else {
                 throw PackageFailure.refused("Amplifier is installed. Open it from Applications when you are ready.")
             }
