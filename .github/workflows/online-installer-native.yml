@@ -113,6 +113,7 @@ jobs:
             --bootstrap-source "$BOOTSTRAP_SOURCE" --bootstrap-sha256 "$BOOTSTRAP_SHA256" \
             --qualification-source "$QUALIFICATION_SOURCE" --state-owner state-owner \
             --expected-version "$EXPECTED_VERSION" --expected-source "$EXPECTED_SOURCE" \
+            --desktop-original "$DESKTOP_ORIGINAL" \
             --target darwin-x86_64 --output "$RUNNER_TEMP/online-installer-native"
       - name: Remove only the exact private connection file
         if: always()
