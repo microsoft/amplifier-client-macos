@@ -75,9 +75,11 @@ MainActor.assumeIsolated {
         }
         RunLoop.main.add(timer, forMode: .modalPanel)
         defer { timer.invalidate() }
+        // Match userInstall's foreground admission before its first decision.
+        application.activate(ignoringOtherApps: true)
         let result = PackageApplication.present(alert, defaultButton: defaultButton, cancelButton: 1)
         precondition(ticks >= 3 && result == expected,
-                     "Only a fresh decision may choose the explicit default or Escape action: default=\(defaultButton), key=\(finalKey), ticks=\(ticks), actual=\(result.rawValue), expected=\(expected.rawValue)")
+                     "Only a fresh decision may choose the explicit default or Escape action: default=\(defaultButton), key=\(finalKey), ticks=\(ticks), actual=\(result.rawValue), expected=\(expected.rawValue), active=\(application.isActive)")
         precondition(!alert.window.isVisible && application.modalWindow == nil)
     }
     decision(defaultButton: 0, finalKey: 36, expected: .alertFirstButtonReturn)
