@@ -363,6 +363,11 @@ class AppOnlyDesktopTests(unittest.TestCase):
         journey.report = {'ok': False}; journey.phase = 'preflight'
         return journey
 
+    def identity(self, journey, **changes):
+        return dict({'pid': 123, 'uid': os.getuid(), 'euid': os.getuid(),
+            'startedSeconds': 100, 'startedMicroseconds': 1,
+            'executable': str(journey.desktop_app / 'Contents/MacOS/Amplifier')}, **changes)
+
     def arguments(self, *, desktop=None):
         return ['--desktop-only', '--desktop-original',
                 json.dumps(fixture.RETAINED_DESKTOP17) if desktop is None else desktop,
@@ -513,6 +518,317 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
                 self.assertEqual(json.loads(result.stdout), {'result': {'requested': selected is True},
                     'requests': [] if selected is None else [123]})
 
+    def test_launch_candidate_reply_is_bounded_typed_and_unambiguous(self):
+        valid = ({'pids': []}, {'pids': [123]}, {'pids': [123, 456]})
+        invalid = ('{', '[]', '{}', '{"pids":[],"private":"PRIVATE"}',
+            '{"pids":true}', '{"pids":[true]}', '{"pids":[0]}',
+            '{"pids":[-1]}', '{"pids":["123"]}', '{"pids":[123,123]}',
+            '{"pids":[123,456,789]}', ' ' * 4096 + '{"pids":[]}')
+        with tempfile.TemporaryDirectory() as temporary:
+            journey = self.journey(Path(temporary).resolve())
+            journey.desktop_app = journey.private / 'Amplifier.app'
+            for value in valid:
+                with self.subTest(value=value), patch.object(journey, 'run', return_value=SimpleNamespace(
+                        stdout=json.dumps(value))) as run:
+                    self.assertEqual(journey.desktop_candidates(), value['pids'])
+                    run.assert_called_once()
+                    self.assertEqual([str(part) for part in run.call_args.args[0]], ['/usr/bin/osascript', '-l', 'JavaScript', '-',
+                        str(journey.desktop_app), str(journey.desktop_app / 'Contents/MacOS/Amplifier'),
+                        fixture.DESKTOP_BUNDLE])
+                    self.assertEqual(run.call_args.kwargs['input'], fixture.DESKTOP_APPLICATIONS_JXA)
+            for text in invalid:
+                with self.subTest(text=text[:80]), patch.object(journey, 'run', return_value=SimpleNamespace(stdout=text)):
+                    with self.assertRaises(ValueError) as refused: journey.desktop_candidates()
+                    self.assertNotIn('PRIVATE', str(refused.exception))
+
+    def test_launch_opens_once_and_binds_only_unique_matching_process(self):
+        for case in ('exact', 'preexisting', 'multiple', 'missing', 'executable', 'uid', 'euid'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary).resolve())
+                journey.desktop_app = journey.private / 'Amplifier.app'
+                identity = self.identity(journey)
+                if case == 'executable': identity['executable'] = '/synthetic/Other.app/Contents/MacOS/Amplifier'
+                if case in ('uid', 'euid'): identity[case] += 1
+                clock = SimpleNamespace(now=0.0, reads=0)
+                def candidates(**kwargs):
+                    clock.reads += 1
+                    if case == 'preexisting': return [123]
+                    if clock.reads == 1 or case == 'missing': return []
+                    return [123, 456] if case == 'multiple' else [123]
+                def sleep(seconds): clock.now += seconds
+                with (patch.object(journey, 'desktop_candidates', side_effect=candidates),
+                      patch.object(journey, 'run', return_value=SimpleNamespace(stdout='{"opened":true}')) as run,
+                      patch.object(fixture, 'native_process_identity', return_value=identity),
+                      patch.object(fixture.subprocess, 'Popen') as raw_launch,
+                      patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
+                      patch.object(fixture.time, 'sleep', side_effect=sleep)):
+                    if case == 'exact': journey.launch_desktop(30)
+                    else:
+                        with self.assertRaises(TimeoutError if case == 'missing' else ValueError):
+                            journey.launch_desktop(30)
+                    raw_launch.assert_not_called()
+                    self.assertEqual(run.call_count, int(case != 'preexisting'))
+                    if run.called:
+                        self.assertEqual([str(part) for part in run.call_args.args[0]], ['/usr/bin/osascript', '-l', 'JavaScript', '-',
+                            str(journey.desktop_app)])
+                        self.assertEqual(run.call_args.kwargs['input'], fixture.DESKTOP_OPEN_JXA)
+                self.assertIsNone(journey.desktop)
+                if case == 'exact': self.assertEqual(journey.desktop_identity, identity)
+                if case == 'missing': self.assertEqual(clock.now, 30)
+
+    def test_native_open_source_uses_one_exact_bundle_url_and_closed_boolean_result(self):
+        node = shutil.which('node'); self.assertIsNotNone(node)
+        script = r'''
+const input = JSON.parse(process.argv[1]);
+const opened = []; const urls = [];
+global.ObjC = {import:()=>{}};
+global.$ = {NSURL:{fileURLWithPath:path=>{urls.push(path);return {path};}},
+  NSWorkspace:{sharedWorkspace:{openURL:url=>{opened.push(url.path);return input.accepted;},
+    get launchApplication() {throw Error('No fallback');},
+    get activateIgnoringOtherApps() {throw Error('No extra activation');}}}};
+''' + fixture.DESKTOP_OPEN_JXA + r'''
+console.log(JSON.stringify({result:JSON.parse(run(['/synthetic/original/Amplifier.app'])),opened,urls}));
+'''
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                result = subprocess.run([node, '-e', script, json.dumps({'accepted': accepted})],
+                    capture_output=True, text=True, check=True, timeout=10)
+                self.assertEqual(json.loads(result.stdout), {'result': {'opened': accepted},
+                    'opened': ['/synthetic/original/Amplifier.app'], 'urls': ['/synthetic/original/Amplifier.app']})
+
+    def test_native_application_selector_requires_exact_bundle_executable_and_identifier(self):
+        node = shutil.which('node'); self.assertIsNotNone(node)
+        script = r'''
+const input = JSON.parse(process.argv[1]);
+global.ObjC = {import:()=>{},unwrap:value=>value};
+const apps = input.apps.map(value=>({processIdentifier:value.pid,
+  bundleIdentifier:value.bundle, bundleURL:{path:value.path}, executableURL:{path:value.executable},
+  get terminate() {throw Error('Read-only selector');},
+  get activate() {throw Error('Read-only selector');}}));
+global.$ = {NSWorkspace:{sharedWorkspace:{runningApplications:{count:apps.length,objectAtIndex:index=>apps[index]}}}};
+''' + fixture.DESKTOP_APPLICATIONS_JXA + r'''
+console.log(run(['/synthetic/original/Amplifier.app',
+  '/synthetic/original/Amplifier.app/Contents/MacOS/Amplifier','com.microsoft.amplifier.macos']));
+'''
+        original = {'pid': 123, 'bundle': fixture.DESKTOP_BUNDLE,
+            'path': '/synthetic/original/Amplifier.app',
+            'executable': '/synthetic/original/Amplifier.app/Contents/MacOS/Amplifier'}
+        others = [dict(original, pid=456, bundle='example.other'),
+                  dict(original, pid=457, path='/synthetic/other/Amplifier.app'),
+                  dict(original, pid=458, executable='/synthetic/Other')]
+        for count in range(4):
+            with self.subTest(count=count):
+                apps = others + [dict(original, pid=123 + offset) for offset in range(count)]
+                result = subprocess.run([node, '-e', script, json.dumps({'apps': apps})],
+                    capture_output=True, text=True, check=True, timeout=10)
+                self.assertEqual(json.loads(result.stdout), {'pids': list(range(123, 123 + min(2, count)))})
+
+    def test_uncertain_open_is_never_retried_and_cleanup_reconciles_only_its_exact_process(self):
+        for outcome in ('timeout', 'refused', 'invalid', 'malformed', 'oversize'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary).resolve())
+                journey.desktop_app = journey.private / 'Amplifier.app'
+                original_error = subprocess.TimeoutExpired('owned-open', 10)
+                reply = {'refused': '{"opened":false}', 'invalid': '{"opened":1}',
+                    'malformed': '{PRIVATE', 'oversize': ' ' * 4096 + '{"opened":true}'}.get(outcome)
+                commands = []
+                def run(command, **kwargs):
+                    commands.append(kwargs['input'])
+                    if kwargs['input'] == fixture.DESKTOP_OPEN_JXA:
+                        for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'CONSUMER_QUALIFICATION_OPENAI_API_KEY'):
+                            self.assertNotIn(name, kwargs['environment'])
+                        if outcome == 'timeout': raise original_error
+                        return SimpleNamespace(stdout=reply)
+                    self.assertEqual(kwargs['input'], fixture.DESKTOP_QUIT_JXA)
+                    return SimpleNamespace(stdout='{"requested":true}')
+                with (patch.object(journey, 'desktop_candidates', side_effect=[[], [123]]) as candidates,
+                      patch.object(journey, 'run', side_effect=run),
+                      patch.object(fixture, 'native_process_identity', return_value=self.identity(journey)),
+                      patch.object(journey, 'desktop_unchanged'), patch.object(journey, 'desktop_inventory'),
+                      patch.object(journey, 'desktop_alive', return_value=False),
+                      patch.object(journey, 'wait_desktop_exit') as waited,
+                      patch.object(fixture.time, 'monotonic', return_value=0),
+                      patch.dict(os.environ, {'GH_TOKEN': 'PRIVATE-GH', 'GITHUB_TOKEN': 'PRIVATE-TOKEN',
+                          'CONSUMER_QUALIFICATION_OPENAI_API_KEY': 'PRIVATE-KEY'})):
+                    with self.assertRaises(subprocess.TimeoutExpired if outcome == 'timeout' else ValueError) as failed:
+                        journey.launch_desktop(30)
+                    if outcome == 'timeout': self.assertIs(failed.exception, original_error)
+                    self.assertIsNone(journey.desktop_identity)
+                    result = journey.quit_desktop()
+                    self.assertEqual(candidates.call_count, 2)
+                    waited.assert_called_once_with(15)
+                self.assertEqual(commands, [fixture.DESKTOP_OPEN_JXA, fixture.DESKTOP_QUIT_JXA])
+                self.assertTrue(result['normalQuit'])
+                self.assertFalse(journey.report['ok'])
+                self.assertNotIn('desktopExecution', journey.report)
+                self.assertNotIn('PRIVATE', json.dumps(journey.report))
+
+    def test_unreconciled_open_keeps_exit_unknown_and_preserves_unconfirmed_private_files(self):
+        for outcome in ('absent', 'ambiguous', 'unavailable'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary).resolve())
+                journey.desktop_app = journey.private / 'Amplifier.app'; journey.desktop_app.mkdir()
+                journey.desktop_profile_admitted = True
+                journey.report['desktopLaunch'] = {'requested': True, 'accepted': None}
+                with (patch.object(journey, 'desktop_candidates', return_value=[] if outcome == 'absent' else [123, 456],
+                        side_effect=subprocess.TimeoutExpired('owned-inventory', 10) if outcome == 'unavailable' else None),
+                      patch.object(journey, 'run') as run, patch.object(fixture.os, 'kill') as kill):
+                    result = journey.quit_desktop()
+                self.assertFalse(result['normalQuit'])
+                self.assertFalse(result['forcedTermination'])
+                self.assertIsNone(result['mainProcessExited'])
+                run.assert_not_called(); kill.assert_not_called()
+                if outcome != 'absent':
+                    with (patch.object(journey, 'quit_desktop', return_value=result),
+                          patch.object(journey, 'desktop_inventory', side_effect=ValueError('PRIVATE-UNKNOWN')),
+                          patch.object(fixture, 'desktop_preferences') as preferences):
+                        journey.finish_desktop_only()
+                    self.assertFalse(journey.report['ok'])
+                    self.assertTrue(journey.private.exists())
+                    self.assertTrue(journey.desktop_app.exists())
+                    preferences.assert_not_called()
+                    self.assertNotIn('PRIVATE', (journey.output / 'result.json').read_text())
+
+    def test_requested_launch_without_bound_exit_preserves_profiles_and_staging(self):
+        for outcome in ('bridge-timeout', 'accepted-without-process'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary).resolve())
+                journey.desktop_app = journey.private / 'Amplifier.app'; journey.desktop_app.mkdir()
+                profile = journey.private.parent / 'owned-profile'; profile.mkdir()
+                (profile / 'journal.json').write_text('owned state')
+                journey.desktop_profile_admitted = True
+                clock = SimpleNamespace(now=0.0)
+                def sleep(seconds): clock.now += seconds
+                with (patch.object(journey, 'desktop_candidates', return_value=[]),
+                      patch.object(journey, 'run', return_value=SimpleNamespace(stdout='{"opened":true}'),
+                          side_effect=subprocess.TimeoutExpired('owned-open', 10)
+                          if outcome == 'bridge-timeout' else None) as run,
+                      patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
+                      patch.object(fixture.time, 'sleep', side_effect=sleep),
+                      patch.object(journey, 'desktop_inventory', return_value=set()) as inventory,
+                      patch.object(journey, 'desktop_profile_paths', return_value=[profile]),
+                      patch.object(fixture, 'desktop_preferences') as preferences,
+                      patch.object(fixture, 'remove_owned_path') as remove,
+                      patch.object(fixture.os, 'kill') as kill):
+                    with self.assertRaises(subprocess.TimeoutExpired if outcome == 'bridge-timeout' else TimeoutError):
+                        journey.launch_desktop(30)
+                    journey.finish_desktop_only()
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.kwargs['input'], fixture.DESKTOP_OPEN_JXA)
+                    inventory.assert_not_called(); preferences.assert_not_called()
+                    remove.assert_not_called(); kill.assert_not_called()
+                self.assertIsNone(journey.report['desktopLaunch']['accepted']
+                                  if outcome == 'bridge-timeout' else journey.desktop_identity)
+                if outcome == 'accepted-without-process':
+                    self.assertTrue(journey.report['desktopLaunch']['accepted'])
+                    self.assertEqual(clock.now, 30)
+                self.assertFalse(journey.report['ok'])
+                self.assertIsNone(journey.report['cleanup']['mainProcessExited'])
+                self.assertFalse(journey.report['cleanup']['profilesRemoved'])
+                self.assertFalse(journey.report['cleanup']['stagedFilesRemoved'])
+                self.assertTrue(journey.desktop_app.exists())
+                self.assertEqual((profile / 'journal.json').read_text(), 'owned state')
+
+    def test_process_liveness_refuses_reused_identity_and_incomplete_inventory(self):
+        for case in ('exact', 'absent', 'birth', 'executable', 'uid', 'inventory'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary).resolve())
+                journey.desktop_app = journey.private / 'Amplifier.app'
+                journey.desktop_identity = self.identity(journey)
+                observed = dict(journey.desktop_identity)
+                if case == 'birth': observed['startedMicroseconds'] += 1
+                if case == 'executable': observed['executable'] = '/synthetic/Other'
+                if case == 'uid': observed['uid'] += 1
+                rows = [] if case == 'absent' else [(123, 1, observed['executable'])]
+                with (patch.object(journey, 'desktop_rows', return_value=rows,
+                        side_effect=ValueError('PRIVATE') if case == 'inventory' else None),
+                      patch.object(fixture, 'native_process_identity', return_value=observed),
+                      patch.object(fixture.os, 'kill') as kill):
+                    if case in ('exact', 'absent'):
+                        self.assertIs(journey.desktop_alive(), case == 'exact')
+                    else:
+                        with self.assertRaises(ValueError): journey.desktop_alive()
+                    kill.assert_not_called()
+
+    def test_nonchild_exit_wait_keeps_fifteen_second_limit_and_no_invented_status(self):
+        for disappears in (True, False):
+            with self.subTest(disappears=disappears), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary).resolve()); clock = SimpleNamespace(now=0.0)
+                def sleep(seconds): clock.now += seconds
+                with (patch.object(journey, 'desktop_alive', side_effect=lambda **kwargs: not disappears or clock.now < 1),
+                      patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
+                      patch.object(fixture.time, 'sleep', side_effect=sleep)):
+                    if disappears:
+                        self.assertIsNone(journey.wait_desktop_exit(15))
+                        self.assertLessEqual(clock.now, 15)
+                    else:
+                        with self.assertRaises(subprocess.TimeoutExpired) as refused:
+                            journey.wait_desktop_exit(15)
+                        self.assertEqual(refused.exception.timeout, 15)
+                        self.assertEqual(clock.now, 15)
+
+    def test_process_exit_race_requires_second_complete_absence(self):
+        for case in ('absent', 'present', 'unknown'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary).resolve())
+                journey.desktop_app = journey.private / 'Amplifier.app'
+                journey.desktop_identity = self.identity(journey)
+                rows = [(123, 1, journey.desktop_identity['executable'])]
+                second = [] if case == 'absent' else rows
+                if case == 'unknown': second = ValueError('PRIVATE-INVENTORY')
+                with (patch.object(journey, 'desktop_rows', side_effect=[rows, second]) as inventory,
+                      patch.object(fixture, 'native_process_identity', side_effect=ValueError('PRIVATE-IDENTITY'))):
+                    if case == 'absent': self.assertFalse(journey.desktop_alive())
+                    else:
+                        with self.assertRaises(ValueError): journey.desktop_alive()
+                    self.assertEqual(inventory.call_count, 2)
+
+    def test_forced_cleanup_uses_only_bound_process_and_never_counts_as_normal_quit(self):
+        for case in ('alive', 'absent', 'changed', 'timeout'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary).resolve())
+                journey.desktop_app = journey.private / 'Amplifier.app'
+                journey.desktop_identity = self.identity(journey)
+                with (patch.object(journey, 'desktop_alive', return_value=case != 'absent'),
+                      patch.object(journey, 'desktop_unchanged', side_effect=ValueError('PRIVATE') if case == 'changed' else None),
+                      patch.object(journey, 'wait_desktop_exit', side_effect=subprocess.TimeoutExpired('owned-app', 15)
+                          if case == 'timeout' else None) as wait,
+                      patch.object(fixture.os, 'kill') as kill):
+                    if case in ('changed', 'timeout'):
+                        with self.assertRaises(ValueError if case == 'changed' else subprocess.TimeoutExpired):
+                            journey.stop_desktop()
+                    else: journey.stop_desktop()
+                    if case in ('alive', 'timeout'):
+                        kill.assert_called_once_with(123, fixture.signal.SIGTERM)
+                        wait.assert_called_once_with(15)
+                    else:
+                        kill.assert_not_called(); wait.assert_not_called()
+
+    def test_window_failure_snapshot_keeps_unavailable_counts_unknown_and_private_data_out(self):
+        cases = [({}, (None, None, None, None)),
+            ({'windowListAvailable': False}, (False, None, None, None)),
+            ({'windowListAvailable': True, 'windowListTruncated': True,
+              'windowCounts': [{'pid': 123, 'total': 4, 'onScreen': 1}]}, (True, True, None, None)),
+            ({'windowListAvailable': True, 'windowListTruncated': False,
+              'windowCounts': [{'pid': 123, 'total': 4, 'onScreen': 1}]}, (True, False, 4, 1))]
+        fields = ('windowListAvailable', 'windowListTruncated', 'windowCount', 'onScreenWindowCount')
+        for value, expected in cases:
+            with self.subTest(value=value):
+                value = dict(value, title='PRIVATE', path='/private/value', error='PRIVATE-ERROR')
+                result = fixture.desktop_window_observation(value, 123)
+                self.assertEqual(result, dict(zip(fields, expected)))
+                self.assertNotIn('PRIVATE', json.dumps(result))
+        invalid = [dict(windowListAvailable=1),
+            dict(windowListAvailable=True, windowListTruncated=False,
+                 windowCounts=[{'pid': 456, 'total': 4, 'onScreen': 1}]),
+            dict(windowListAvailable=True, windowListTruncated=False,
+                 windowCounts=[{'pid': 123, 'total': True, 'onScreen': 1}]),
+            dict(windowListAvailable=True, windowListTruncated=False,
+                 windowCounts=[{'pid': 123, 'total': 4, 'onScreen': 5}])]
+        for value in invalid:
+            with self.subTest(invalid=value), self.assertRaises(ValueError):
+                fixture.desktop_window_observation(value, 123)
+
     def test_app_only_fresh_guards_precede_acquisition_and_only_desktop_startup_is_admitted(self):
         for blocked in (None, 'host', 'profile', 'preferences', 'running-app', 'console', 'elevated', 'embedded-host', 'auto-update'):
             with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as temporary:
@@ -570,28 +886,34 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
                 self.assertEqual(journey.report['ok'], blocked is None)
 
     def test_startup_requires_observed_intel_slice_and_onscreen_window(self):
-        for case in ('visible', 'hidden', 'arm-slice', 'changed-birth', 'truncated'):
+        for case in ('visible', 'hidden', 'unavailable', 'arm-slice', 'changed-birth', 'truncated'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
                 journey = self.journey(Path(temporary).resolve()); journey.desktop_app = journey.private / 'Amplifier.app'
-                identity = {'pid': 123, 'uid': os.getuid(), 'euid': os.getuid(), 'startedSeconds': 100,
-                            'startedMicroseconds': 1, 'executable': str(journey.desktop_app / 'Contents/MacOS/Amplifier')}
-                process = unittest.mock.Mock(pid=123, poll=lambda: None); clock = SimpleNamespace(now=0.0)
-                windows = {'windowListAvailable': True, 'windowListTruncated': case == 'truncated',
+                identity = self.identity(journey); clock = SimpleNamespace(now=0.0)
+                windows = {'windowListAvailable': case != 'unavailable', 'windowListTruncated': case == 'truncated',
                            'windowCounts': [{'pid': 123, 'total': 3, 'onScreen': 1 if case == 'visible' else 0}]}
                 def sleep(seconds): clock.now += seconds
-                with (patch.object(fixture.subprocess, 'Popen', return_value=process) as launch,
-                      patch.object(fixture, 'native_process_identity', return_value=identity),
+                def launch(deadline):
+                    self.assertEqual(deadline, 30)
+                    # Launch and observation share one unchanged startup budget.
+                    clock.now += 3
+                    journey.desktop_identity = identity
+                with (patch.object(journey, 'launch_desktop', side_effect=launch) as opened,
+                      patch.object(fixture.subprocess, 'Popen') as executable_launch,
                       patch.object(fixture, 'native_process_architecture', return_value='arm64' if case == 'arm-slice' else 'x86_64'),
                       patch.object(journey, 'desktop_unchanged', side_effect=ValueError('changed') if case == 'changed-birth' else None),
+                      patch.object(journey, 'desktop_alive', return_value=True),
                       patch.object(journey, 'desktop_inventory'), patch.object(journey, 'run') as run,
                       patch.object(fixture, 'native_window_counts', return_value=windows) as observed,
                       patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
                       patch.object(fixture.time, 'sleep', side_effect=sleep)):
                     if case == 'visible': journey.desktop_execution(startup_only=True)
                     else:
-                        with self.assertRaises(TimeoutError if case == 'hidden' else ValueError):
+                        with self.assertRaises(TimeoutError if case in ('hidden', 'unavailable') else ValueError):
                             journey.desktop_execution(startup_only=True)
-                    run.assert_not_called(); launch.assert_called_once()
+                    run.assert_not_called(); opened.assert_called_once_with(30)
+                    executable_launch.assert_not_called()
+                    self.assertIsNone(journey.desktop)
                 if case == 'visible':
                     observed.assert_called_once_with([123], [], 30.0)
                     result = journey.report['desktopExecution']
@@ -601,24 +923,31 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
                         self.assertIs(result[name], False)
                 else:
                     self.assertNotIn('desktopExecution', journey.report)
-                if case == 'hidden': self.assertEqual(clock.now, 30.0)
+                if case in ('hidden', 'unavailable'): self.assertEqual(clock.now, 30.0)
+                if case in ('visible', 'hidden', 'unavailable', 'truncated'):
+                    unavailable = case in ('unavailable', 'truncated')
+                    self.assertEqual(journey.report['desktopWindowObservation'], {
+                        'windowListAvailable': case != 'unavailable',
+                        'windowListTruncated': case == 'truncated',
+                        'windowCount': None if unavailable else 3,
+                        'onScreenWindowCount': None if unavailable else int(case == 'visible')})
 
     def test_normal_quit_refusal_or_timeout_is_distinct_from_forced_cleanup(self):
         for outcome in ('normal', 'refused', 'timeout', 'invalid', 'changed'):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
                 journey = self.journey(Path(temporary).resolve()); alive = SimpleNamespace(value=True)
-                process = unittest.mock.Mock(pid=123, poll=lambda: None if alive.value else 0)
-                journey.desktop = process
+                journey.desktop_app = journey.private / 'Amplifier.app'
+                journey.desktop_identity = self.identity(journey)
                 def wait(timeout):
                     self.assertEqual(timeout, 15)
                     if outcome == 'timeout': raise subprocess.TimeoutExpired('owned-app', 15)
                     alive.value = False
-                    return 0
-                process.wait.side_effect = wait
                 def force(): alive.value = False
                 response = {'requested': outcome != 'refused'} if outcome != 'invalid' else {'requested': 1}
                 with (patch.object(journey, 'desktop_unchanged', side_effect=ValueError('PRIVATE') if outcome == 'changed' else None),
                       patch.object(journey, 'desktop_inventory'),
+                      patch.object(journey, 'desktop_alive', side_effect=lambda: alive.value),
+                      patch.object(journey, 'wait_desktop_exit', side_effect=wait),
                       patch.object(journey, 'run', return_value=SimpleNamespace(stdout=json.dumps(response))) as run,
                       patch.object(journey, 'stop_desktop', side_effect=force) as stop):
                     result = journey.quit_desktop()
@@ -626,6 +955,10 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
                 self.assertEqual(result['forcedTermination'], outcome in ('refused', 'timeout', 'invalid'))
                 self.assertEqual(run.call_count, 0 if outcome == 'changed' else 1)
                 self.assertEqual(stop.call_count, int(outcome in ('refused', 'timeout', 'invalid')))
+                if outcome == 'normal':
+                    self.assertIsNone(result['exitCode'])
+                    self.assertIs(result['exitStatusAvailable'], False)
+                    self.assertTrue(result['mainProcessExited'])
                 if run.called:
                     run.assert_called_once_with(['/usr/bin/osascript', '-l', 'JavaScript', '-', '123', fixture.DESKTOP_BUNDLE],
                         input=fixture.DESKTOP_QUIT_JXA, timeout=10)
@@ -637,10 +970,11 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
                 journey = self.journey(Path(temporary).resolve())
                 identity = {'pid': 123, 'uid': 501, 'euid': 501, 'startedSeconds': 100,
                             'startedMicroseconds': 25, 'executable': '/synthetic/Amplifier'}
-                journey.desktop = SimpleNamespace(pid=123, poll=lambda: 0 if changed == 'exited' else None)
                 journey.desktop_identity = identity
                 observed = dict(identity, startedMicroseconds=26) if changed == 'birth' else identity
                 with (patch.object(fixture, 'native_process_identity', return_value=observed),
+                      patch.object(journey, 'desktop_rows', return_value=[] if changed == 'exited'
+                          else [(123, 1, identity['executable'])]),
                       patch.object(fixture.os, 'getuid', return_value=501),
                       patch.object(fixture.os, 'geteuid', return_value=501),
                       patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=502 if changed == 'console' else 501))):
@@ -717,7 +1051,8 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
                 if mode == 'changed-parent':
                     device, inode, uid, kind = journey.desktop_parent_identities[root]
                     journey.desktop_parent_identities[root] = (device, inode + 1, uid, kind)
-                quit_result = {'normalQuit': mode != 'forced', 'forcedTermination': mode == 'forced'}
+                quit_result = {'normalQuit': mode != 'forced', 'forcedTermination': mode == 'forced',
+                               'mainProcessExited': True}
                 with (patch.object(journey, 'quit_desktop', return_value=quit_result),
                       patch.object(journey, 'desktop_inventory', return_value=set(),
                           side_effect=ValueError('PRIVATE-UNKNOWN') if mode == 'unknown-helper' else None),
@@ -744,7 +1079,8 @@ console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifi
                 transport = original.with_suffix('.transport.zip'); transport.write_bytes(b'owned original transport')
                 journey.report = {'ok': True, 'desktopOriginal': {'proof': {'transportSha256': fixture.common.sha(transport)}}}
                 if changed: transport.write_bytes(b'changed transport')
-                with (patch.object(journey, 'quit_desktop', return_value={'normalQuit': True, 'forcedTermination': False}),
+                with (patch.object(journey, 'quit_desktop', return_value={'normalQuit': True, 'forcedTermination': False,
+                          'mainProcessExited': True}),
                       patch.object(journey, 'desktop_inventory', return_value=set()),
                       patch.object(journey, 'desktop_profile_paths', return_value=[]),
                       patch.object(journey, 'desktop_absent_hosts', return_value=True),
@@ -1737,6 +2073,14 @@ console.log(run(['com.microsoft.amplifier.online-installer']));
             self.assertLessEqual(count['onScreen'], count['total'])
         else:
             self.assertNotIn('windowCounts', result)
+        # Exercise the native LaunchServices inventory bridge without opening
+        # any app or asking for Accessibility permission.
+        with tempfile.TemporaryDirectory() as temporary:
+            journey = fixture.Journey.__new__(fixture.Journey)
+            journey.desktop_app = Path(temporary) / 'Unlaunched.app'
+            journey.report = {}; journey.phase = 'read-only-native-test'
+            self.assertEqual(journey.desktop_candidates(), [])
+            self.assertFalse(journey.desktop_app.exists())
 
 
 class FirstConfirmationWaitSampleTests(unittest.TestCase):

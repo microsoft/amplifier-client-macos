@@ -19,9 +19,14 @@ An absent-window capture may sample the same user helper once within the origina
 deadline. Only fixed main-thread symbols survive; raw output stays private and is removed.
 Desktop-only uses the exact retained signed17 app on a fresh hosted Intel account.
 It never acquires or runs Installer, selects a channel or supplies a model key.
-Ordinary app launch can create native preferences/journal and Sparkle state; no
+It opens the exact bundle URL through NSWorkspace once, as the shipped Open
+Amplifier action does, then binds the resulting process independently. Acceptance
+of the open request is not startup proof. Ordinary app launch can create native
+preferences/journal and Sparkle state; no
 first-run/update prompt is answered. Only observed process slice and onscreen
-window presence are qualified. Normal Quit and owned cleanup have separate results.
+window presence are qualified; the last bounded window observation survives
+failure. Normal Quit and owned cleanup have separate results. LaunchServices owns
+the app process, so observed exit never invents a child exit status.
 """
 import argparse
 import ctypes
@@ -36,6 +41,7 @@ import pwd
 import re
 import resource
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -64,6 +70,30 @@ function run(args) {
   const owned = matches.filter(app => String(app.unixId()) === args[1]);
   if (owned.length !== 1) return JSON.stringify({present:false, windowCount:0});
   return JSON.stringify({present:true, windowCount:owned[0].windows().length});
+}
+'''
+DESKTOP_OPEN_JXA = r'''
+ObjC.import('AppKit');
+function run(args) {
+  return JSON.stringify({opened:Boolean($.NSWorkspace.sharedWorkspace.openURL(
+    $.NSURL.fileURLWithPath(args[0])))});
+}
+'''
+DESKTOP_APPLICATIONS_JXA = r'''
+ObjC.import('AppKit');
+function run(args) {
+  const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+  const pids = [];
+  for (let i = 0; i < apps.count; i++) {
+    const app = apps.objectAtIndex(i);
+    if (ObjC.unwrap(app.bundleIdentifier) === args[2] &&
+        ObjC.unwrap(app.bundleURL.path) === args[0] &&
+        ObjC.unwrap(app.executableURL.path) === args[1]) {
+      pids.push(Number(app.processIdentifier));
+      if (pids.length === 2) break;
+    }
+  }
+  return JSON.stringify({pids});
 }
 '''
 DESKTOP_QUIT_JXA = r'''
@@ -491,6 +521,23 @@ def native_window_counts(pids, user_pids, deadline):
     return result
 
 
+def desktop_window_observation(value, pid):
+    """Retain only the last already-read counts, including unavailable state."""
+    require(isinstance(value, dict), 'The desktop window observation was invalid')
+    result = {key: value.get(key) for key in ('windowListAvailable', 'windowListTruncated')}
+    require(all(item is None or type(item) is bool for item in result.values()),
+            'The desktop window availability was invalid')
+    result.update(windowCount=None, onScreenWindowCount=None)
+    if result['windowListAvailable'] is True and result['windowListTruncated'] is False:
+        rows = [row for row in value.get('windowCounts', []) if row.get('pid') == pid]
+        require(len(rows) == 1, 'The desktop window inventory was incomplete')
+        total, visible = rows[0].get('total'), rows[0].get('onScreen')
+        require(type(total) is int and type(visible) is int and 0 <= visible <= total <= 8192,
+                'The desktop window counts were invalid')
+        result.update(windowCount=total, onScreenWindowCount=visible)
+    return result
+
+
 class Refusal(ValueError):
     """A fixed fixture-authored explanation, safe for its finite report."""
 
@@ -647,10 +694,11 @@ class Journey:
                 if getattr(args, 'desktop_original', None)
                 else 'Not acquired or executed in first-confirmation observation')
 
-    def run(self, command, *, input=None, timeout=60, check=True):
+    def run(self, command, *, input=None, timeout=60, check=True, environment=None):
         command = [str(x) for x in command]
+        options = {} if environment is None else {'env': environment}
         result = subprocess.run(command, input=input, text=True,
-                                capture_output=True, timeout=timeout)
+                                capture_output=True, timeout=timeout, **options)
         if result.returncode != 0:
             # Only identify these source-owned native checks. Their output and
             # arguments can contain private values and never enter the report.
@@ -694,37 +742,93 @@ class Journey:
             'signatureStapleGatekeeper': True, 'runnerArchitecture': platform.machine(),
             'systemVersion': platform.mac_ver()[0], 'executableSHA256': common.sha(executable)}
 
-    def desktop_execution(self, *, startup_only=False):
+    def desktop_candidates(self, *, timeout=10):
         executable = self.desktop_app / 'Contents/MacOS/Amplifier'
-        # Start only these retained bytes, not the package's older app selected
-        # indirectly by bundle ID. No credential is supplied to this process.
+        reply = self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
+            self.desktop_app, executable, DESKTOP_BUNDLE],
+            input=DESKTOP_APPLICATIONS_JXA, timeout=timeout)
+        require(len(reply.stdout) <= 4096, 'The desktop application result exceeded its bound')
+        value = json.loads(reply.stdout)
+        require(isinstance(value, dict) and set(value) == {'pids'}
+                and isinstance(value['pids'], list) and len(value['pids']) <= 2
+                and all(type(pid) is int and 0 < pid <= 2147483647 for pid in value['pids'])
+                and len(set(value['pids'])) == len(value['pids']),
+                'The desktop application result was invalid')
+        return value['pids']
+
+    def reconcile_desktop(self, *, timeout=10):
+        pids = self.desktop_candidates(timeout=timeout)
+        require(len(pids) <= 1, 'The exact desktop application is ambiguous')
+        if not pids:
+            return False
+        identity = native_process_identity(pids[0])
+        executable = self.desktop_app / 'Contents/MacOS/Amplifier'
+        require(identity['uid'] == identity['euid'] == os.getuid()
+                and identity['executable'] == str(executable)
+                and (self.desktop_identity is None or self.desktop_identity == identity),
+                'The owned desktop process identity changed')
+        self.desktop_identity = identity
+        return True
+
+    def launch_desktop(self, deadline):
+        def remaining():
+            value = deadline - time.monotonic()
+            if value <= 0:
+                raise TimeoutError('The retained desktop app did not expose a native window')
+            return min(10, value)
+        require(not self.desktop_candidates(timeout=remaining()),
+                'The exact desktop application is already running')
         environment = dict(os.environ)
         for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'CONSUMER_QUALIFICATION_OPENAI_API_KEY'):
             environment.pop(key, None)
-        self.desktop = subprocess.Popen([str(executable)], env=environment,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Match the shipped Open Amplifier action: open the verified bundle URL,
+        # never a bundle-ID lookup, raw executable, activation or launch retry.
+        self.report['desktopLaunch'] = {'route': 'NSWorkspace.open', 'requested': True, 'accepted': None}
+        reply = self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-', self.desktop_app],
+            input=DESKTOP_OPEN_JXA, timeout=remaining(), environment=environment)
+        require(len(reply.stdout) <= 4096, 'The desktop launch result exceeded its bound')
+        value = json.loads(reply.stdout)
+        require(isinstance(value, dict) and set(value) == {'opened'} and type(value['opened']) is bool,
+                'The desktop launch result was invalid')
+        self.report['desktopLaunch']['accepted'] = value['opened']
+        require(value['opened'], 'The ordinary desktop launch was refused')
+        while time.monotonic() < deadline:
+            if self.reconcile_desktop(timeout=remaining()):
+                return
+            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+        raise TimeoutError('The retained desktop app did not expose a native window')
+
+    def desktop_execution(self, *, startup_only=False):
+        executable = self.desktop_app / 'Contents/MacOS/Amplifier'
         if startup_only:
-            self.desktop_identity = native_process_identity(self.desktop.pid)
-            require(self.desktop_identity['uid'] == self.desktop_identity['euid'] == os.getuid()
-                    and self.desktop_identity['executable'] == str(executable),
-                    'The owned desktop process identity changed')
-            architecture = native_process_architecture(self.desktop.pid)
+            deadline = time.monotonic() + 30
+            self.report['desktopWindowObservation'] = desktop_window_observation({}, 0)
+            self.launch_desktop(deadline)
+            pid = self.desktop_identity['pid']
+            architecture = native_process_architecture(pid)
             self.desktop_unchanged()
             require(architecture == 'x86_64', 'The retained desktop is not running its Intel slice')
             self.report['desktopProcess'] = {'identityMatched': True,
                 'realEffectiveConsoleUIDMatched': True, 'birthIdentityMatched': True,
                 'architecture': architecture, 'architectureObservation': 'PROC_PIDARCHINFO'}
-        deadline = time.monotonic() + 30
+        else:
+            # Preserve the separately scoped full Installer journey unchanged.
+            environment = dict(os.environ)
+            for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'CONSUMER_QUALIFICATION_OPENAI_API_KEY'):
+                environment.pop(key, None)
+            self.desktop = subprocess.Popen([str(executable)], env=environment,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            require(self.desktop.poll() is None, 'The retained desktop app exited before observation')
             if startup_only:
                 self.desktop_unchanged()
                 self.desktop_inventory()
                 # Hidden Tempo panels are not visible startup evidence. Reuse
                 # the exact-PID WindowServer reader without an AX permission request.
-                windows = native_window_counts([self.desktop.pid], [], deadline)
+                windows = native_window_counts([pid], [], deadline)
+                self.report['desktopWindowObservation'] = desktop_window_observation(windows, pid)
                 rows = windows.get('windowCounts', [])
-                observed = [row for row in rows if row.get('pid') == self.desktop.pid]
+                observed = [row for row in rows if row.get('pid') == pid]
                 require(not windows.get('windowListTruncated'), 'The native window inventory was incomplete')
                 if windows.get('windowListAvailable') and len(observed) == 1 and observed[0]['onScreen'] > 0:
                     self.desktop_unchanged()
@@ -736,6 +840,7 @@ class Journey:
                     return
                 time.sleep(0.5)
                 continue
+            require(self.desktop.poll() is None, 'The retained desktop app exited before observation')
             require(self.run(['/bin/ps', '-p', str(self.desktop.pid), '-o', 'comm=']).stdout.strip() == str(executable),
                     'The owned desktop process identity changed')
             observed = json.loads(self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
@@ -754,22 +859,53 @@ class Journey:
         raise TimeoutError('The retained desktop app did not expose a native window')
 
     def desktop_unchanged(self):
-        require(self.desktop is not None and self.desktop.poll() is None
-                and self.desktop_identity is not None
-                and native_process_identity(self.desktop.pid) == self.desktop_identity
+        require(self.desktop_alive()
                 and os.getuid() == os.geteuid() == Path('/dev/console').stat().st_uid == 501,
                 'The owned desktop process or signed-in account changed')
 
-    def desktop_rows(self):
-        text = self.run(['/bin/ps', '-ww', '-axo', 'pid=,ppid=,uid=,comm='], timeout=10).stdout
+    def desktop_alive(self, *, timeout=10):
+        if self.desktop_identity is None:
+            return False
+        deadline = time.monotonic() + timeout
+        pid = self.desktop_identity['pid']
+        if not any(row[0] == pid for row in self.desktop_rows(timeout=timeout)):
+            return False
+        try:
+            observed = native_process_identity(pid)
+        except ValueError:
+            # Normal exit can race the inventory. Only a second complete
+            # absence observation establishes it; unavailable stays unknown.
+            remaining = deadline - time.monotonic()
+            if remaining > 0 and not any(row[0] == pid for row in self.desktop_rows(timeout=remaining)):
+                return False
+            raise
+        require(observed == self.desktop_identity,
+                'The owned desktop process identity changed')
+        return True
+
+    def wait_desktop_exit(self, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired('owned-app', timeout)
+            if not self.desktop_alive(timeout=min(10, remaining)):
+                return
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+
+    def desktop_rows(self, *, timeout=10):
+        text = self.run(['/bin/ps', '-ww', '-axo', 'pid=,ppid=,uid=,comm='], timeout=timeout).stdout
         require(len(text) <= 2 * 1024 * 1024, 'The process inventory exceeded its bound')
         result = []
+        known = set(getattr(self, 'desktop_witnesses', {}))
+        identity = getattr(self, 'desktop_identity', None)
+        if identity is not None: known.add(identity['pid'])
         for line in text.splitlines():
             parts = line.strip().split(None, 3)
             require(len(parts) == 4 and all(p.isascii() and p.isdecimal() for p in parts[:3]),
                     'The process inventory was incomplete')
             pid, parent, uid = map(int, parts[:3])
-            if uid == os.getuid() or (self.desktop_app is not None and
+            if uid == os.getuid() or pid in known or (self.desktop_app is not None and
                                      parts[3].startswith(str(self.desktop_app) + '/')):
                 result.append((pid, parent, parts[3]))
         require(len(result) <= 8192, 'The process inventory exceeded its bound')
@@ -779,6 +915,7 @@ class Journey:
         rows = self.desktop_rows()
         known = set(self.desktop_witnesses)
         if self.desktop is not None: known.add(self.desktop.pid)
+        if self.desktop_identity is not None: known.add(self.desktop_identity['pid'])
         # Include reparented Sparkle executables under the exact staged app and
         # any still-descended helpers. Never act on a name/bundle-ID match alone.
         selected = {pid for pid, _, path in rows
@@ -850,31 +987,41 @@ class Journey:
         self.report['ok'] = True
 
     def quit_desktop(self):
-        result = {'requested': False, 'normalQuit': False, 'forcedTermination': False}
-        if self.desktop is None:
-            return result
+        result = {'requested': False, 'normalQuit': False, 'forcedTermination': False,
+                  'exitCode': None, 'exitStatusAvailable': False, 'mainProcessExited': None}
         try:
+            if self.desktop_identity is None:
+                if not self.report.get('desktopLaunch', {}).get('requested'):
+                    return result
+                # An uncertain open is never repeated. Read its exact result
+                # before attempting owned cleanup, including a refused open.
+                if not self.reconcile_desktop():
+                    return result
             self.desktop_unchanged()
             self.desktop_inventory()
             reply = self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
-                str(self.desktop.pid), DESKTOP_BUNDLE], input=DESKTOP_QUIT_JXA, timeout=10)
+                str(self.desktop_identity['pid']), DESKTOP_BUNDLE], input=DESKTOP_QUIT_JXA, timeout=10)
             value = json.loads(reply.stdout)
             require(isinstance(value, dict) and set(value) == {'requested'}
                     and type(value['requested']) is bool, 'The normal Quit response is invalid')
             result['requested'] = value['requested']
             require(value['requested'], 'The normal Quit request was refused')
-            result['exitCode'] = self.desktop.wait(timeout=15)
-            result['normalQuit'] = result['exitCode'] == 0
+            self.wait_desktop_exit(15)
+            # LaunchServices owns this process; disappearance is observed, but
+            # Python has no child exit status and must not invent a zero.
+            result['normalQuit'] = True
         except Exception as error:
             result['errorType'] = type(error).__name__
-        if self.desktop.poll() is None:
-            try:
+        if self.desktop_identity is None:
+            return result
+        try:
+            if self.desktop_alive():
                 self.desktop_unchanged()
                 result['forcedTermination'] = True
                 self.stop_desktop()
-            except Exception as error:
-                result['forcedCleanupErrorType'] = type(error).__name__
-        result['mainProcessExited'] = self.desktop.poll() is not None
+            result['mainProcessExited'] = not self.desktop_alive()
+        except Exception as error:
+            result['forcedCleanupErrorType'] = type(error).__name__
         return result
 
     def finish_desktop_only(self):
@@ -886,6 +1033,9 @@ class Journey:
             'systemMetadataRemoval': 'OS notification/LaunchServices metadata and hosted account disposal unobserved'}
         try:
             cleanup.update(self.quit_desktop())
+            if self.report.get('desktopLaunch', {}).get('requested'):
+                require(cleanup.get('mainProcessExited') is True,
+                        'The desktop launch has no confirmed process exit; keep its private files')
             deadline = time.monotonic() + 10
             while self.desktop_app is not None and self.desktop_inventory():
                 require(time.monotonic() < deadline, 'Owned desktop helpers have not exited')
@@ -930,11 +1080,17 @@ class Journey:
         self.report['cleanup'] = cleanup
         self.report['ok'] = bool(self.report['ok'] and all(cleanup[key] for key in
             ('normalQuit', 'helpersExited', 'profilesRemoved', 'stagedFilesRemoved', 'hostRootsStillAbsent'))
-            and not cleanup.get('forcedTermination'))
+            and cleanup.get('mainProcessExited') is True and not cleanup.get('forcedTermination'))
         self.report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         (self.output / 'result.json').write_text(json.dumps(self.report, indent=2) + '\n')
 
     def stop_desktop(self):
+        if getattr(getattr(self, 'args', None), 'desktop_only', False):
+            if self.desktop_alive():
+                self.desktop_unchanged()
+                os.kill(self.desktop_identity['pid'], signal.SIGTERM)
+                self.wait_desktop_exit(15)
+            return
         if self.desktop is not None and self.desktop.poll() is None:
             # This is owned fixture-process cleanup, not a normal Quit test.
             self.desktop.terminate()
