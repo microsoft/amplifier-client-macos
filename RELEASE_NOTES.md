@@ -1,3 +1,23 @@
+# Amplifier for Mac 0.1.18
+
+Unsent Tempo drafts are kept when you close the composer or quit Amplifier.
+
+Setup shows the exact Install, Update or Repair plan before you confirm. Changing
+the update channel refreshes that plan in the same window. Cancel keeps the
+existing installation; making an existing folder private requires its own
+explicit confirmation.
+
+Choose **Repair This Mac…** from the File menu, or **Repair Amplifier…** for the
+selected local computer in Settings. Repair uses that installation's verified
+connection and keeps its chats, connection choices and update preferences. A
+stopped installation stays stopped unless you explicitly open Amplifier.
+
+This Repair entry requires the matching signed Amplifier Installer package,
+which delivers the app and its installed setup helper together with Unified
+0.141.44 support. An app-only update does not replace that helper. An older
+helper directs you to open the signed package in Apple Installer. Signed-package
+delivery and actual installed Repair qualification remain separate release gates.
+
 # Amplifier for Mac 0.1.17
 
 Canvas downloads that use temporary file links now open the normal Mac Save
