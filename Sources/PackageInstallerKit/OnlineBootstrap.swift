@@ -53,11 +53,12 @@ public enum OnlineBootstrap {
         #endif
     }
     public static func bootstrapArguments(bootstrap: URL, result: URL, channel: ReleaseChannel?) -> [String] {
-        var arguments = ["-B", "-I", bootstrap.path, "--yes", "--repair", "--no-open", "--json", "--result-file", result.path]
+        var arguments = ["-B", "-I", bootstrap.path, "--confirm-pipe", "--repair", "--no-open", "--json", "--result-file", result.path]
         if let channel { arguments += ["--channel", channel.rawValue] }
         return arguments
     }
-    public static func install(resources: URL, channel: ReleaseChannel?, account: IntendedAccount) throws -> UserInstallReport {
+    public static func install(resources: URL, channel: ReleaseChannel?, account: IntendedAccount,
+        decide: @escaping @Sendable (BootstrapPlan) throws -> BootstrapDecision) throws -> UserInstallReport {
         guard try PackageAccount.current() == account else { throw DER.invalid }
         let configuration = try JSONDecoder().decode(BootstrapConfiguration.self,
             from: Data(contentsOf: resources.appendingPathComponent("bootstrap.json")))
@@ -92,17 +93,23 @@ public enum OnlineBootstrap {
         guard interpreter.path.hasPrefix(stage.appendingPathComponent("python").path + "/"),
               FileManager.default.isExecutableFile(atPath: interpreter.path), try PackageAccount.current() == account else { throw DER.invalid }
         let resultFile = stage.appendingPathComponent("result.json")
-        let status = try PackageProcess.run(interpreter.path,
+        let (frame, status) = try PackageProcess.exchange(interpreter.path,
             bootstrapArguments(bootstrap: bootstrap, result: resultFile, channel: channel),
-            log: stage.appendingPathComponent("setup.log"), timeout: 1800)
+            log: stage.appendingPathComponent("setup.log"), timeout: 1800) { input, output, deadline, running in
+                try exchange(input: input, output: output, deadline: deadline, running: running,
+                    channel: channel, checkAccount: {
+                        guard try PackageAccount.current() == account else {
+                            throw PackageFailure.refused("The signed-in account changed. Setup has kept its existing operation.")
+                        }
+                    }, decide: decide)
+            }
         let data = try PackageProcess.readOwned(resultFile, limit: 1_048_576)
-        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              result["schemaVersion"] as? Int == 1, let ok = result["ok"] as? Bool,
-              let state = result["status"] as? String else {
-            throw PackageFailure.refused("Setup did not confirm its result. Its files and operation have been kept.")
-        }
-        confirmed = true
-        guard status == 0, ok, !["unknown", "waiting", "failed", "preparing", "activating", "starting"].contains(state) else {
+        let result = try confirmedResult(frame: frame, file: data, status: status)
+        let state = result["status"] as! String
+        if state == "cancelled" { confirmed = true; return UserInstallReport.cancellation(account: account) }
+        guard status == 0, BootstrapFrame.boolean(result["ok"]) == true,
+              ["ready", "installed"].contains(state) else {
+            confirmed = !["unknown", "waiting", "preparing", "activating", "starting"].contains(state)
             return UserInstallReport(schemaVersion: 1, account: account, ok: false, ready: false,
                 message: result["message"] as? String ?? "Setup needs attention. Open Installer again to inspect the saved operation.",
                 trust: nil, launcher: nil)
@@ -112,7 +119,72 @@ public enum OnlineBootstrap {
         // Share the native setup decoder's root, home, readiness, operation and
         // network validation. Extra online release fields do not weaken it.
         let installed = try HostSetupResult(data: data, destination: URL(fileURLWithPath: root))
-        return try connectionReport(installed, account: account)
+        let report = try connectionReport(installed, account: account)
+        confirmed = true
+        return report
+    }
+
+    /// One process owns preparation and every re-plan. This loop only validates
+    /// frames and returns the person's current-token choice; it never installs.
+    static func exchange(input: FileHandle, output: FileHandle, deadline: DispatchTime,
+        running: () -> Bool, channel: ReleaseChannel?, checkAccount: () throws -> Void,
+        decide: (BootstrapPlan) throws -> BootstrapDecision) throws -> Data {
+        var expectedChannel = channel, seen = Set<String>()
+        var acceptsPlan = true, plan: BootstrapPlan?, decision: BootstrapDecision?
+        while true {
+            let data = try PackageProcess.readLine(output, deadline: deadline)
+            let value = try BootstrapFrame.object(data)
+            guard BootstrapFrame.schema(value) else { throw BootstrapFrame.invalid }
+            switch value["event"] as? String {
+            case "plan":
+                guard acceptsPlan else { throw BootstrapFrame.invalid }
+                let next = try BootstrapPlan(data: data)
+                guard seen.insert(next.token).inserted,
+                      expectedChannel == nil || next.channel == expectedChannel else { throw BootstrapFrame.invalid }
+                try checkAccount()
+                plan = next; decision = nil; acceptsPlan = false
+                if next.canConfirm {
+                    guard running(), DispatchTime.now() < deadline else { throw BootstrapFrame.invalid }
+                    let choice = try decide(next)
+                    try checkAccount()
+                    guard running(), DispatchTime.now() < deadline else { throw BootstrapFrame.invalid }
+                    let bytes = try choice.data(for: next)
+                    try input.write(contentsOf: bytes)
+                    decision = choice
+                    if case .chooseChannel(let selected) = choice { expectedChannel = selected; acceptsPlan = true }
+                }
+            case "result":
+                guard Set(value.keys) == ["schemaVersion", "event", "result"],
+                      let result = value["result"] as? [String: Any], BootstrapFrame.schema(result),
+                      let ok = BootstrapFrame.boolean(result["ok"]), let state = result["status"] as? String else {
+                    throw BootstrapFrame.invalid
+                }
+                if let message = result["message"] {
+                    guard let message = message as? String, BootstrapFrame.message(message) else { throw BootstrapFrame.invalid }
+                }
+                if state == "cancelled" {
+                    guard decision == .cancel, ok, result["operation"] is NSNull,
+                          Set(result.keys) == ["schemaVersion", "ok", "status", "operation", "message"] else { throw BootstrapFrame.invalid }
+                } else if ok && ["ready", "installed"].contains(state) {
+                    guard let plan, !acceptsPlan,
+                          !plan.canConfirm || decision == .confirm || decision == .confirmPrivateFolder else { throw BootstrapFrame.invalid }
+                } else if decision == .cancel && ok { throw BootstrapFrame.invalid }
+                try checkAccount()
+                return try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+            default: throw BootstrapFrame.invalid
+            }
+        }
+    }
+
+    static func confirmedResult(frame: Data, file: Data, status: Int32) throws -> [String: Any] {
+        let result = try BootstrapFrame.object(frame), saved = try BootstrapFrame.object(file)
+        guard BootstrapFrame.schema(result), let ok = BootstrapFrame.boolean(result["ok"]),
+              let state = result["status"] as? String, result["resultFileError"] == nil,
+              try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]) ==
+                  JSONSerialization.data(withJSONObject: saved, options: [.sortedKeys]) else { throw BootstrapFrame.invalid }
+        let expected: Int32 = !ok ? 1 : (["ready", "installed"].contains(state) ? 0 : 2)
+        guard status == expected else { throw BootstrapFrame.invalid }
+        return result
     }
     static func connectionReport(_ installed: HostSetupResult, account: IntendedAccount,
         existingBrowserTrust: (Data, Data, String) throws -> Bool = HostSetupRunner.existingBrowserTrust) throws -> UserInstallReport {

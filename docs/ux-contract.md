@@ -170,18 +170,45 @@ Quit remains a real quit; this is not a keep-alive service or crash restart loop
 
 ## Connection approval and updates
 
-The standard online package uses Apple Installer and one account-confirmation
-step before setup. Recommended is the new-install default; the ordinary repair
-choice preserves an installed channel and manual update preferences. Name the
-machine-wide local-certificate scope before approval. User data, private keys
-and sign-in startup belong to the confirmed account. A waiting or unconfirmed
-result offers inspection, never an automatic repeated setup or trust operation.
-After **Continue**, native progress stays responsive while the existing setup and
-trust exchange run; it does not offer another setup action while that work remains.
+The standard online package uses Apple Installer and one confirmation of the
+actual **Install Amplifier**, **Update Amplifier** or **Repair Amplifier** action
+returned by Unified. Show its selected version, installed version when known,
+and actual release channel alongside the intended account and machine-wide
+local-certificate scope. The actual action is the Return default; **Cancel** is
+separate and Escape cancels. Held Return, Enter or Escape never carries a decision
+into the next app-owned alert. There is no earlier generic Continue confirmation.
+
+Recommended is the new-install default; omitting an override preserves the
+installed channel and manual update preferences. The secondary **Change…** menu
+offers Recommended, Preview and Experimental. Choosing the current channel keeps
+the same confirmation open. Choosing a different one returns to progress while
+the same bootstrap process resolves a new plan; the client does not infer its
+action or version, start another preparation, or approve the new plan implicitly.
+Only the new plan can offer its next confirmation. A nonconfirmable result has no
+forward setup action.
+
+If Unified explicitly offers an eligible update that first requires making the
+existing Amplifier folder private, retain its explanation and label the forward
+action **Make private and continue**. Only that action grants the offered folder
+consent. Cancel and channel changes grant none; a new plan never inherits it.
+Native setup does not discover or change folder permissions itself.
+
+User data, private keys and sign-in startup belong to the confirmed account.
+Native progress remains responsive throughout the one operation. Progress ends
+its modal session before showing a plan and resumes after its decision, without
+admitting another setup. Pre-effect cancellation returns the original result and
+does not enter trust or installed-app handoff. A waiting or unconfirmed result
+offers inspection, never an automatic repeated setup or trust operation.
 After confirmed stopped installation, **Open Amplifier** explicitly starts it;
 **Done** leaves it stopped. Opening shows native progress before service checks,
 then opens the workspace when ready. Closing progress does not repeat or cancel
 startup, and completion does not reopen a window the person closed.
+
+The existing native check exercises synthetic plans through actual AppKit modal
+windows, direct control actions, channel re-planning, cancellation, reentry guards
+and responsive completion. It does not establish physical Return/Enter delivery,
+foreground keyboard admission or a signed installed journey. Standalone setup
+continues to use its embedded payload and separate host-operation protocol.
 
 The primary connection action opens browser approval for the entered host and
 shows the comparison code in Tempo. The user signs into that host and explicitly

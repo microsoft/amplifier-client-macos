@@ -1258,7 +1258,7 @@ class Journey:
         # Polling continues after an absent-window sample; a late confirmation
         # remains success, and the earlier sample is not a terminal failure fact.
         started = time.monotonic(); deadline = started + 90; captured = False
-        title = 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name
+        title = 'Install Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name
         self.report['firstConfirmationObserved'] = False
         def capture(sample_wait=False):
             nonlocal captured
@@ -1276,8 +1276,8 @@ class Journey:
         try:
             while time.monotonic() < deadline:
                 require(self.installer.poll() is None, 'Installer exited before its native confirmation')
-                view = self.window(button='Continue setup', title=title, deadline=deadline)
-                if view.get('present') and any(b['name'] == 'Continue setup' and b['enabled'] for b in view['buttons']):
+                view = self.window(button='Install Amplifier', title=title, deadline=deadline)
+                if view.get('present') and any(b['name'] == 'Install Amplifier' and b['enabled'] for b in view['buttons']):
                     require(title in view.get('texts', []), 'The native confirmation is for another operation')
                     self.report['firstConfirmationObserved'] = True
                     capture()
@@ -1390,10 +1390,15 @@ class Journey:
         if observation:
             self.observe_first_confirmation()
             return
-        view = self.wait_button('Continue setup', title='Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name, seconds=90)
-        self.window('click', 'Continue setup', view['pid'], 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name)
+        # The actual offer now follows canonical discovery/preparation. Share
+        # the existing setup budget across that offer and completion; don't add
+        # another preparation or a second full deadline after confirmation.
+        setup_deadline = time.monotonic() + 1800
+        view = self.wait_button('Install Amplifier', title='Install Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name,
+                                seconds=max(0, setup_deadline - time.monotonic()))
+        self.window('click', 'Install Amplifier', view['pid'], 'Install Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name)
         self.phase = 'native-package-ready'
-        view = self.wait_button('Done', title='Amplifier is ready', seconds=1800)
+        view = self.wait_button('Done', title='Amplifier is ready', seconds=max(0, setup_deadline - time.monotonic()))
         self.window('click', 'Done', view['pid'], 'Amplifier is ready')
         require(self.installer.wait(timeout=30) == 0, 'The original Installer did not confirm success')
         self.report['installerCompleted'] = True
