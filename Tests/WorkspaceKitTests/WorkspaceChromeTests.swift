@@ -181,6 +181,89 @@ import ClientCore
         XCTAssertTrue(controller.retired)
     }
 
+    func testActualWebKitOwnsCanvasBlobBeforeItsObjectURLIsRevoked() async throws {
+        let app = NSApplication.shared
+        let priorPolicy = app.activationPolicy()
+        app.setActivationPolicy(.regular); app.finishLaunching()
+        defer { app.setActivationPolicy(priorPolicy) }
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)", name: "Synthetic computer")
+        let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service))
+        controller.update([service]); controller.show(); defer { controller.close() }
+        let web = controller.webView
+        web.load(URLRequest(url: URL(string: service.address)!))
+        try await eventually(page: web, controller: controller) { try await self.state(web) != nil }
+        let page = try XCTUnwrap(web.navigationDelegate as? WorkspacePage)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("workspace-download-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { web.navigationDelegate = page }
+        _ = try await web.evaluateJavaScript("document.querySelector('textarea').value = 'preserve this draft'")
+        func save(to target: URL, brokenResponse: Bool = false, delay: UInt64 = 1_500_000_000,
+                  afterDestination: (() -> Void)? = nil) async throws -> WorkspaceDownloadProbe {
+            let finished = expectation(description: "WebKit settled the canvas download")
+            let observer = WorkspaceDownloadProbe(page: page, target: target, finished: finished,
+                                                   delay: delay, afterDestination: afterDestination)
+            web.navigationDelegate = observer
+            _ = try await web.evaluateJavaScript("""
+            window.downloadURLRevoked = false;
+            setTimeout(async () => {
+              const link = document.createElement('a');
+              link.download = 'résumé — canvas.md';
+              if (\(brokenResponse ? "true" : "false")) {
+                link.href = '/broken-download'; link.click(); return;
+              }
+              // Match canvas: an awaited fetch/blob before clicking an unattached
+              // download link. The test bytes and origin contain no credentials.
+              const response = await fetch('/canvas');
+              const blob = new Blob([await response.text()], {type:'text/markdown;charset=utf-8'});
+              const url = URL.createObjectURL(blob);
+              link.href = url; link.click();
+              setTimeout(() => { URL.revokeObjectURL(url); window.downloadURLRevoked = true; }, 1000);
+            }, 0);
+            """)
+            await fulfillment(of: [finished], timeout: 15)
+            return observer
+        }
+        // A valid save destination plus a truncated HTTP body exercises an
+        // actual WebKit failure. A nonexistent parent is not a Save-panel choice
+        // and WebKit does not promise a terminal callback for that invalid input.
+        let failed = try await save(to: folder.appendingPathComponent("failed-one.md"), brokenResponse: true, delay: 0)
+        XCTAssertNotNil(failed.error)
+        XCTAssertEqual(page.status, "The download didn't finish. Try again from the page when you're ready.")
+        let laterStatus = "This window stopped responding. Reload when you're ready; check your chat before sending again."
+        let lateSuccess = try await save(to: folder.appendingPathComponent("first.md")) { page.message(laterStatus) }
+        XCTAssertNil(lateSuccess.error)
+        XCTAssertEqual(page.status, laterStatus, "A later unrelated outcome must survive an earlier download's success")
+        let failedAgain = try await save(to: folder.appendingPathComponent("failed-two.md"), brokenResponse: true, delay: 0)
+        XCTAssertNotNil(failedAgain.error)
+        let target = folder.appendingPathComponent("résumé — canvas.md")
+        let observer = try await save(to: target)
+        XCTAssertNil(observer.error)
+        XCTAssertTrue(observer.sawWebKitDownload)
+        XCTAssertEqual(observer.suggestedFilename, "résumé — canvas.md")
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "# Synthetic canvas\nSaved with WebKit.\n")
+        let revoked = try await web.evaluateJavaScript("window.downloadURLRevoked === true") as? Bool
+        XCTAssertEqual(revoked, true, "The save destination intentionally waited longer than the page's one-second revoke")
+        XCTAssertEqual(page.status, "", "Only an unchanged prior download-failure occurrence is cleared")
+        XCTAssertEqual(web.url?.absoluteString, service.address + "/")
+        let draft = try await web.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        XCTAssertEqual(draft, "preserve this draft")
+
+        // A late terminal callback cannot erase a changed connection's message.
+        controller.update([])
+        let retiredStatus = page.status
+        let download = try XCTUnwrap(observer.receivedDownload)
+        page.downloadDidFinish(download)
+        page.download(download, didFailWithError: NSError(domain: NSURLErrorDomain, code: NSURLErrorUnknown), resumeData: nil)
+        XCTAssertEqual(page.status, retiredStatus)
+        var cancelledDestination = false
+        page.download(download, decideDestinationUsing: URLResponse(url: URL(string: service.address)!, mimeType: "text/plain", expectedContentLength: 0, textEncodingName: nil),
+                      suggestedFilename: "unused.txt") { url in cancelledDestination = url == nil }
+        XCTAssertTrue(cancelledDestination, "A stale download callback must not show a Save panel for a retired page")
+    }
+
     private func assertTitleAlignsWithButtons(_ controller: WorkspaceWindow, state: [String: Any],
                                              file: StaticString = #filePath, line: UInt = #line) throws {
         let window = try XCTUnwrap(controller.window, file: file, line: line)
@@ -275,8 +358,13 @@ private final class PresentationServer {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
                 let request = String(data: data ?? Data(), encoding: .utf8) ?? ""
                 let frame = request.hasPrefix("GET /frame ")
-                let body = Data((frame ? "<!doctype html><p>Frame</p>" : "<!doctype html><style>body{margin:0}</style><textarea></textarea><iframe src='/frame'></iframe>").utf8)
-                var reply = Data("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+                let canvas = request.hasPrefix("GET /canvas ")
+                let broken = request.hasPrefix("GET /broken-download ")
+                let body = Data((canvas ? "# Synthetic canvas\nSaved with WebKit.\n" : (frame ? "<!doctype html><p>Frame</p>" : "<!doctype html><style>body{margin:0}</style><textarea></textarea><iframe src='/frame'></iframe>")).utf8)
+                let type = broken ? "application/octet-stream" : "text/html; charset=utf-8"
+                let attachment = broken ? "Content-Disposition: attachment; filename=failed.md\r\n" : ""
+                let length = body.count + (broken ? 128 : 0)
+                var reply = Data("HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n\(attachment)Content-Length: \(length)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
                 reply.append(body)
                 connection.send(content: reply, completion: .contentProcessed { _ in connection.cancel() })
             }
@@ -297,5 +385,55 @@ private final class PresentationServer {
         }
     }
     func stop() { listener.cancel() }
+}
+
+/// Runs the production navigation/download policy with real WebKit bytes. Only
+/// the user's eventual Save-panel choice is replaced with an owned test file.
+@MainActor private final class WorkspaceDownloadProbe: NSObject, WKNavigationDelegate, WKDownloadDelegate {
+    let page: WorkspacePage, target: URL, finished: XCTestExpectation
+    let delay: UInt64
+    let afterDestination: (() -> Void)?
+    var receivedDownload: WKDownload?
+    var suggestedFilename: String?
+    var sawWebKitDownload = false
+    var error: Error?
+    init(page: WorkspacePage, target: URL, finished: XCTestExpectation, delay: UInt64,
+         afterDestination: (() -> Void)?) {
+        self.page = page; self.target = target; self.finished = finished
+        self.delay = delay; self.afterDestination = afterDestination
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        sawWebKitDownload = sawWebKitDownload || action.shouldPerformDownload
+        page.webView(webView, decidePolicyFor: action, decisionHandler: decisionHandler)
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        page.webView(webView, decidePolicyFor: response, decisionHandler: decisionHandler)
+    }
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        page.webView(webView, navigationAction: navigationAction, didBecome: download)
+        receivedDownload = download; download.delegate = self
+    }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        page.webView(webView, navigationResponse: navigationResponse, didBecome: download)
+        receivedDownload = download; download.delegate = self
+    }
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                  completionHandler: @escaping (URL?) -> Void) {
+        self.suggestedFilename = suggestedFilename
+        afterDestination?()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delay)
+            completionHandler(target)
+        }
+    }
+    func downloadDidFinish(_ download: WKDownload) {
+        page.downloadDidFinish(download); finished.fulfill()
+    }
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        self.error = error
+        page.download(download, didFailWithError: error, resumeData: resumeData); finished.fulfill()
+    }
 }
 #endif

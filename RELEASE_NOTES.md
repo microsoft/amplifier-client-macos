@@ -1,3 +1,11 @@
+# Amplifier for Mac 0.1.17
+
+Canvas downloads that use temporary file links now open the normal Mac Save
+dialog.
+
+Workspace notices now appear below the window title bar, where they remain
+readable without covering your work.
+
 # Amplifier for Mac 0.1.16
 
 Installer now stays responsive after **Continue** and shows progress while

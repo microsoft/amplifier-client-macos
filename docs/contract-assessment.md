@@ -473,3 +473,23 @@ The existing native package check now covers event-loop responsiveness while
 synthetic work waits, single invocation, modal interruption, immediate success,
 error propagation and progress cleanup. Native execution and signed Installer
 interaction remain pending; this source change does not qualify them.
+
+## Canvas downloads and workspace feedback
+
+MP5's existing native-download promise was incomplete: the canvas fetches its
+authenticated attachment and clicks a Blob download link, but the native
+navigation classifier refused that object URL before honoring WebKit's download
+flag. The existing `WKDownload` and native Save panel now receive only declared
+downloads from the exact workspace origin and frame. Foreign/opaque objects and
+ordinary Blob navigation remain refused. No browser session or file data crosses
+the titlebar presentation bridge.
+
+The refusal notice also shared the page's top-left space. A subsequent layout
+could reintroduce the transparent titlebar above it. The current status now has
+its own native row, suspends title integration while visible and restores the
+same document on recovery. A download success cannot clear a later unrelated
+status. Focused source cases cover origin policy, the actual asynchronous
+WebKit Blob download with URL revocation before destination selection, late
+outcomes, and notice/content separation at normal and enlarged page zoom.
+Native execution, signed delivery and a real Save-panel journey require their
+own results; this source change does not claim those outcomes.

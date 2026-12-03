@@ -182,6 +182,41 @@ import ClientCore
         XCTAssertTrue(closed)
         XCTAssertEqual(second.webView.pageZoom, 1)
     }
+    func testNoticeHasItsOwnReadableRowAndRejectsAnInflightChromeLayout() throws {
+        _ = NSApplication.shared
+        let (service, target) = try destination()
+        let controller = WorkspaceWindow(destination: target); defer { controller.close() }
+        controller.update([service])
+        let window = try XCTUnwrap(controller.window)
+        let content = try XCTUnwrap(window.contentView)
+        let page = try XCTUnwrap(controller.webView.navigationDelegate as? WorkspacePage)
+        let notice = try XCTUnwrap(content.subviews.compactMap { $0 as? NSTextField }
+            .first { $0.accessibilityIdentifier() == "workspaceNotice" })
+        controller.integrateChrome(regions: [], background: "#102030")
+        controller.integrateChrome(regions: [], background: "#102030")
+        XCTAssertTrue(controller.chromeIntegrated)
+        for zoom in [1.0, 2.0] {
+            controller.webView.pageZoom = zoom
+            page.message("The download didn't finish. Try again from the page when you're ready.")
+            content.layoutSubtreeIfNeeded()
+            XCTAssertFalse(controller.chromeIntegrated)
+            XCTAssertFalse(window.styleMask.contains(.fullSizeContentView))
+            XCTAssertFalse(notice.isHidden)
+            XCTAssertEqual(notice.textColor, .labelColor)
+            XCTAssertGreaterThan(notice.frame.height, 0)
+            XCTAssertTrue(content.bounds.contains(notice.frame))
+            XCTAssertFalse(notice.frame.intersects(controller.webView.frame))
+            XCTAssertEqual(notice.frame.minY - controller.webView.frame.maxY, 12, accuracy: 0.5)
+
+            // A valid old layout callback cannot cover the native notice again.
+            controller.integrateChrome(regions: [], background: "#102030")
+            XCTAssertFalse(controller.chromeIntegrated)
+            XCTAssertFalse(window.styleMask.contains(.fullSizeContentView))
+            page.message("")
+            XCTAssertTrue(notice.isHidden)
+            XCTAssertEqual(controller.webView.frame.maxY, content.bounds.maxY, accuracy: 0.5)
+        }
+    }
 }
 
 @MainActor private final class DocumentLoad: NSObject, WKNavigationDelegate {
