@@ -37,6 +37,10 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
 2. **MR2 — Save intent before delivery.** Implement CS1/4 and DC6 with the private
    journal before sending. A fresh explicit startup reply may wait up to 30 seconds
    for its exact endpoint and durable host; old uncertain replies require Retry.
+   Closing Tempo or confirming app termination preserves native unsent text and
+   its captured destination separately from delivery intent. Only an explicit
+   reopen shows that draft; only Send creates a pending message. A failed save
+   keeps the current editor/app open instead of losing the draft.
    Broken: restart loses a reply or a callback silently sends it twice.
    Affected: people replying through notifications and unreliable networks.
 

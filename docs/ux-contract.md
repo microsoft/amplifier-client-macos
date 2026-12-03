@@ -286,6 +286,17 @@ the user can reconnect or explicitly choose another destination. New-chat follow
 remain on the original service. Registration and credential changes never migrate
 chats or copy credentials to another service.
 
+Closing the Tempo composer saves its unsent text and captured destination in
+the existing private journal, then hides the editor. Confirmed app termination
+also saves the latest native draft. Startup and visibility preferences never
+show or send it: **Continue draft** explicitly reopens it, including when its
+computer is offline. Clearing the editor clears the saved draft on close or
+quit. A save failure keeps the editor/app open with the text available.
+Explicit Send replaces the unsent draft with its pending message in one journal
+write before delivery; an uncertain sent message stays in Saved messages and
+does not reappear as fresh unsent input. This native Tempo state does not include
+web-page drafts, navigation, windows or automatic update restoration.
+
 Per-service pause/forget and offline state do not stop other services' polling or
 retarget their messages. Forget removes that registration and credential locally;
 server-side revocation is separate. Old uncertain replies stay in Saved messages

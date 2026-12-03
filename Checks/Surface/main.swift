@@ -681,6 +681,55 @@ MainActor.assumeIsolated {
     precondition(unavailableReplyHandled && multiComposer.editor.isEditable && multiComposer.editor.string == "Unsent draft" && multiComposer.sendButton.isEnabled,
                  "Unavailable send must complete and preserve an editable draft, not depend on a fixed animation delay")
     print("PASS: independent service selection/pause/add/rename; polling preserves drafts; unavailable compose retains exact destination and text")
+    let savedComposer = TempoComposer(chats: [("current", "Current computer")], anchor: window.frame, includesDefaultNewChat: false)
+    let savedText = "  Unsent draft\nKeep this spacing.  "
+    savedComposer.restoreDraft(text: savedText, target: "original", title: "Previous destination")
+    precondition(savedComposer.window?.isVisible == false && savedComposer.unsentInput?.key == "original"
+                 && savedComposer.unsentInput?.text == savedText && !savedComposer.canDiscardOnClose,
+                 "Restoring a native draft must retain its exact target and text without showing or sending it")
+    savedComposer.updateChoices([("other", "Another computer")])
+    precondition(savedComposer.unsentInput?.key == "original" && savedComposer.editor.string == savedText)
+    var allowDraftClose = false, closedDrafts = 0, draftSends = 0
+    savedComposer.onSend = { _, _ in draftSends += 1; return "never-sent" }
+    savedComposer.shouldClose = {
+        if !allowDraftClose { savedComposer.draftSaveFailed() }
+        else { savedComposer.draftSaved() }
+        return allowDraftClose
+    }
+    savedComposer.onClose = { closedDrafts += 1 }
+    savedComposer.present(); savedComposer.close()
+    precondition(savedComposer.window?.isVisible == true && closedDrafts == 0 && savedComposer.editor.string == savedText,
+                 "A failed draft save must keep the current editor and its text available")
+    allowDraftClose = true; savedComposer.close()
+    precondition(savedComposer.window?.isVisible == false && closedDrafts == 1 && savedComposer.editor.string == savedText)
+    let savedDraftLabels = (savedComposer.window!.contentView as! TempoMaterial).content.subviews.compactMap { $0 as? NSTextField }
+    precondition(!savedDraftLabels.contains { $0.stringValue.contains("couldn't be saved") },
+                 "A confirmed draft save clears its earlier failure feedback")
+    savedComposer.present()
+    precondition(savedComposer.window?.isVisible == true && savedComposer.unsentInput?.key == "original" && draftSends == 0,
+                 "Only explicit reopen shows the retained draft; it never sends it")
+    savedComposer.editor.string = ""; savedComposer.textDidChange(Notification(name: NSText.didChangeNotification))
+    precondition(savedComposer.unsentInput?.text == "" && savedComposer.canDiscardOnClose)
+    savedComposer.close(); savedComposer.shouldClose = nil
+
+    let uncertainComposer = TempoComposer(chats: [("original", "Original computer")], anchor: window.frame, includesDefaultNewChat: false)
+    uncertainComposer.restoreDraft(text: "Explicit send", target: "original", title: "Original computer")
+    var uncertainSends = 0
+    uncertainComposer.onSend = { _, _ in
+        uncertainSends += 1
+        throw NSError(domain: "OwnedDraftCheck", code: 1)
+    }
+    uncertainComposer.sendButton.performClick(nil)
+    precondition(uncertainComposer.unsentInput == nil, "In-flight delivery is not an unsent draft")
+    let uncertainDeadline = Date().addingTimeInterval(3)
+    while Date() < uncertainDeadline && !uncertainComposer.canDiscardOnClose {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+    }
+    precondition(uncertainSends == 1 && uncertainComposer.canDiscardOnClose && uncertainComposer.unsentInput == nil
+                 && uncertainComposer.editor.string == "Explicit send",
+                 "Unconfirmed delivery belongs to the pending journal entry, never a new unsent draft")
+    uncertainComposer.close()
+    print("PASS: hidden native draft restoration, exact destination, save refusal, explicit reopen and no delivery replay")
     let reopened = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: {_ in}, connect: {_,_,_ in})
     precondition(reopened.window!.title == "Computers", "Restore last settings pane")
     preferences.removeObject(forKey: "endpoint"); preferences.set(0, forKey: "settingsPane")

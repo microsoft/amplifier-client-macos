@@ -1,5 +1,12 @@
 import Foundation
 
+/// Unsent native editing state, not a command or permission to deliver it.
+public struct ComposerDraft: Codable, Equatable {
+    public let target: ServiceTarget
+    public let text: String
+    public init(target: ServiceTarget, text: String) { self.target = target; self.text = text }
+}
+
 public struct PendingReply: Codable, Identifiable {
     public let id: String
     public let notificationID: String
@@ -16,6 +23,7 @@ public struct Journal: Codable {
     public var clientID = "mac-" + UUID().uuidString
     public var seen: [String: [String]] = [:]
     public var replies: [PendingReply] = []
+    public var composerDraft: ComposerDraft? = nil
     public init() {}
 
     /// First contact establishes a baseline, not a burst of historical alerts.
@@ -51,6 +59,9 @@ public struct Journal: Codable {
             text: text, status: "saved", createdAt: Date())
         if sessionID == nil { reply.createCommandID = UUID().uuidString.lowercased() }
         replies.append(reply)
+        // The explicit Send saves this transition atomically before delivery.
+        // An uncertain pending reply must never reopen as a new unsent draft.
+        composerDraft = nil
         return reply
     }
     public mutating func mark(_ id: String, _ status: String) {

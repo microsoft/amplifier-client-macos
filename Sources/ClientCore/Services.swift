@@ -131,7 +131,7 @@ public struct ServiceRegistry: Codable, Equatable {
 }
 
 /// Every action captures its original service and durable host, including new-chat sends.
-public struct ServiceTarget: Equatable, Hashable {
+public struct ServiceTarget: Codable, Equatable, Hashable {
     public let serviceID: String
     public let address: String
     public let hostIdentity: String
@@ -139,6 +139,19 @@ public struct ServiceTarget: Equatable, Hashable {
     public init(service: RegisteredService, hostIdentity: String, sessionID: String?) {
         self.serviceID = service.id; self.address = service.address
         self.hostIdentity = hostIdentity; self.sessionID = sessionID
+    }
+    private enum CodingKeys: String, CodingKey { case serviceID, address, hostIdentity, sessionID }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        serviceID = try values.decode(String.self, forKey: .serviceID)
+        address = try values.decode(String.self, forKey: .address)
+        hostIdentity = try values.decode(String.self, forKey: .hostIdentity)
+        sessionID = try values.decodeIfPresent(String.self, forKey: .sessionID)
+        guard UUID(uuidString: serviceID) != nil, !hostIdentity.isEmpty,
+              (try? Endpoint(address).url.absoluteString) == address else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                debugDescription: "Saved draft destination is invalid"))
+        }
     }
     public var key: String {
         // Length-safe even when host/session identifiers contain separators.

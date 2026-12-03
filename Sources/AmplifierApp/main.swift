@@ -476,8 +476,9 @@ enum Keychain {
         let detail = connected ? "\(bubbleCount) chat\(bubbleCount == 1 ? "" : "s") · \(work) working" + (unavailable > 0 ? " · \(unavailable) unavailable" : "") : (workspaceOnly > 0 ? "\(workspaceOnly) computers · Tempo not enabled" : "No services connected")
         sprite.update(connected: connected, connecting: connecting, working: work, items: attention, scope: "services")
         menu.addItem(withTitle: detail, action: nil, keyEquivalent: "").isEnabled = false
-        let compose = menu.addItem(withTitle: "New message…", action: #selector(newMessage), keyEquivalent: "n")
-        compose.target = self; compose.isEnabled = connected
+        let hasDraft = composer?.unsentInput?.text.isEmpty == false || journal.composerDraft != nil
+        let compose = menu.addItem(withTitle: hasDraft ? "Continue draft…" : "New message…", action: #selector(newMessage), keyEquivalent: "n")
+        compose.target = self; compose.isEnabled = connected || composer != nil || hasDraft
         menu.addItem(withTitle: "Open Amplifier", action: #selector(openHost), keyEquivalent: "o").target = self
         menu.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
@@ -573,7 +574,7 @@ enum Keychain {
             endpoint: state.registration.address, hostIdentity: state.latest?.hostIdentity ?? "")
     }
     private func showComposer() {
-        guard connected else { showServiceSettings(); return }
+        guard connected || composer != nil || journal.composerDraft != nil else { showServiceSettings(); return }
         var choices: [(String, String)] = []
         let states = online.sorted { ($0.registration.id == registry.preferredID ? 0 : 1) < ($1.registration.id == registry.preferredID ? 0 : 1) }
         for state in states {
@@ -590,6 +591,10 @@ enum Keychain {
             composer.updateChoices(choices); composer.present(); surface.setComposing(true); return
         }
         let compose = TempoComposer(chats: choices, anchor: panel.frame, includesDefaultNewChat: false)
+        if let draft = journal.composerDraft {
+            composerTargets[draft.target.key] = draft.target
+            compose.restoreDraft(text: draft.text, target: draft.target.key, title: "Previous destination")
+        }
         compose.titleForTarget = { [weak self] key in
             guard let self, let target = self.composerTargets[key], let state = self.connections[target.serviceID] else { return nil }
             return self.serviceTitle(state) + " · This chat"
@@ -617,12 +622,37 @@ enum Keychain {
                 self.journal.mark(entry.id, "unconfirmed"); try? self.persist(); throw CompanionError.uncertain
             }
         }
+        compose.shouldClose = { [weak self, weak compose] in
+            do { try self?.preserveComposerDraft(); return true }
+            catch { compose?.draftSaveFailed(); return false }
+        }
         compose.onClose = { [weak self, weak compose] in
             self?.surface.setComposing(false)
             if compose?.canDiscardOnClose == true { self?.composer = nil; self?.composerTargets = [:] }
+            self?.rebuildMenu()
         }
         compose.onResize = { [weak self] in self?.positionBubbles() }
         composer = compose; surface.setComposing(true); compose.present(); positionBubbles()
+    }
+    private func preserveComposerDraft() throws {
+        guard let input = composer?.unsentInput else { return }
+        let draft: ComposerDraft?
+        if input.text.isEmpty { draft = nil }
+        else {
+            guard let key = input.key, let target = composerTargets[key] else {
+                throw ComposerError.unavailable("Your draft's destination could not be saved. Keep Amplifier open; your text is still here.")
+            }
+            draft = ComposerDraft(target: target, text: input.text)
+        }
+        guard draft != journal.composerDraft else { composer?.draftSaved(); return }
+        do {
+            guard storageReady else { throw CompanionError.uncertain }
+            var next = journal; next.composerDraft = draft
+            try next.save(to: journalURL); journal = next
+            composer?.draftSaved()
+        } catch {
+            throw ComposerError.unavailable("Your draft couldn't be saved. Keep Amplifier open; your text is still here.")
+        }
     }
     private func responsePreview(_ alert: AttentionItem, client: HostClient, snapshot: ObservationSnapshot, state: ServiceConnection) async -> String? {
         guard alert.allowsReply else { return nil }
@@ -967,6 +997,8 @@ enum Keychain {
         }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        do { try preserveComposerDraft() }
+        catch { showLocalError(error); return .terminateCancel }
         let installations = registry.services.compactMap(\.managedLocal)
         guard !installations.isEmpty else { return .terminateNow }
         guard !quitting, !localOperation else { return .terminateCancel }
@@ -988,11 +1020,15 @@ enum Keychain {
                     alert.informativeText = "Any work still running on this Mac will be interrupted. Your chats are kept. Other computers keep running."
                     alert.addButton(withTitle: "Keep Running"); alert.addButton(withTitle: "Quit and Stop")
                     guard alert.runModal() == .alertSecondButtonReturn else { return }
+                    try preserveComposerDraft()
                     for installation in running {
                         guard registry.services.contains(where: { $0.managedLocal == installation }) else { throw CompanionError.changedService }
                         _ = try await Task.detached { try HostSetupRunner.service(.stop, installation: installation) }.value
                     }
                 }
+                // Observation and service shutdown awaited the installed owner.
+                // Preserve any editing completed during that interval before exit.
+                try preserveComposerDraft()
                 confirmed = true
             } catch { showLocalError(error) }
         }
@@ -1002,7 +1038,9 @@ enum Keychain {
         if let selected { WebAppOpener.chooseProfile(for: selected.registration.endpoint.url) }
     }
     @objc private func toggleTempo() {
-        composer?.close(); closeBubbles()
+        composer?.close()
+        guard composer?.window?.isVisible != true else { return }
+        closeBubbles()
         defaults.set(panel.isVisible, forKey: "hideTempo"); applyAppearance(); rebuildMenu()
     }
     private func applyAppearance() {

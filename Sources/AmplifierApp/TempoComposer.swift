@@ -1,7 +1,10 @@
 #if os(macOS)
 import AppKit
 
-enum ComposerError: Error { case unavailable(String) }
+enum ComposerError: Error, LocalizedError {
+    case unavailable(String)
+    var errorDescription: String? { switch self { case .unavailable(let message): return message } }
+}
 
 @MainActor final class MessageEditor: NSTextView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -25,11 +28,18 @@ enum ComposerError: Error { case unavailable(String) }
     private var ids: [String?] = [nil]
     private var sending = false
     private var recovery = false
+    private var draftSaveError = false
     private var anchor: NSRect
     var onSend: ((String?, String) async throws -> String)?
     var titleForTarget: ((String) -> String?)?
     var canDiscardOnClose: Bool { !sending && (editor.string.isEmpty || recovery) }
+    var unsentInput: (key: String?, text: String)? {
+        guard !sending, !recovery else { return nil }
+        let index = target.indexOfSelectedItem
+        return (ids.indices.contains(index) ? ids[index] : nil, editor.string)
+    }
     var onResize: (() -> Void)?
+    var shouldClose: (() -> Bool)?
     var onClose: (() -> Void)?
     init(chats: [(String, String)], anchor: NSRect, includesDefaultNewChat: Bool = true) {
         self.anchor = anchor
@@ -67,6 +77,23 @@ enum ComposerError: Error { case unavailable(String) }
         layout(height: 88)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    /// Loading a draft never presents the composer or creates delivery intent.
+    func restoreDraft(text: String, target key: String, title: String) {
+        guard !sending, !recovery else { return }
+        if let index = ids.firstIndex(where: { $0 == key }) { target.selectItem(at: index) }
+        else { ids.append(key); target.addItem(withTitle: title); target.selectItem(at: ids.count - 1) }
+        editor.string = text; textDidChange(Notification(name: NSText.didChangeNotification))
+    }
+    func draftSaveFailed() {
+        draftSaveError = true
+        status.stringValue = "Your draft couldn't be saved. Keep Amplifier open; your text is still here."
+        textDidChange(Notification(name: NSText.didChangeNotification))
+    }
+    func draftSaved() {
+        guard draftSaveError else { return }
+        draftSaveError = false; status.stringValue = ""
+        textDidChange(Notification(name: NSText.didChangeNotification))
+    }
     /// Keep a draft's captured destination even if it is currently unavailable.
     func updateChoices(_ chats: [(String, String)]) {
         guard !sending else { return }
@@ -104,7 +131,10 @@ enum ComposerError: Error { case unavailable(String) }
         window.setFrameOrigin(TempoPlacement.composer(anchor: anchor, size: window.frame.size, visible: visible).origin)
     }
     func present() { showWindow(nil); window?.makeKeyAndOrderFront(nil); window?.makeFirstResponder(editor) }
-    override func close() { super.close(); onClose?() }
+    override func close() {
+        guard shouldClose?() != false else { return }
+        super.close(); onClose?()
+    }
     @objc private func dismiss() { close() }
     func textDidChange(_ notification: Notification) {
         sendButton.isEnabled = !sending && !recovery && !editor.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -127,6 +157,7 @@ enum ComposerError: Error { case unavailable(String) }
         guard !sending, !recovery, !text.isEmpty, let onSend else { return }
         guard ids.indices.contains(target.indexOfSelectedItem) else { return }
         let selected = ids[target.indexOfSelectedItem]
+        draftSaveError = false
         sending = true; sendButton.isEnabled = false; target.isEnabled = false; editor.isEditable = false
         status.stringValue = "Sending…"; textDidChange(Notification(name: NSText.didChangeNotification))
         Task {

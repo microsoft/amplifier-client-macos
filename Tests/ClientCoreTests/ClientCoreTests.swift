@@ -230,6 +230,109 @@ final class ClientCoreTests: XCTestCase {
         XCTAssertFalse(ledger.follows("chat-A", endpoint: "https://host", hostIdentity: "replacement"))
         XCTAssertTrue(ledger.observe(try snapshot("three", pinned: false), endpoint: "https://host", enabled: false, pinnedOnly: true).isEmpty)
     }
+    func testUnsentComposerDraftRoundTripsPrivatelyWithoutAllocatingReplyIdentity() throws {
+        let service = try RegisteredService(address: "https://draft.example:8443", name: "Draft computer")
+        let target = ServiceTarget(service: service, hostIdentity: "host|original", sessionID: nil)
+        let text = "  Unsent café e\u{301} 👩🏽‍💻\n\tKeep these spaces.  \n"
+        var ledger = Journal()
+        XCTAssertNil(ledger.composerDraft)
+        _ = ledger.observe(try snapshot(), endpoint: service.address, enabled: false, pinnedOnly: true)
+        let clientID = ledger.clientID, seen = ledger.seen
+        ledger.composerDraft = ComposerDraft(target: target, text: text)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("journal.json")
+        try ledger.save(to: file)
+        let restored = try Journal.load(from: file)
+        let restoredDraft = try XCTUnwrap(restored.composerDraft)
+        XCTAssertEqual(restored.composerDraft, ledger.composerDraft)
+        XCTAssertEqual(restored.composerDraft?.target, target)
+        XCTAssertEqual(restored.composerDraft?.target.key, target.key)
+        XCTAssertEqual(restored.composerDraft?.text, text)
+        XCTAssertEqual(Array(restoredDraft.text.utf8), Array(text.utf8), "Restoration must retain the original Unicode spelling")
+        XCTAssertEqual(restored.clientID, clientID)
+        XCTAssertEqual(restored.seen, seen)
+        XCTAssertTrue(ledger.replies.isEmpty)
+        XCTAssertTrue(restored.replies.isEmpty, "Saving unfinished input must not create a send or a chat")
+        XCTAssertFalse(restored.follows("chat-A", endpoint: service.address, hostIdentity: target.hostIdentity))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        let draft = try XCTUnwrap(json["composerDraft"] as? [String: Any])
+        XCTAssertEqual(Set(draft.keys), Set(["target", "text"]), "An unsent draft has no command, notification or creation identity")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int, 0o700)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
+    }
+    func testOldJournalWithoutComposerDraftPreservesPendingRepliesAndIdentity() throws {
+        let service = try RegisteredService(address: "https://draft.example")
+        let target = ServiceTarget(service: service, hostIdentity: "host", sessionID: "chat-A")
+        var ledger = Journal()
+        let pending = ledger.compose(endpoint: service.address, hostIdentity: "host", sessionID: nil, text: "Already submitted")
+        ledger.mark(pending.id, "unconfirmed")
+        ledger.composerDraft = ComposerDraft(target: target, text: "Not part of the old record")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(ledger)) as? [String: Any])
+        json.removeValue(forKey: "composerDraft")
+        let old = try JSONDecoder().decode(Journal.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(old.composerDraft)
+        XCTAssertEqual(old.clientID, ledger.clientID)
+        XCTAssertEqual(old.seen, ledger.seen)
+        XCTAssertEqual(old.replies.count, 1)
+        XCTAssertEqual(old.replies[0].id, pending.id)
+        XCTAssertEqual(old.replies[0].createCommandID, pending.createCommandID)
+        XCTAssertEqual(old.replies[0].sessionID, pending.sessionID)
+        XCTAssertEqual(old.replies[0].text, pending.text)
+        XCTAssertEqual(old.replies[0].status, "unconfirmed")
+    }
+    func testOnlyExplicitComposerSendMovesDraftIntoPendingReply() throws {
+        let service = try RegisteredService(address: "https://draft.example")
+        for sessionID in [nil, "chat-A"] as [String?] {
+            let target = ServiceTarget(service: service, hostIdentity: "host", sessionID: sessionID)
+            let draft = ComposerDraft(target: target, text: "An unfinished message")
+            var ledger = Journal(); ledger.composerDraft = draft
+            let notification = ledger.enqueue(notificationID: "notice", endpoint: "https://other.example",
+                hostIdentity: "other-host", sessionID: "other-chat", text: "Notification reply")
+            XCTAssertTrue(notification.1)
+            XCTAssertEqual(ledger.composerDraft, draft, "Notification Reply must not consume the Tempo draft")
+            let duplicate = ledger.enqueue(notificationID: "notice", endpoint: "https://other.example",
+                hostIdentity: "other-host", sessionID: "other-chat", text: "Notification reply")
+            XCTAssertFalse(duplicate.1); XCTAssertEqual(duplicate.0.id, notification.0.id)
+            XCTAssertEqual(ledger.composerDraft, draft)
+            var next = ledger
+            let sent = next.compose(endpoint: target.address, hostIdentity: target.hostIdentity,
+                sessionID: target.sessionID, text: draft.text)
+            XCTAssertEqual(ledger.composerDraft, draft, "An uncommitted ledger copy must not lose the original draft")
+            XCTAssertEqual(ledger.replies.count, 1)
+            XCTAssertNil(next.composerDraft)
+            XCTAssertEqual(next.replies.count, 2)
+            XCTAssertEqual(next.replies[0].id, notification.0.id)
+            XCTAssertEqual(sent.endpoint, target.address); XCTAssertEqual(sent.hostIdentity, target.hostIdentity)
+            XCTAssertEqual(sent.text, draft.text)
+            if let sessionID {
+                XCTAssertEqual(sent.sessionID, sessionID); XCTAssertNil(sent.createCommandID)
+            } else {
+                XCTAssertNotNil(sent.createCommandID); XCTAssertNotNil(UUID(uuidString: sent.sessionID))
+            }
+            let restored = try JSONDecoder().decode(Journal.self, from: JSONEncoder().encode(next))
+            XCTAssertNil(restored.composerDraft, "A durable pending send must not reopen as fresh unsent input")
+            XCTAssertEqual(restored.replies.last?.id, sent.id)
+            XCTAssertEqual(restored.replies.last?.createCommandID, sent.createCommandID)
+        }
+    }
+    func testInvalidPersistedComposerTargetDoesNotDiscardTheJournal() throws {
+        let service = try RegisteredService(address: "https://draft.example")
+        var ledger = Journal()
+        ledger.composerDraft = ComposerDraft(target: ServiceTarget(service: service, hostIdentity: "host", sessionID: nil), text: "Keep me")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(ledger)) as? [String: Any])
+        var draft = try XCTUnwrap(json["composerDraft"] as? [String: Any])
+        var target = try XCTUnwrap(draft["target"] as? [String: Any])
+        target["hostIdentity"] = ""; draft["target"] = target; json["composerDraft"] = draft
+        let bytes = try JSONSerialization.data(withJSONObject: json)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let file = directory.appendingPathComponent("journal.json")
+        try bytes.write(to: file)
+        XCTAssertThrowsError(try Journal.load(from: file))
+        XCTAssertEqual(try Data(contentsOf: file), bytes, "Unreadable saved input must remain available for recovery")
+    }
     func testOldJournalWithoutCreationFieldStillLoads() throws {
         var ledger = Journal()
         _ = ledger.enqueue(notificationID: "old", endpoint: "host", hostIdentity: "host", sessionID: "chat-A", text: "Old reply")
