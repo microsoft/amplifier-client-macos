@@ -1,3 +1,19 @@
+# Amplifier for Mac 0.1.19
+
+Fresh setup offers **Use this Mac’s browser and apps**. Leave it checked to
+connect when you open Amplifier, or uncheck it to connect later in Computers.
+Access remains subject to normal macOS approval. Choosing Done leaves a stopped
+installation stopped.
+
+If the connection request has no confirmed result, opening Amplifier again
+checks the original request without submitting it again. Repair keeps your
+previous setup choice, and you can keep using Amplifier while access is checked.
+
+These setup choices require the matching signed Amplifier Installer package,
+which delivers the app and its installed helper together with Unified 0.141.45
+support. An app-only update does not replace that helper. Signed-package delivery
+and actual installed setup remain separate release gates.
+
 # Amplifier for Mac 0.1.18
 
 Unsent Tempo drafts are kept when you close the composer or quit Amplifier.
