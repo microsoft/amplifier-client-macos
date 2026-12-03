@@ -41,6 +41,10 @@ on:
         description: Exact expected public application source
         required: true
         type: string
+      desktop_original:
+        description: Exact signed app JSON (runId, attempt, artifactId, source, version, build, sha256)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -49,7 +53,7 @@ permissions:
 jobs:
   native-intel:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'microsoft/amplifier-client-macos'
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 45
     env:
       PYTHONDONTWRITEBYTECODE: '1'
@@ -65,6 +69,7 @@ jobs:
       QUALIFICATION_SOURCE: ${{ inputs.qualification_source }}
       EXPECTED_VERSION: ${{ inputs.expected_version }}
       EXPECTED_SOURCE: ${{ inputs.expected_source }}
+      DESKTOP_ORIGINAL: ${{ inputs.desktop_original }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,7 +86,7 @@ jobs:
           python-version: '3.13'
       - name: Check the bounded online package fixture
         run: python3 -B -m unittest discover -s scripts -p 'test_online_installer_native.py'
-      - name: Install the exact signed package and verify trust, browser entry and real model
+      - name: Qualify the original installer, installed model and retained signed desktop app
         env:
           CONSUMER_QUALIFICATION_OPENAI_API_KEY: ${{ secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY }}
         run: |
@@ -91,6 +96,7 @@ jobs:
             --bootstrap-source "$BOOTSTRAP_SOURCE" --bootstrap-sha256 "$BOOTSTRAP_SHA256" \
             --qualification-source "$QUALIFICATION_SOURCE" --state-owner state-owner \
             --expected-version "$EXPECTED_VERSION" --expected-source "$EXPECTED_SOURCE" \
+            --desktop-original "$DESKTOP_ORIGINAL" \
             --target darwin-x86_64 --output "$RUNNER_TEMP/online-installer-native"
       - name: Remove only the exact private connection file
         if: always()
