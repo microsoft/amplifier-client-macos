@@ -7,9 +7,13 @@ native Installer, trust and browser checks. Existing complete-download and
 Sparkle distribution remain separate.
 
 The package uses Apple's ordinary Installer with administrator approval. It
-confirms which signed-in account will own Amplifier, then offers the shared
-Recommended, Preview and Experimental choices. Its default keeps an installed
-choice or uses Recommended for a new installation. Setup and repair preserve
+confirms which signed-in account will own Amplifier. **Continue setup** starts
+the existing setup owner; the channel policy is shown beside a secondary
+**Change…** menu for Recommended, Preview or Experimental. Omitting a choice
+keeps the installed channel or uses Recommended for a new installation. This
+screen does not yet have a canonical preview of the installed channel or the
+eventual install/update/repair action, so it states that policy rather than
+guessing those facts. Setup and repair preserve
 update preferences, chats, private keys and the sign-in service. The package also
 installs the native workspace as `/Applications/Amplifier.app`; its ordinary Open
 action enters that app rather than a separate browser shortcut.
@@ -23,11 +27,26 @@ account's GUI bootstrap context with a cleared environment. Downloads, Python,
 Unified setup and browser entry run as that user. No launch daemon, root Python,
 copied chats, private-key transport, second updater or preference write is added.
 
-After **Continue**, `PackageApplication` shows native progress and keeps AppKit's
+After **Continue setup**, `PackageApplication` shows native progress and keeps AppKit's
 modal event loop responsive. One background invocation runs the existing setup,
 report exchange, trust verification and app handoff with the captured account and
 channel. Modal interruptions do not repeat or cancel it. Confirmation and final
 **Open Amplifier** stay on the UI thread; progress adds no setup or trust authority.
+
+Return chooses the stated action; Escape cancels before setup or chooses Done
+at completion. A stopped installation defaults to **Done**, preserving its
+stopped state unless the person explicitly chooses **Open Amplifier**. Held
+Return/keypad Enter/Escape repeats cannot confirm a subsequent app-owned alert.
+This event handling does not approve or alter macOS consent in another process.
+
+Cancelling account setup sends an explicit, account-bound cancellation report
+before the online owner runs. It carries no readiness, trust or app handoff;
+the parent validates that shape and the child's cancellation exit. Neither
+process shows **Setup needs attention** for that choice. Apple package scripts
+cannot express a separate cancelled outcome: the outer package receives a
+distinct non-success exit and the fixed **Setup wasn’t completed** explanation,
+not a false successful host installation. The outer signed package files may
+already have been installed by Apple; chats and settings have not been changed.
 
 `OnlineBootstrap` runs the exact canonical `amplifier-unified-bootstrap.pyz` with
 `--yes --repair --no-open --json --result-file` in an owned attempt directory.

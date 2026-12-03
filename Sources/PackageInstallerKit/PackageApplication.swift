@@ -13,6 +13,35 @@ import CoreFoundation
     }()
 
     private static var working = false
+
+    /// Keep held Return/Escape repeats from carrying one app-owned decision
+    /// into the next. This never answers a macOS consent dialog.
+    public static func present(_ alert: NSAlert, defaultButton: Int = 0, cancelButton: Int? = nil) -> NSApplication.ModalResponse {
+        precondition(alert.buttons.indices.contains(defaultButton))
+        if let cancelButton { precondition(alert.buttons.indices.contains(cancelButton)) }
+        for button in alert.buttons { button.keyEquivalent = "" }
+        alert.buttons[defaultButton].keyEquivalent = "\r"
+        if let cancelButton, cancelButton != defaultButton { alert.buttons[cancelButton].keyEquivalent = "\u{1b}" }
+        alert.window.defaultButtonCell = alert.buttons[defaultButton].cell as? NSButtonCell
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window === alert.window, RunLoop.current.currentMode != .eventTracking else { return event }
+            if blocksRepeatedDecision(event) { return nil }
+            if event.keyCode == 53, let cancelButton {
+                alert.buttons[cancelButton].performClick(nil)
+                return nil
+            }
+            return event
+        }
+        defer {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            alert.window.orderOut(nil)
+        }
+        return alert.runModal()
+    }
+
+    static func blocksRepeatedDecision(_ event: NSEvent) -> Bool {
+        event.isARepeat && [UInt16(36), 76, 53].contains(event.keyCode)
+    }
     private enum ProgressFailure: Error, LocalizedError {
         case alreadyWorking
         var errorDescription: String? { "Setup is already running. Wait for its result." }
@@ -38,7 +67,7 @@ import CoreFoundation
         progress.controlSize = .regular; progress.setAccessibilityLabel("Setting up Amplifier")
         let title = NSTextField(labelWithString: "Setting up Amplifier…")
         title.font = .systemFont(ofSize: 15, weight: .medium)
-        let detail = NSTextField(wrappingLabelWithString: "This can take a few minutes. Your chats and settings stay in place.")
+        let detail = NSTextField(wrappingLabelWithString: "Your chats and settings stay in place. Wait for setup to confirm its result.")
         let labels = NSStackView(views: [title, detail]); labels.orientation = .vertical
         labels.alignment = .leading; labels.spacing = 8
         let content = NSStackView(views: [progress, labels]); content.spacing = 16
@@ -67,6 +96,47 @@ import CoreFoundation
         }
         while completion.result == nil { application.runModal(for: window) }
         return try completion.result!.get()
+    }
+}
+
+/// Only an explicit override is sent to Unified. The package does not inspect
+/// local settings or guess a saved channel from the installation's files.
+@MainActor public final class PackageChannelChoice: NSObject {
+    public private(set) var selected: ReleaseChannel?
+    public let view: NSStackView
+    private let summary: NSTextField
+    private let change: NSPopUpButton
+
+    public init(selected: ReleaseChannel?) {
+        self.selected = selected
+        summary = NSTextField(labelWithString: "")
+        change = NSPopUpButton(frame: .zero, pullsDown: true)
+        change.addItems(withTitles: ["Change…", "Use the saved channel"] + ReleaseChannel.allCases.map(\.title))
+        change.setAccessibilityLabel("Change release channel")
+        let row = NSStackView(views: [summary, change]); row.spacing = 12
+        let detail = NSTextField(wrappingLabelWithString: "Recommended is used for a new installation unless you choose another channel.")
+        detail.textColor = .secondaryLabelColor
+        view = NSStackView(views: [row, detail]); view.orientation = .vertical
+        view.alignment = .leading; view.spacing = 6
+        view.frame = NSRect(x: 0, y: 0, width: 380, height: 62)
+        super.init()
+        change.target = self; change.action = #selector(changed)
+        updateSummary()
+    }
+
+    @objc private func changed() {
+        let index = change.indexOfSelectedItem
+        guard index >= 1 else { return }
+        selected = index == 1 ? nil : ReleaseChannel.allCases[index - 2]
+        updateSummary()
+    }
+
+    private func updateSummary() {
+        summary.stringValue = "Channel: " + (selected?.title ?? "Use the saved channel")
+        change.selectItem(at: 0)
+        for (index, item) in (change.menu?.items ?? []).enumerated() {
+            item.state = (index == 1 && selected == nil || index >= 2 && ReleaseChannel.allCases[index - 2] == selected) ? .on : .off
+        }
     }
 }
 #endif

@@ -52,6 +52,49 @@ MainActor.assumeIsolated {
     precondition(launchNotifications == 1,
                  "Another package alert must reuse the completed application launch")
 
+    func decision(defaultButton: Int, finalKey: UInt16, expected: NSApplication.ModalResponse) {
+        let alert = NSAlert(); alert.messageText = "Owned installer decision check"
+        alert.addButton(withTitle: "Open Amplifier"); alert.addButton(withTitle: "Done")
+        var ticks = 0
+        func key(_ code: UInt16, repeated: Bool) -> NSEvent {
+            let text = code == 53 ? "\u{1b}" : "\r"
+            return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: alert.window.windowNumber, context: nil, characters: text,
+                charactersIgnoringModifiers: text, isARepeat: repeated, keyCode: code)!
+        }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                ticks += 1
+                precondition(application.modalWindow === alert.window)
+                if ticks <= 2 {
+                    for code in [UInt16(36), 76, 53] { application.postEvent(key(code, repeated: true), atStart: false) }
+                } else if ticks == 3 {
+                    application.postEvent(key(finalKey, repeated: false), atStart: false)
+                } else if ticks >= 20 { application.abortModal() }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        defer { timer.invalidate() }
+        let result = PackageApplication.present(alert, defaultButton: defaultButton, cancelButton: 1)
+        precondition(ticks >= 3 && result == expected, "Only a fresh decision may choose the explicit default or Escape action")
+        precondition(!alert.window.isVisible && application.modalWindow == nil)
+    }
+    decision(defaultButton: 0, finalKey: 36, expected: .alertFirstButtonReturn)
+    decision(defaultButton: 0, finalKey: 53, expected: .alertSecondButtonReturn)
+    decision(defaultButton: 1, finalKey: 36, expected: .alertSecondButtonReturn)
+    decision(defaultButton: 1, finalKey: 53, expected: .alertSecondButtonReturn)
+
+    let channels = PackageChannelChoice(selected: nil)
+    let row = channels.view.arrangedSubviews[0] as! NSStackView
+    let summary = row.arrangedSubviews[0] as! NSTextField
+    let change = row.arrangedSubviews[1] as! NSPopUpButton
+    precondition(channels.selected == nil && summary.stringValue == "Channel: Use the saved channel")
+    change.selectItem(at: 3); application.sendAction(change.action!, to: change.target, from: change)
+    precondition(channels.selected == .preview && summary.stringValue == "Channel: Preview")
+    change.selectItem(at: 1); application.sendAction(change.action!, to: change.target, from: change)
+    precondition(channels.selected == nil, "Keeping the existing choice must not become an explicit Recommended override")
+    precondition(PackageChannelChoice(selected: .experimental).selected == .experimental)
+
     func progressIsClosed() {
         precondition(application.modalWindow == nil)
         precondition(!application.windows.contains {
@@ -117,5 +160,5 @@ MainActor.assumeIsolated {
     catch { preconditionFailure("Settled failure must release the presentation guard") }
     progressIsClosed()
     precondition(launchNotifications == 1)
-    print("PASS: package launch and responsive single-operation progress, immediate success/error and cleanup")
+    print("PASS: package launch, explicit keyboard decisions, channel override and responsive single-operation progress with cleanup")
 }

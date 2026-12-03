@@ -2,13 +2,19 @@ import Foundation
 
 public enum PackageFailure: Error, LocalizedError {
     case refused(String)
+    case cancelled
+    public static let cancelledExitStatus: Int32 = 2
     public var errorDescription: String? {
-        switch self { case .refused(let message): return message }
+        switch self {
+        case .refused(let message): return message
+        case .cancelled: return "Setup wasn’t completed. Your chats and settings were kept."
+        }
     }
 }
 
 public enum ReleaseChannel: String, CaseIterable, Codable, Sendable {
     case recommended, preview, experimental
+    public var title: String { rawValue.capitalized }
 }
 
 /// These are build inputs, carried inside the signed package. This is not a

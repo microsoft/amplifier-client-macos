@@ -14,7 +14,28 @@ public struct UserInstallReport: Codable, Sendable {
     public let launcher: String?
     public var installation: ManagedLocalInstallation? = nil
     public var stopped = false
-    public var canOpen: Bool { ok && installation != nil && (ready || stopped) }
+    public var cancelled: Bool? = nil
+    public var canOpen: Bool { cancelled != true && ok && installation != nil && (ready || stopped) }
+
+    public static func cancellation(account: IntendedAccount) -> UserInstallReport {
+        var result = UserInstallReport(schemaVersion: 1, account: account, ok: false, ready: false,
+            message: PackageFailure.cancelled.localizedDescription, trust: nil, launcher: nil)
+        result.cancelled = true
+        return result
+    }
+
+    /// Cancellation is a pre-effect result, never an alternative trust or app
+    /// handoff. Validate it before the privileged parent acts on any report.
+    public func validate(for intendedAccount: IntendedAccount) throws {
+        guard schemaVersion == 1, account == intendedAccount else {
+            throw PackageFailure.refused("Setup returned a result for another account. No trust change was made.")
+        }
+        if cancelled == true {
+            guard !ok, !ready, !stopped, trust == nil, launcher == nil, installation == nil else {
+                throw PackageFailure.refused("Setup returned an invalid cancellation result. No trust change was made.")
+            }
+        }
+    }
 }
 
 public struct TrustReply: Codable {
