@@ -67,6 +67,7 @@ import ClientCore
     private var registrations: [RegisteredService] = []
     private var hasRegistrations = false
     private var webConstraints: [NSLayoutConstraint] = []
+    private var webTop: NSLayoutConstraint?
     var onClose: (() -> Void)?
     var onManage: (() -> Void)?
     var onPopup: ((WorkspaceDestination, WKWebViewConfiguration, URL) -> WKWebView?)?
@@ -85,7 +86,7 @@ import ClientCore
         window.title = "Amplifier — " + destination.title; window.minSize = NSSize(width: 620, height: 440)
         window.isReleasedWhenClosed = false; window.delegate = self; window.center(); window.tabbingMode = .disallowed
         computerMenu.autoenablesItems = false
-        notice.textColor = .secondaryLabelColor; notice.isHidden = true; notice.setAccessibilityIdentifier("workspaceNotice")
+        notice.textColor = .labelColor; notice.isHidden = true; notice.setAccessibilityIdentifier("workspaceNotice")
         let content = NSView(); window.contentView = content
         notice.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(notice)
         NSLayoutConstraint.activate([
@@ -132,16 +133,16 @@ import ClientCore
             active = WorkspacePage(destination: target); active.owner = self
             pages[target.profileKey] = active; active.webView.load(URLRequest(url: target.url))
         }
-        NSLayoutConstraint.deactivate(webConstraints); previous.webView.removeFromSuperview()
+        NSLayoutConstraint.deactivate(webConstraints); webTop?.isActive = false; previous.webView.removeFromSuperview()
         attachPage(); refresh(); active.chrome.activate(); window?.makeFirstResponder(webView)
     }
     private func attachPage() {
         guard let content = window?.contentView else { return }
         webView.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(webView, positioned: .below, relativeTo: notice)
-        webConstraints = [webView.topAnchor.constraint(equalTo: content.topAnchor),
-            webView.leadingAnchor.constraint(equalTo: content.leadingAnchor), webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+        webConstraints = [webView.leadingAnchor.constraint(equalTo: content.leadingAnchor), webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
         NSLayoutConstraint.activate(webConstraints)
+        layoutNotice()
         dragView.removeFromSuperview(); dragView.frame = content.bounds
         dragView.autoresizingMask = [.width, .height]; content.addSubview(dragView)
         content.layoutSubtreeIfNeeded()
@@ -151,8 +152,20 @@ import ClientCore
         window?.title = "Amplifier — " + displayTitle
         for item in computerMenu.items { item.state = item.representedObject as? String == destination.serviceID ? .on : .off }
         webView.isHidden = active.retired
+        let hadNotice = !notice.isHidden
         notice.stringValue = active.status; notice.isHidden = active.status.isEmpty
-        if active.retired || !active.status.isEmpty { fallbackChrome() }
+        if active.retired || !active.status.isEmpty { active.chrome.deactivate(); fallbackChrome() }
+        layoutNotice()
+        if hadNotice && notice.isHidden { active.chrome.activate() }
+    }
+    private func layoutNotice() {
+        guard let content = window?.contentView else { return }
+        webTop?.isActive = false
+        webTop = active.status.isEmpty
+            ? webView.topAnchor.constraint(equalTo: content.topAnchor)
+            : webView.topAnchor.constraint(equalTo: notice.bottomAnchor, constant: 12)
+        webTop?.isActive = true
+        content.layoutSubtreeIfNeeded()
     }
     @objc private func selectComputer(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
@@ -208,7 +221,9 @@ import ClientCore
         if wasIntegrated { active.chrome.updateGeometry(force: true) }
     }
     func integrateChrome(regions: [WorkspaceChromeRect], background: String?) {
-        guard let window else { return }
+        // A layout reply already in flight must not put the native notice back
+        // beneath transparent window controls. Keep its own readable content row.
+        guard let window, !active.retired, active.status.isEmpty else { return }
         if !chromeIntegrated {
             chromeIntegrated = true; window.styleMask.insert(.fullSizeContentView)
             window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
@@ -250,6 +265,10 @@ import ClientCore
     private(set) var retired = false
     private(set) var status = ""
     private var downloads: [WKDownload] = []
+    // A retry may replace its preceding download error, never a later page or
+    // download outcome. These witnesses live only with the current WebKit page.
+    private var downloadFailure: UUID?
+    private var replacedDownloadFailures: [ObjectIdentifier: UUID] = [:]
     var activeWindow: NSWindow? { owner?.accepts(self) == true ? owner?.window : nil }
     init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil) {
         self.destination = destination
@@ -267,13 +286,27 @@ import ClientCore
         chrome.invalidate(); retired = true; webView.stopLoading()
         message("This connection changed. Open Computers in Settings to reconnect. Your other pages are unchanged.")
     }
-    func message(_ text: String) { status = text; if owner?.accepts(self) == true || retired { owner?.refresh() } }
+    func message(_ text: String) {
+        status = text; downloadFailure = nil
+        if owner?.accepts(self) == true || retired { owner?.refresh() }
+    }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard !retired, let url = action.request.url else { decisionHandler(.cancel); return }
         // Subframes cannot retarget the workspace's top-level connection.
-        if action.targetFrame?.isMainFrame == false { decisionHandler(.allow); return }
-        switch WorkspaceNavigation.decide(url, destination: destination, userInitiated: action.navigationType == .linkActivated) {
-        case .workspace: decisionHandler(action.shouldPerformDownload ? .download : .allow)
+        if action.targetFrame?.isMainFrame == false && !action.shouldPerformDownload { decisionHandler(.allow); return }
+        if action.shouldPerformDownload {
+            let origin = action.sourceFrame.securityOrigin
+            guard activeWindow != nil, let committed = webView.url, destination.contains(committed),
+                  origin.protocol == destination.url.scheme,
+                  origin.host.lowercased() == destination.url.host?.lowercased(),
+                  (origin.port == 0 ? (origin.protocol == "https" ? 443 : 80) : origin.port)
+                    == (destination.url.port ?? (destination.url.scheme == "https" ? 443 : 80))
+            else { decisionHandler(.cancel); return }
+        }
+        switch WorkspaceNavigation.decide(url, destination: destination, userInitiated: action.navigationType == .linkActivated,
+                                          download: action.shouldPerformDownload, source: action.sourceFrame.request.url) {
+        case .workspace: decisionHandler(.allow)
+        case .download: decisionHandler(.download)
         case .browser:
             if activeWindow != nil { NSWorkspace.shared.open(url) }
             decisionHandler(.cancel)
@@ -282,7 +315,12 @@ import ClientCore
         }
     }
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        decisionHandler(retired ? .cancel : (response.canShowMIMEType ? .allow : .download))
+        guard !retired else { decisionHandler(.cancel); return }
+        if response.canShowMIMEType { decisionHandler(.allow); return }
+        guard activeWindow != nil, let url = response.response.url, destination.contains(url) else {
+            decisionHandler(.cancel); return
+        }
+        decisionHandler(.download)
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { chrome.invalidate() }
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { if !retired { chrome.didCommit() } }
@@ -342,18 +380,37 @@ import ClientCore
             completionHandler($0 == .alertFirstButtonReturn && self?.activeWindow != nil ? field.stringValue : nil)
         }
     }
-    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { downloads.append(download); download.delegate = self }
-    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { downloads.append(download); download.delegate = self }
+    private func receive(_ download: WKDownload) {
+        guard activeWindow != nil else { download.cancel { _ in }; return }
+        if let downloadFailure { replacedDownloadFailures[ObjectIdentifier(download)] = downloadFailure }
+        downloads.append(download); download.delegate = self
+    }
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { receive(download) }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { receive(download) }
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        guard let window = activeWindow else { completionHandler(nil); return }
+        guard downloads.contains(where: { $0 === download }), let window = activeWindow else { completionHandler(nil); return }
         let panel = NSSavePanel(); panel.nameFieldStringValue = URL(fileURLWithPath: suggestedFilename).lastPathComponent
         panel.beginSheetModal(for: window) { [weak self] in
             completionHandler($0 == .OK && self?.activeWindow != nil ? panel.url : nil)
         }
     }
-    func downloadDidFinish(_ download: WKDownload) { downloads.removeAll { $0 === download } }
+    func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse,
+                  newRequest request: URLRequest, decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void) {
+        decisionHandler(!retired && request.url.map(destination.contains) == true ? .allow : .cancel)
+    }
+    func downloadDidFinish(_ download: WKDownload) {
+        guard downloads.contains(where: { $0 === download }) else { return }
+        downloads.removeAll { $0 === download }
+        if let prior = replacedDownloadFailures.removeValue(forKey: ObjectIdentifier(download)),
+           !retired, prior == downloadFailure { message("") }
+    }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        downloads.removeAll { $0 === download }; message("The download didn't finish. Try again from the page when you're ready.")
+        guard downloads.contains(where: { $0 === download }) else { return }
+        downloads.removeAll { $0 === download }
+        replacedDownloadFailures.removeValue(forKey: ObjectIdentifier(download))
+        guard !retired, (error as NSError).code != NSURLErrorCancelled else { return }
+        message("The download didn't finish. Try again from the page when you're ready.")
+        downloadFailure = UUID()
     }
 }
 #endif

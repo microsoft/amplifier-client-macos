@@ -113,6 +113,39 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertEqual(WorkspaceNavigation.decide(URL(string: text)!, destination: destination, userInitiated: true), .refuse)
         }
     }
+    func testCanvasObjectURLsAreDownloadsOnlyFromTheExactWorkspaceOrigin() throws {
+        let destination = try WorkspaceDestination(service: service())
+        let source = destination.chat("synthetic")
+        let blob = URL(string: "blob:https://example.test:8941/71a266e3-c9c2-44cf-aa1c-32a9490fb2a7")!
+        // The canvas click follows an awaited authenticated fetch. WebKit's
+        // download declaration, not a synchronous link-activation flag, owns it.
+        XCTAssertEqual(WorkspaceNavigation.decide(blob, destination: destination, userInitiated: false,
+                                                  download: true, source: source), .download)
+        XCTAssertEqual(WorkspaceNavigation.decide(blob, destination: destination, userInitiated: true), .refuse)
+        XCTAssertEqual(WorkspaceNavigation.decide(blob, destination: destination, userInitiated: true,
+                                                  download: true), .refuse)
+        for otherSource in ["https://other.example.test:8941/", "https://example.test:8942/", "about:blank"] {
+            XCTAssertEqual(WorkspaceNavigation.decide(blob, destination: destination, userInitiated: true,
+                download: true, source: URL(string: otherSource)!), .refuse)
+        }
+        for text in ["blob:null/opaque", "blob:https://other.example.test:8941/id",
+                     "blob:https://example.test:8942/id", "blob:http://example.test:8941/id",
+                     "blob:https://example.test.evil:8941/id", "blob:https://user@example.test:8941/id",
+                     "blob:file:///tmp/id", "blob:blob:https://example.test:8941/id",
+                     "data:text/plain,content", "https://other.example.test:8941/file"] {
+            XCTAssertEqual(WorkspaceNavigation.decide(URL(string: text)!, destination: destination,
+                userInitiated: true, download: true, source: source), .refuse, text)
+        }
+    }
+    func testOrdinaryAttachmentsAndDefaultPortsKeepDownloadSemantics() throws {
+        let destination = try WorkspaceDestination(service: service("https://example.test"))
+        for text in ["https://example.test:443/api/file", "blob:https://example.test:443/owned-object"] {
+            XCTAssertEqual(WorkspaceNavigation.decide(URL(string: text)!, destination: destination,
+                userInitiated: false, download: true, source: destination.url), .download)
+        }
+        XCTAssertEqual(WorkspaceNavigation.decide(URL(string: "https://example.test/next")!,
+            destination: destination, userInitiated: false), .workspace)
+    }
     func testNewDefaultPreservesExistingTempoPreferences() {
         for (file, old, hidden) in [(false, false, true), (true, false, false), (false, true, false)] {
             let name = "workspace-tests." + UUID().uuidString

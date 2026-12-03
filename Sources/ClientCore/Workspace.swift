@@ -39,8 +39,20 @@ public struct WorkspaceDestination: Equatable {
 }
 
 public enum WorkspaceNavigation {
-    public enum Decision: Equatable { case workspace, browser, refuse }
-    public static func decide(_ url: URL, destination: WorkspaceDestination, userInitiated: Bool) -> Decision {
+    public enum Decision: Equatable { case workspace, download, browser, refuse }
+    public static func decide(_ url: URL, destination: WorkspaceDestination, userInitiated: Bool,
+                              download: Bool = false, source: URL? = nil) -> Decision {
+        if download {
+            guard let source, destination.contains(source) else { return .refuse }
+            if destination.contains(url) { return .download }
+            // Canvas saves use a WebKit-owned object URL after an authenticated
+            // fetch. Its embedded origin is still the saved workspace's origin;
+            // it is not a top-level navigation or an external-browser handoff.
+            if url.scheme?.lowercased() == "blob",
+               let embedded = URL(string: String(url.absoluteString.dropFirst(5))),
+               destination.contains(embedded) { return .download }
+            return .refuse
+        }
         if destination.contains(url) { return .workspace }
         // External redirects cannot silently leave the connected computer or
         // launch another application. A deliberate link can use the browser.

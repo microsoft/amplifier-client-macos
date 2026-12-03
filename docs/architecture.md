@@ -58,6 +58,22 @@ continues to own its exact chat/reply destination; setup and service startup kee
 their existing owners.
 The new-user default is applied once before creating any client state.
 
+Canvas files arrive through the page's ordinary authenticated fetch and a
+WebKit-declared download. Same-origin Blob object URLs enter `WKDownload`, which
+owns the bytes before the page revokes its URL; `NSSavePanel` chooses the local
+destination. The initiating frame and committed page must belong to the saved
+workspace. Foreign and opaque Blob URLs, ordinary Blob navigation and external
+download redirects are refused. There is no file transport in the presentation
+bridge and no native credential or cookie copy. Inactive or retired pages cannot
+open a Save panel. Cancel remains silent, and successful retry clears only its
+unchanged preceding download-failure occurrence.
+
+Workspace notices occupy their own native content row below the normal
+titlebar, leaving the page visible underneath. While that row is present the
+presentation handshake is suspended; an already-sent layout cannot restore the
+transparent titlebar over it. Clearing the current outcome rebinds the same
+committed document without reloading its draft or changing its computer.
+
 `HostSetupRunner` calls the trusted same-user installed launcher for
 `--consumer-setup-observe` and ordinary `service start/stop --json`. The installed
 owner validates installation binding and authenticated health. The explicit

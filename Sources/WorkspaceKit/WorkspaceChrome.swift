@@ -172,13 +172,13 @@ enum WorkspaceChromeMessage {
         document = nil; geometry = nil
     }
     func activate() {
-        guard committed, let page, page.owner?.accepts(page) == true,
+        guard committed, let page, page.status.isEmpty, page.owner?.accepts(page) == true,
               let url = page.webView.url, page.destination.contains(url) else { return }
         let expectedNavigation = navigation
         page.webView.evaluateJavaScript("window.__amplifierPresentation && ({documentID: window.__amplifierPresentation.documentID, origin: window.__amplifierPresentation.origin})",
                                       in: nil, in: Self.world) { [weak self] result in
             guard let self, self.navigation == expectedNavigation, let page = self.page,
-                  page.owner?.accepts(page) == true,
+                  page.status.isEmpty, page.owner?.accepts(page) == true,
                   case .success(let raw) = result, let value = raw as? [String: Any],
                   value["origin"] as? String == self.origin, let id = value["documentID"] as? String,
                   !id.isEmpty, id.count <= 100 else { return }
@@ -186,7 +186,7 @@ enum WorkspaceChromeMessage {
         }
     }
     func updateGeometry(force: Bool = false) {
-        guard let document, let page, page.owner?.accepts(page) == true,
+        guard let document, let page, page.status.isEmpty, page.owner?.accepts(page) == true,
               let next = page.owner?.chromeGeometry(), force || next != geometry else { return }
         geometry = next; revision += 1
         // Rectangles from the preceding size/zoom can never intercept new input.
