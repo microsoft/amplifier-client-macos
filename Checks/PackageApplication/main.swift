@@ -67,15 +67,17 @@ MainActor.assumeIsolated {
                 ticks += 1
                 precondition(application.modalWindow === alert.window)
                 if ticks <= 2 {
-                    for code in [UInt16(36), 76, 53] { application.postEvent(key(code, repeated: true), atStart: false) }
+                    for code in [UInt16(36), 76, 53] { application.sendEvent(key(code, repeated: true)) }
                 } else if ticks == 3 {
-                    application.postEvent(key(finalKey, repeated: false), atStart: false)
+                    application.sendEvent(key(finalKey, repeated: false))
                 } else if ticks >= 20 { application.abortModal() }
             }
         }
         RunLoop.main.add(timer, forMode: .modalPanel)
         defer { timer.invalidate() }
-        // Match userInstall's foreground admission before its first decision.
+        // Match userInstall's activation request. A hosted command-line check
+        // may remain inactive; deliver synthetic input through AppKit's event
+        // dispatcher, without claiming physical foreground keyboard admission.
         application.activate(ignoringOtherApps: true)
         let result = PackageApplication.present(alert, defaultButton: defaultButton, cancelButton: 1)
         precondition(ticks >= 3 && result == expected,
