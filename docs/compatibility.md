@@ -17,31 +17,48 @@ client adoption remain separate evidence.
 
 ## Installer decision presentation candidate (2026-12-03)
 
-The package's account confirmation and completion share explicit Return/Escape
-handling, ignore held-key repeats across app-owned alerts and keep a stopped
-host stopped by default. Channel changes remain explicit overrides; the current
-bootstrap cannot provide a preview before invocation, so the UI states the
-saved/default policy instead of claiming a detected channel or install action.
-The paired signed helper processes exchange a typed pre-effect cancellation
-with no trust/readiness/handoff, and retain a non-success package exit without
-the native error alert. Apple Installer's own package outcome remains separate.
-This consumes the unchanged Unified bootstrap interface and changes no lifecycle
-or trust authority. Source checks, actual AppKit interaction, signing and public
-delivery remain distinct; see [online installation](online-installation.md).
+The package now consumes the common POSIX `--confirm-pipe` plan/decision/result
+interface. Unified owns actual action, channel, candidate/installed version,
+selection revalidation and operation identity. Native presentation retains one
+background process while the person confirms, cancels or changes channel. A
+nonconfirmable plan is drained without a decision. Each plan includes the closed
+`requiresPrivateFolder` Boolean. Only the
+explicit offered **Make private and continue** choice carries its matching
+`privateFolderConsent: true`; ordinary confirmation cannot supply it. Strict
+frame/result-file/exit agreement precedes the existing trust exchange. Canonical
+cancellation exits 2
+before the helper waits for `TrustReply`; it cannot claim readiness or a handoff.
+
+Pure wire types live beside the existing package/channel policy; process and
+preparation custody stay in `OnlineBootstrap`/`PackageProcess`. The existing
+AppKit progress owner presents one plan at a time. Return/Escape defaults and
+held-key guards are retained, including **Done** for a stopped completion.
+Standalone embedded setup, remote connection, service and trust owners are
+unchanged. Source checks, actual AppKit interaction, physical keyboard/foreground
+admission, signing and paired public delivery remain separate.
+
+The reviewed common source is Unified
+`02ebf85e70a3b2dfd6f0700f2b9f57301ab49d82`, including the plan/confirmation base
+`864bc1c261f8aa889b8d2579a43055b886390ca7` and explicit folder-consent extension.
+The closed wire record's SHA256 is
+`21b0072560ffb1cd6081576f2f60738bb8ff5ab90db6e2bf5b92b8e737acd180`.
+This candidate must be assembled with that same-interface bootstrap and backend;
+it does not fall back to an older `--yes` invocation. Source acceptance and exact
+paired signed-package qualification remain separate.
 
 ## Standard online package candidate (2026-12-01)
 
 The standard package consumes Unified's canonical bootstrap and public
 Experimental/Preview/Recommended channels, preserving the saved choice when
-omitted. It uses `--yes --repair --no-open --json --result-file` and the existing
-setup result, including `network.caCertificate` and DER `caFingerprint`. The
-exact accepted shared revision and bootstrap digest remain required build
-inputs; no paired release is claimed here. Machine-wide trust is a deliberate
-MR4 extension under Installer approval, with unchanged user-owned lifecycle,
-data and private-key boundaries. Existing effective user/admin SSL trust is
-reused and retained origins are not rewritten. Source and packaging tests do
-not establish the [native qualification](online-installation.md) or signing
-credentials needed to distribute the package.
+omitted. Its current confirmation invocation is described above and in
+[online installation](online-installation.md); successful results retain the
+existing `network.caCertificate` and DER `caFingerprint` boundary. Exact shared
+revision and bootstrap digest remain required build inputs; no paired release
+is claimed here. Machine-wide trust is a deliberate MR4 extension under Installer
+approval, with unchanged user-owned lifecycle, data and private-key boundaries.
+Existing effective user/admin SSL trust is reused and retained origins are not
+rewritten. Source and packaging tests do not establish native qualification or
+signing credentials needed to distribute the package.
 
 ## Existing consumer repair candidate (2026-12-01)
 

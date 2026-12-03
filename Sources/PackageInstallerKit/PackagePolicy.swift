@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 public enum PackageFailure: Error, LocalizedError {
     case refused(String)
@@ -99,5 +100,100 @@ public struct PublicTrustRequest: Codable, Sendable {
             throw PackageFailure.refused("Amplifier's local certificate identity could not be confirmed.")
         }
         return hostname == "[::1]" ? "::1" : hostname
+    }
+}
+
+/// Presentation facts from the canonical setup owner, never local discovery or
+/// permission to act without its matching single-use choice.
+public struct BootstrapPlan: Sendable, Equatable {
+    public enum Action: String, Sendable { case install, update, repair }
+    public let token: String
+    public let action: Action?
+    public let channel: ReleaseChannel
+    public let version: String
+    public let installedVersion: String?
+    public let canConfirm: Bool
+    public let requiresPrivateFolder: Bool
+    public let message: String
+
+    public init(data: Data) throws {
+        let value = try BootstrapFrame.object(data)
+        guard Set(value.keys) == ["schemaVersion", "event", "token", "action", "channel", "version",
+                                  "installedVersion", "canConfirm", "requiresPrivateFolder", "message"],
+              BootstrapFrame.schema(value), value["event"] as? String == "plan",
+              let token = value["token"] as? String,
+              token.utf8.count == 32, token.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
+              let channel = (value["channel"] as? String).flatMap(ReleaseChannel.init(rawValue:)),
+              let version = value["version"] as? String, Self.version(version),
+              let allowed = BootstrapFrame.boolean(value["canConfirm"]),
+              let requiresPrivateFolder = BootstrapFrame.boolean(value["requiresPrivateFolder"]),
+              let message = value["message"] as? String, BootstrapFrame.message(message) else {
+            throw BootstrapFrame.invalid
+        }
+        let action: Action?
+        if value["action"] is NSNull { action = nil }
+        else {
+            guard let parsed = (value["action"] as? String).flatMap(Action.init(rawValue:)) else { throw BootstrapFrame.invalid }
+            action = parsed
+        }
+        let installed: String?
+        if value["installedVersion"] is NSNull { installed = nil }
+        else {
+            guard let text = value["installedVersion"] as? String, Self.version(text) else { throw BootstrapFrame.invalid }
+            installed = text
+        }
+        guard allowed == (action != nil), !requiresPrivateFolder || action == .update else { throw BootstrapFrame.invalid }
+        self.token = token; self.action = action; self.channel = channel; self.version = version
+        installedVersion = installed; canConfirm = allowed; self.message = message
+        self.requiresPrivateFolder = requiresPrivateFolder
+    }
+    private static func version(_ value: String) -> Bool {
+        value.utf8.count <= 128 && value.range(of: "\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z", options: .regularExpression) != nil
+    }
+}
+
+public enum BootstrapDecision: Sendable, Equatable {
+    case confirm, confirmPrivateFolder, cancel, chooseChannel(ReleaseChannel)
+
+    func data(for plan: BootstrapPlan) throws -> Data {
+        guard plan.canConfirm else { throw BootstrapFrame.invalid }
+        var value: [String: Any] = ["schemaVersion": 1, "token": plan.token]
+        switch self {
+        case .confirm:
+            guard !plan.requiresPrivateFolder else { throw BootstrapFrame.invalid }
+            value["decision"] = "confirm"
+        case .confirmPrivateFolder:
+            guard plan.requiresPrivateFolder else { throw BootstrapFrame.invalid }
+            value["decision"] = "confirm"; value["privateFolderConsent"] = true
+        case .cancel: value["decision"] = "cancel"
+        case .chooseChannel(let channel):
+            guard channel != plan.channel else { throw BootstrapFrame.invalid }
+            value["decision"] = "choose-channel"; value["channel"] = channel.rawValue
+        }
+        var result = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]); result.append(10)
+        guard result.count <= 4096 else { throw BootstrapFrame.invalid }
+        return result
+    }
+}
+
+enum BootstrapFrame {
+    static var invalid: PackageFailure { .refused("Setup returned an unconfirmed response. Its operation has been kept; check its result before trying again.") }
+    static func object(_ data: Data) throws -> [String: Any] {
+        guard !data.isEmpty, data.count <= 131_072,
+              let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw invalid }
+        return value
+    }
+    static func message(_ value: String) -> Bool {
+        (1...4096).contains(value.utf8.count) &&
+            !value.unicodeScalars.contains(where: { $0.value < 32 && $0.value != 10 && $0.value != 9 })
+    }
+    static func boolean(_ value: Any?) -> Bool? {
+        guard let value = value as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value.boolValue
+    }
+    static func schema(_ value: [String: Any]) -> Bool {
+        guard let schema = value["schemaVersion"] as? NSNumber,
+              CFGetTypeID(schema) != CFBooleanGetTypeID(), String(cString: schema.objCType) != "d" else { return false }
+        return schema.int64Value == 1
     }
 }

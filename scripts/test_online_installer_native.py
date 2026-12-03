@@ -22,8 +22,8 @@ import qualify_online_installer as fixture
 
 class NativeWindowTests(unittest.TestCase):
     """Execute the same bounded JXA selector with finite accessibility objects."""
-    def select(self, windows, *, action='inspect', title='Set up Amplifier for runner',
-               button='Continue setup', pid='123'):
+    def select(self, windows, *, action='inspect', title='Install Amplifier for runner',
+               button='Install Amplifier', pid='123'):
         script = r'''
 const input = JSON.parse(process.argv[1]);
 const clicks = [];
@@ -47,10 +47,10 @@ catch (error) { console.log(JSON.stringify({error:error.message,clicks:clicks}))
             capture_output=True, text=True, check=True, timeout=10)
         return json.loads(result.stdout)
 
-    def prompt(self, title='Set up Amplifier for runner', *, enabled=True):
+    def prompt(self, title='Install Amplifier for runner', *, enabled=True):
         return {'role': 'AXWindow', 'name': 'Amplifier Installer', 'children': [
             {'role': 'AXStaticText', 'text': title},
-            {'role': 'AXButton', 'name': 'Continue setup', 'enabled': enabled}]}
+            {'role': 'AXButton', 'name': 'Install Amplifier', 'enabled': enabled}]}
 
     def test_missing_window_preserves_count_without_claiming_confirmation(self):
         result = self.select([])
@@ -66,11 +66,11 @@ catch (error) { console.log(JSON.stringify({error:error.message,clicks:clicks}))
         self.assertEqual(len(observed['value']['windowSummaries']), 2)
         self.assertEqual(observed['clicks'], [])
         clicked = self.select(windows, action='click')
-        self.assertEqual(clicked['clicks'], ['Continue setup'])
+        self.assertEqual(clicked['clicks'], ['Install Amplifier'])
         self.assertTrue(clicked['value']['frontmost'])
 
     def test_ambiguous_windows_or_buttons_never_clicked(self):
-        repeated = self.prompt(); repeated['children'].append({'role': 'AXButton', 'name': 'Continue setup'})
+        repeated = self.prompt(); repeated['children'].append({'role': 'AXButton', 'name': 'Install Amplifier'})
         for windows in [[self.prompt(), self.prompt()], [repeated]]:
             with self.subTest(windows=windows):
                 result = self.select(windows, action='click')
@@ -1169,6 +1169,12 @@ class JourneyBoundaryTests(unittest.TestCase):
                     return original_stat(path, *args, **kwargs)
                 handoff = SimpleNamespace(Github=lambda: SimpleNamespace(artifact=lambda *a, **k: {}))
                 package = SimpleNamespace(shared_module=lambda *a: handoff)
+                clock = SimpleNamespace(now=100.0)
+                offers = []
+                def wait_button(name, *, title, seconds):
+                    offers.append((name, title, seconds))
+                    clock.now += 120.0
+                    return {'pid': 123}
                 patches = (patch.object(Path, 'home', return_value=home), patch.object(Path, 'stat', stat),
                       patch.object(fixture, 'CHROME', chrome), patch.object(fixture, 'INSTALLED', base / 'installer'),
                       patch.object(fixture.platform, 'machine', return_value='x86_64'),
@@ -1182,7 +1188,8 @@ class JourneyBoundaryTests(unittest.TestCase):
                       patch.object(journey, 'prepare_desktop'),
                       patch.object(journey, 'desktop_execution', side_effect=desktop),
                       patch.object(journey, 'browser', side_effect=browser), patch.object(journey, 'window'),
-                      patch.object(journey, 'wait_button', return_value={'pid': 123}),
+                      patch.object(journey, 'wait_button', side_effect=wait_button),
+                      patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
                       patch.dict(os.environ, {'RUNNER_TEMP': temporary}))
                 with ExitStack() as stack:
                     for context in patches:
@@ -1199,6 +1206,9 @@ class JourneyBoundaryTests(unittest.TestCase):
                     journey.finish()
                 self.assertEqual(events, ['observe', 'trust', 'initialize'] +
                     ([] if outcome == 'model-error' else ['desktop', 'browser']) + ['cleanup', 'uninstall'])
+                self.assertEqual(offers, [
+                    ('Install Amplifier', 'Install Amplifier for ' + fixture.pwd.getpwuid(os.getuid()).pw_name, 1800.0),
+                    ('Done', 'Amplifier is ready', 1680.0)])
                 self.assertEqual('model' in journey.report, outcome != 'model-error')
                 self.assertEqual(journey.report['ok'], outcome == 'success')
                 self.assertTrue(journey.report['cleanup']['privateConnectionRemoved'])
@@ -1699,16 +1709,16 @@ class FirstConfirmationObservationTests(unittest.TestCase):
 
     def test_observed_confirmation_stops_before_activation_or_continue(self):
         journey = self.observation()
-        title = 'Set up Amplifier for runner'
+        title = 'Install Amplifier for runner'
         view = {'present': True, 'pid': 123, 'texts': [title, 'PRIVATE-EXTRA-TEXT'],
-                'buttons': [{'name': 'Continue setup', 'enabled': True}]}
+                'buttons': [{'name': 'Install Amplifier', 'enabled': True}]}
         with (patch.object(fixture.time, 'monotonic', return_value=0),
               patch.object(fixture.pwd, 'getpwuid', return_value=SimpleNamespace(pw_name='runner')),
               patch.object(journey, 'window', return_value=view) as window,
               patch.object(journey, 'sample_installer_wait') as sample,
               patch.object(journey, 'first_confirmation_snapshot', return_value={'available': True}) as snapshot):
             journey.observe_first_confirmation()
-        window.assert_called_once_with(button='Continue setup', title=title, deadline=90)
+        window.assert_called_once_with(button='Install Amplifier', title=title, deadline=90)
         snapshot.assert_called_once_with(90)
         sample.assert_not_called()
         self.assertTrue(journey.report['firstConfirmationObserved'])
@@ -1718,14 +1728,14 @@ class FirstConfirmationObservationTests(unittest.TestCase):
 
     def test_one_passive_sample_preserves_late_confirmation_before_original_deadline(self):
         journey = self.observation(); clock = SimpleNamespace(now=0.0); samples = []
-        title = 'Set up Amplifier for runner'
+        title = 'Install Amplifier for runner'
         def sleep(seconds):
             self.assertLessEqual(seconds, 90.0 - clock.now)
             clock.now += seconds
         def window(**kwargs):
-            self.assertEqual(kwargs, {'button': 'Continue setup', 'title': title, 'deadline': 90.0})
+            self.assertEqual(kwargs, {'button': 'Install Amplifier', 'title': title, 'deadline': 90.0})
             return {'present': clock.now >= 85.0, 'pid': 123, 'texts': [title],
-                    'buttons': [{'name': 'Continue setup', 'enabled': True}]}
+                    'buttons': [{'name': 'Install Amplifier', 'enabled': True}]}
         def sample(deadline):
             samples.append((clock.now, deadline))
             clock.now += 1.0

@@ -6,17 +6,17 @@ direction. It is a source candidate until the exact signed package passes
 native Installer, trust and browser checks. Existing complete-download and
 Sparkle distribution remain separate.
 
-The package uses Apple's ordinary Installer with administrator approval. It
-confirms which signed-in account will own Amplifier. **Continue setup** starts
-the existing setup owner; the channel policy is shown beside a secondary
-**Change…** menu for Recommended, Preview or Experimental. Omitting a choice
-keeps the installed channel or uses Recommended for a new installation. This
-screen does not yet have a canonical preview of the installed channel or the
-eventual install/update/repair action, so it states that policy rather than
-guessing those facts. Setup and repair preserve
-update preferences, chats, private keys and the sign-in service. The package also
-installs the native workspace as `/Applications/Amplifier.app`; its ordinary Open
-action enters that app rather than a separate browser shortcut.
+The package uses Apple's ordinary Installer with administrator approval. The
+existing setup owner prepares its verified input and discovers the installation
+before native confirmation. One screen then names the signed-in account, actual
+**Install Amplifier**, **Update Amplifier** or **Repair Amplifier** action,
+candidate and installed versions, and selected channel. **Change…** offers
+Recommended, Preview or Experimental and asks the same setup process for a new
+plan. Native code does not infer the installed version or saved channel.
+Setup and repair preserve update preferences, chats, private keys and the
+sign-in service. The package also installs the native workspace as
+`/Applications/Amplifier.app`; its ordinary Open action enters that app rather
+than a separate browser shortcut.
 
 ## Ownership and recovery
 
@@ -27,11 +27,14 @@ account's GUI bootstrap context with a cleared environment. Downloads, Python,
 Unified setup and browser entry run as that user. No launch daemon, root Python,
 copied chats, private-key transport, second updater or preference write is added.
 
-After **Continue setup**, `PackageApplication` shows native progress and keeps AppKit's
-modal event loop responsive. One background invocation runs the existing setup,
-report exchange, trust verification and app handoff with the captured account and
-channel. Modal interruptions do not repeat or cancel it. Confirmation and final
-**Open Amplifier** stay on the UI thread; progress adds no setup or trust authority.
+`PackageApplication` keeps native progress responsive during acquisition,
+preparation and the existing setup/trust exchange. One background invocation
+retains the prepared input while AppKit presents a plan. The progress modal ends
+before each confirmation alert; the same worker waits for its one response and
+then resumes. A different channel invalidates the old plan token and returns to
+progress until the canonical owner offers the new plan. Modal interruptions do
+not repeat setup. Final **Open Amplifier** stays on the UI thread; progress adds
+no setup or trust authority.
 
 Return chooses the stated action; Escape cancels before setup or chooses Done
 at completion. A stopped installation defaults to **Done**, preserving its
@@ -39,22 +42,43 @@ stopped state unless the person explicitly chooses **Open Amplifier**. Held
 Return/keypad Enter/Escape repeats cannot confirm a subsequent app-owned alert.
 This event handling does not approve or alter macOS consent in another process.
 
-Cancelling account setup sends an explicit, account-bound cancellation report
-before the online owner runs. It carries no readiness, trust or app handoff;
-the parent validates that shape and the child's cancellation exit. Neither
-process shows **Setup needs attention** for that choice. Apple package scripts
-cannot express a separate cancelled outcome: the outer package receives a
-distinct non-success exit and the fixed **Setup wasn’t completed** explanation,
-not a false successful host installation. The outer signed package files may
-already have been installed by Apple; chats and settings have not been changed.
+Cancelling the offered plan sends only its exact token and **Cancel** choice.
+The canonical owner confirms `ok: true`, `status: cancelled`, no operation and
+exit 2. Native maps that result to the existing account-bound cancellation report
+with no readiness, trust or app handoff. The user helper ends before waiting for
+a trust reply; the privileged parent intentionally sends none for cancellation.
+Neither process shows **Setup needs attention** for this choice. Apple package
+scripts cannot express a separate cancelled outcome: the outer package receives
+a distinct non-success exit and the fixed **Setup wasn’t completed** explanation,
+not a false successful host installation. Apple may already have installed the
+outer package files, and verified downloads may already have completed; the
+cancelled canonical installation has not changed chats or settings.
 
 `OnlineBootstrap` runs the exact canonical `amplifier-unified-bootstrap.pyz` with
-`--yes --repair --no-open --json --result-file` in an owned attempt directory.
-The fresh exclusive result file is never reused. Only an explicit channel choice
-is sent; Unified owns saved-channel/default selection, public recipes, runtime
-composition, discovery, adoption, repair and readiness. Results use the existing
-`HostSetupResult` decoder. Waiting/unknown results do not trigger activation
-again. A timeout keeps files that an owner may still be using.
+`--confirm-pipe --repair --no-open --json --result-file` in an owned private attempt
+directory. Stdin/stdout are actual pipes; stderr stays in the private setup log.
+The fresh exclusive result file is never reused. Versioned newline frames have
+closed plan/result wrappers and bounded sizes. A decision contains only the
+current plan token and confirm/cancel/channel choice, never native-written
+backend selections or installation witnesses. When the canonical plan explicitly
+requires its existing private-folder recovery, the primary action is **Make
+private and continue** and only that action sends `privateFolderConsent: true`.
+Ordinary confirmation, cancellation and channel changes cannot grant this
+permission; native code never inspects or changes folder permissions. Replanning
+reuses the same process;
+Unified owns saved-channel/default selection, recipe reuse, discovery, adoption,
+repair and readiness. There is no old `--yes` fallback.
+
+A plan that cannot be confirmed is immediately followed by its canonical result;
+native drains it without presenting an effect choice or writing a decision.
+Before reporting readiness or requesting trust, the final frame, original process
+exit and private result file must agree. Unexpected/duplicate frames, stale tokens,
+changed accounts, lost writes, missing results and uncertain exits retain the
+operation and never repeat setup. Waiting/unknown results retain attempt material.
+Successful results still use the existing `HostSetupResult` decoder and trust
+boundary. The standalone embedded-payload setup keeps its separate
+`discover/prepare/activate/observe` lifecycle; it is not routed through this
+complete online exchange.
 
 After setup and the trust result settle, the user process leaves one private,
 nonsecret `installed-computer.json` in the native app's existing support folder.

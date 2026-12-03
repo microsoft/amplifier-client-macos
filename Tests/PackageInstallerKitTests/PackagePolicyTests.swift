@@ -1,6 +1,71 @@
 import XCTest
 @testable import PackageInstallerKit
 
+private func offeredPlan(_ changes: [String: Any] = [:]) throws -> Data {
+    let base: [String: Any] = ["schemaVersion": 1, "event": "plan", "token": String(repeating: "a", count: 32),
+        "action": "install", "channel": "recommended", "version": "1.2.3", "installedVersion": NSNull(),
+        "canConfirm": true, "requiresPrivateFolder": false, "message": "Install Amplifier and keep your chats and settings."]
+    return try JSONSerialization.data(withJSONObject: base.merging(changes) { _, new in new }, options: [.sortedKeys])
+}
+
+final class BootstrapPlanTests: XCTestCase {
+    func testCanonicalActionsAndNonconfirmablePlanUseOnlyOwnerFacts() throws {
+        for action in ["install", "update", "repair"] {
+            let plan = try BootstrapPlan(data: offeredPlan(["action": action, "channel": "preview", "installedVersion": "1.2.2"]))
+            XCTAssertEqual(plan.action?.rawValue, action); XCTAssertEqual(plan.channel, .preview)
+            XCTAssertEqual(plan.installedVersion, "1.2.2"); XCTAssertTrue(plan.canConfirm)
+        }
+        let unavailable = try BootstrapPlan(data: offeredPlan(["action": NSNull(), "canConfirm": false]))
+        XCTAssertNil(unavailable.action); XCTAssertFalse(unavailable.canConfirm)
+        XCTAssertThrowsError(try BootstrapDecision.confirm.data(for: unavailable))
+    }
+    func testClosedPlanRejectsMalformedTypesFieldsAndDisplayBounds() throws {
+        let changes: [[String: Any]] = [["schemaVersion": true], ["schemaVersion": 2], ["event": "result"],
+            ["extra": "field"], ["token": String(repeating: "A", count: 32)], ["token": "short"],
+            ["action": "start"], ["action": NSNull()], ["canConfirm": false], ["canConfirm": 1],
+            ["requiresPrivateFolder": 1], ["requiresPrivateFolder": true],
+            ["channel": "nightly"], ["channel": NSNull()], ["version": "1.2"], ["version": "../1.2.3"],
+            ["version": String(repeating: "1", count: 129) + ".2.3"], ["installedVersion": false],
+            ["installedVersion": "1.2.3\n"], ["message": ""], ["message": String(repeating: "a", count: 4097)],
+            ["message": "hidden\u{0}text"]]
+        for change in changes { XCTAssertThrowsError(try BootstrapPlan(data: offeredPlan(change)), "\(change.keys)") }
+        let valid = try XCTUnwrap(JSONSerialization.jsonObject(with: offeredPlan()) as? [String: Any])
+        for key in valid.keys {
+            var missing = valid; missing.removeValue(forKey: key)
+            XCTAssertThrowsError(try BootstrapPlan(data: JSONSerialization.data(withJSONObject: missing)), key)
+        }
+        for raw in [Data("[]".utf8), Data("{".utf8), Data(repeating: 32, count: 131_073)] {
+            XCTAssertThrowsError(try BootstrapPlan(data: raw))
+        }
+    }
+    func testOneTokenChoiceHasExactClosedDecisionShape() throws {
+        let plan = try BootstrapPlan(data: offeredPlan())
+        for (choice, name) in [(BootstrapDecision.confirm, "confirm"), (.cancel, "cancel"), (.chooseChannel(.experimental), "choose-channel")] {
+            let data = try choice.data(for: plan)
+            XCTAssertEqual(data.last, 10); XCTAssertLessThanOrEqual(data.count, 4096)
+            let value = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(value["token"] as? String, plan.token); XCTAssertEqual(value["decision"] as? String, name)
+            XCTAssertEqual(Set(value.keys), name == "choose-channel"
+                ? ["schemaVersion", "token", "decision", "channel"] : ["schemaVersion", "token", "decision"])
+        }
+        XCTAssertThrowsError(try BootstrapDecision.chooseChannel(.recommended).data(for: plan))
+    }
+    func testFolderConsentRequiresTheExactOfferedUpdateAndExplicitDecision() throws {
+        let ordinary = try BootstrapPlan(data: offeredPlan())
+        let privacy = try BootstrapPlan(data: offeredPlan(["action": "update", "requiresPrivateFolder": true]))
+        XCTAssertThrowsError(try BootstrapDecision.confirmPrivateFolder.data(for: ordinary))
+        XCTAssertThrowsError(try BootstrapDecision.confirm.data(for: privacy))
+        let consent = try XCTUnwrap(JSONSerialization.jsonObject(with: BootstrapDecision.confirmPrivateFolder.data(for: privacy)) as? [String: Any])
+        XCTAssertEqual(Set(consent.keys), ["schemaVersion", "token", "decision", "privateFolderConsent"])
+        XCTAssertEqual(consent["decision"] as? String, "confirm")
+        XCTAssertEqual(BootstrapFrame.boolean(consent["privateFolderConsent"]), true)
+        for decision in [BootstrapDecision.cancel, .chooseChannel(.preview)] {
+            let value = try XCTUnwrap(JSONSerialization.jsonObject(with: decision.data(for: privacy)) as? [String: Any])
+            XCTAssertNil(value["privateFolderConsent"])
+        }
+    }
+}
+
 final class PackagePolicyTests: XCTestCase {
     func testAccountBoundaryDropsRootEnvironmentAndNamesExactUser() throws {
         let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
@@ -113,8 +178,147 @@ final class MachineTrustTests: XCTestCase {
     func testBootstrapUsesOneFreshResultAndNoImplicitFolderOrChannelMutation() {
         let arguments = OnlineBootstrap.bootstrapArguments(bootstrap: URL(fileURLWithPath: "/signed/bootstrap.pyz"),
             result: URL(fileURLWithPath: "/private/owned/new-result.json"), channel: nil)
-        XCTAssertEqual(arguments, ["-B", "-I", "/signed/bootstrap.pyz", "--yes", "--repair", "--no-open", "--json",
+        XCTAssertEqual(arguments, ["-B", "-I", "/signed/bootstrap.pyz", "--confirm-pipe", "--repair", "--no-open", "--json",
                                     "--result-file", "/private/owned/new-result.json"])
+    }
+}
+
+final class BootstrapExchangeTests: XCTestCase {
+    private func folder() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        return root
+    }
+    private func encoded(_ value: [String: Any]) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self)
+    }
+    private func result(_ state: String = "installed", ok: Bool = true) throws -> String {
+        try encoded(["schemaVersion": 1, "ok": ok, "status": state, "operation": NSNull(), "message": "Synthetic setup result."])
+    }
+    private func frame(_ result: String) -> String { "{\"schemaVersion\":1,\"event\":\"result\",\"result\":\(result)}" }
+
+    func testRealPipesKeepOneProcessAcrossChannelChoiceAndConfirmation() throws {
+        let root = try folder(), file = root.appendingPathComponent("result.json"), pids = root.appendingPathComponent("pids")
+        let first = try offeredPlan(), second = try offeredPlan(["token": String(repeating: "b", count: 32), "channel": "preview", "action": "update"])
+        let firstChoice = try BootstrapDecision.chooseChannel(.preview).data(for: BootstrapPlan(data: first))
+        let secondChoice = try BootstrapDecision.confirm.data(for: BootstrapPlan(data: second))
+        let saved = try result()
+        let script = """
+        printf '%s\\n' "$$" >> "$8"
+        printf '%s\\n' "$1"
+        IFS= read -r first || exit 90
+        [ "$first" = "$2" ] || exit 91
+        printf '%s\\n' "$$" >> "$8"
+        printf '%s\\n' "$3"
+        IFS= read -r second || exit 92
+        [ "$second" = "$4" ] || exit 93
+        printf '%s\\n' "$5" > "$6"
+        printf '%s\\n' "$7"
+        """
+        var decisions = 0, accountChecks = 0
+        let (received, status) = try PackageProcess.exchange("/bin/sh", ["-c", script, "fixture",
+            String(decoding: first, as: UTF8.self), String(decoding: firstChoice.dropLast(), as: UTF8.self),
+            String(decoding: second, as: UTF8.self), String(decoding: secondChoice.dropLast(), as: UTF8.self),
+            saved, file.path, frame(saved), pids.path], log: root.appendingPathComponent("stderr"), timeout: 5) { input, output, deadline, running in
+                try OnlineBootstrap.exchange(input: input, output: output, deadline: deadline, running: running, channel: nil,
+                    checkAccount: { accountChecks += 1 }, decide: { plan in
+                        decisions += 1
+                        XCTAssertEqual(plan.channel, decisions == 1 ? .recommended : .preview)
+                        return decisions == 1 ? .chooseChannel(.preview) : .confirm
+                    })
+            }
+        XCTAssertEqual(status, 0); XCTAssertEqual(decisions, 2); XCTAssertEqual(accountChecks, 5)
+        let witnesses = try String(contentsOf: pids).split(separator: "\n")
+        XCTAssertEqual(witnesses.count, 2); XCTAssertEqual(Set(witnesses).count, 1)
+        _ = try OnlineBootstrap.confirmedResult(frame: received, file: PackageProcess.readOwned(file, limit: 131_072), status: status)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("stderr")).count, 0)
+    }
+
+    func testRealCancellationAndNonconfirmablePlanDrainOriginalResult() throws {
+        for cancellation in [true, false] {
+            let root = try folder(), file = root.appendingPathComponent("result.json")
+            let plan = try offeredPlan(cancellation ? [:] : ["action": NSNull(), "canConfirm": false])
+            let saved = try result(cancellation ? "cancelled" : "installed")
+            let script = """
+            printf '%s\\n' "$1"
+            if [ "$5" = 2 ]; then IFS= read -r choice || exit 91; fi
+            printf '%s\\n' "$2" > "$3"
+            printf '%s\\n' "$4"
+            exit "$5"
+            """
+            var decisions = 0
+            let (received, status) = try PackageProcess.exchange("/bin/sh", ["-c", script, "fixture",
+                String(decoding: plan, as: UTF8.self), saved, file.path, frame(saved), cancellation ? "2" : "0"],
+                log: root.appendingPathComponent("stderr"), timeout: 5) { input, output, deadline, running in
+                    try OnlineBootstrap.exchange(input: input, output: output, deadline: deadline, running: running,
+                        channel: nil, checkAccount: {}, decide: { _ in decisions += 1; return .cancel })
+                }
+            XCTAssertEqual(decisions, cancellation ? 1 : 0)
+            let value = try OnlineBootstrap.confirmedResult(frame: received, file: Data(contentsOf: file), status: status)
+            XCTAssertEqual(value["status"] as? String, cancellation ? "cancelled" : "installed")
+        }
+    }
+
+    func testUnsolicitedSuccessAndRepeatedOrStalePlansRefuseWithoutAnotherDecision() throws {
+        let plan = try offeredPlan(), saved = try result()
+        let cases = [frame(saved), String(decoding: plan, as: UTF8.self) + "\n" + String(decoding: plan, as: UTF8.self)]
+        for (index, text) in cases.enumerated() {
+            let root = try folder(); var decisions = 0
+            let script = index == 0 ? "printf '%s\\n' \"$1\"" :
+                "printf '%s\\n' \"$1\"; IFS= read -r choice; printf '%s\\n' \"$1\""
+            XCTAssertThrowsError(try PackageProcess.exchange("/bin/sh", ["-c", script, "fixture", index == 0 ? text : String(decoding: plan, as: UTF8.self)],
+                log: root.appendingPathComponent("stderr"), timeout: 5) { input, output, deadline, running in
+                    try OnlineBootstrap.exchange(input: input, output: output, deadline: deadline, running: running,
+                        channel: nil, checkAccount: {}, decide: { _ in decisions += 1; return .chooseChannel(.preview) })
+                })
+            XCTAssertEqual(decisions, index)
+        }
+    }
+
+    func testAccountChangeBeforeSendingNeverConfirmsAndSavedResultMustAgree() throws {
+        let root = try folder(), plan = try offeredPlan(); var checks = 0
+        XCTAssertThrowsError(try PackageProcess.exchange("/bin/sh", ["-c", "printf '%s\\n' \"$1\"; IFS= read -r choice", "fixture", String(decoding: plan, as: UTF8.self)],
+            log: root.appendingPathComponent("stderr"), timeout: 5) { input, output, deadline, running in
+                try OnlineBootstrap.exchange(input: input, output: output, deadline: deadline, running: running,
+                    channel: nil, checkAccount: { checks += 1; if checks == 2 { throw PackageFailure.cancelled } }, decide: { _ in .confirm })
+            })
+        XCTAssertEqual(checks, 2)
+        let success = Data(try result().utf8), failure = Data(try result("failed", ok: false).utf8)
+        XCTAssertThrowsError(try OnlineBootstrap.confirmedResult(frame: success, file: failure, status: 0))
+        XCTAssertThrowsError(try OnlineBootstrap.confirmedResult(frame: success, file: success, status: 1))
+        _ = try OnlineBootstrap.confirmedResult(frame: failure, file: failure, status: 1)
+    }
+
+    func testBoundedPipeReadsRejectOversizedTruncatedAndSilentResponses() throws {
+        for (index, script) in ["printf '{'", "printf '%s' \"$1\"", "IFS= read -r choice"].enumerated() {
+            let root = try folder()
+            XCTAssertThrowsError(try PackageProcess.exchange("/bin/sh", ["-c", script, "fixture", String(repeating: "a", count: 131_073)],
+                log: root.appendingPathComponent("stderr"), timeout: index == 2 ? 0.05 : 5) { input, output, deadline, running in
+                    try OnlineBootstrap.exchange(input: input, output: output, deadline: deadline, running: running,
+                        channel: nil, checkAccount: {}, decide: { _ in XCTFail("No plan was offered"); return .confirm })
+                })
+        }
+    }
+
+    func testResultOnlyRefusalIsAllowedButExtraOutputAndReportingFailureAreNotSuccess() throws {
+        let root = try folder(), failed = try result("failed", ok: false)
+        let (received, status) = try PackageProcess.exchange("/bin/sh", ["-c", "printf '%s\\n' \"$1\"; exit 1", "fixture", frame(failed)],
+            log: root.appendingPathComponent("early-error"), timeout: 5) { input, output, deadline, running in
+                try OnlineBootstrap.exchange(input: input, output: output, deadline: deadline, running: running,
+                    channel: nil, checkAccount: {}, decide: { _ in XCTFail("The owner offered no action"); return .confirm })
+            }
+        _ = try OnlineBootstrap.confirmedResult(frame: received, file: Data(failed.utf8), status: status)
+        let plan = try offeredPlan(["action": NSNull(), "canConfirm": false]), installed = try result()
+        XCTAssertThrowsError(try PackageProcess.exchange("/bin/sh", ["-c", "printf '%s\\n' \"$1\" \"$2\" \"$2\"", "fixture",
+            String(decoding: plan, as: UTF8.self), frame(installed)], log: root.appendingPathComponent("extra-result"), timeout: 5) { input, output, deadline, running in
+                try OnlineBootstrap.exchange(input: input, output: output, deadline: deadline, running: running,
+                    channel: nil, checkAccount: {}, decide: { _ in XCTFail("The plan cannot be confirmed"); return .confirm })
+            })
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(installed.utf8)) as? [String: Any])
+        value["resultFileError"] = ["failurePhase": "result-write"]
+        let broken = try JSONSerialization.data(withJSONObject: value)
+        XCTAssertThrowsError(try OnlineBootstrap.confirmedResult(frame: broken, file: broken, status: 1))
     }
 }
 #endif

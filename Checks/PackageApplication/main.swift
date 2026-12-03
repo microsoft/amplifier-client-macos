@@ -134,16 +134,18 @@ MainActor.assumeIsolated {
     decision(defaultButton: 1, finalKey: 76, expected: .alertSecondButtonReturn)
     decision(defaultButton: 1, finalKey: 53, expected: .alertSecondButtonReturn)
 
-    let channels = PackageChannelChoice(selected: nil)
-    let row = channels.view.arrangedSubviews[0] as! NSStackView
-    let summary = row.arrangedSubviews[0] as! NSTextField
-    let change = row.arrangedSubviews[1] as! NSPopUpButton
-    precondition(channels.selected == nil && summary.stringValue == "Channel: Use the saved channel")
-    change.selectItem(at: 3); application.sendAction(change.action!, to: change.target, from: change)
+    var channelDecisions: [ReleaseChannel] = []
+    let channels = PackageChannelChoice(selected: .preview) { channelDecisions.append($0) }
+    let summary = channels.view.arrangedSubviews[0] as! NSTextField
+    let change = channels.view.arrangedSubviews[1] as! NSPopUpButton
     precondition(channels.selected == .preview && summary.stringValue == "Channel: Preview")
-    change.selectItem(at: 1); application.sendAction(change.action!, to: change.target, from: change)
-    precondition(channels.selected == nil, "Keeping the existing choice must not become an explicit Recommended override")
-    precondition(PackageChannelChoice(selected: .experimental).selected == .experimental)
+    precondition(change.itemTitles == ["Change…", "Recommended", "Preview", "Experimental"],
+                 "The plan displays its actual channel and offers only the three canonical choices")
+    change.selectItem(at: 2); application.sendAction(change.action!, to: change.target, from: change)
+    precondition(channelDecisions.isEmpty, "Selecting the actual channel keeps the original plan open")
+    change.selectItem(at: 3); application.sendAction(change.action!, to: change.target, from: change)
+    precondition(channelDecisions == [.experimental] && summary.stringValue == "Channel: Preview",
+                 "A channel choice requests a new plan without claiming a different recipe is already confirmed")
 
     func progressIsClosed() {
         precondition(application.modalWindow == nil)
@@ -209,6 +211,190 @@ MainActor.assumeIsolated {
     do { _ = try PackageApplication.perform { 18 } }
     catch { preconditionFailure("Settled failure must release the presentation guard") }
     progressIsClosed()
+
+    func plan(action: String?, channel: ReleaseChannel, version: String,
+              installedVersion: String?, token: String, requiresPrivateFolder: Bool = false) -> BootstrapPlan {
+        let frame: [String: Any] = ["schemaVersion": 1, "event": "plan", "token": token,
+            "action": action.map { $0 as Any } ?? NSNull(), "channel": channel.rawValue,
+            "version": version, "installedVersion": installedVersion.map { $0 as Any } ?? NSNull(),
+            "canConfirm": action != nil, "requiresPrivateFolder": requiresPrivateFolder,
+            "message": "The selected Amplifier version is ready to set up."]
+        return try! BootstrapPlan(data: JSONSerialization.data(withJSONObject: frame))
+    }
+    @MainActor func descendants(_ view: NSView) -> [NSView] {
+        [view] + view.subviews.flatMap { descendants($0) }
+    }
+    @MainActor func checkPlan(_ window: NSWindow, action: String, version: String,
+                              installedVersion: String?, channel: ReleaseChannel,
+                              requiresPrivateFolder: Bool = false) -> (NSButton, NSButton, NSPopUpButton) {
+        precondition(window.identifier?.rawValue == "packageSetupPlan")
+        precondition(!application.windows.contains {
+            $0.identifier?.rawValue == "packageSetupProgress" && $0.isVisible
+        }, "Progress must unwind before the plan alert starts")
+        let views = descendants(window.contentView!)
+        let buttons = views.compactMap { $0 as? NSButton }
+        let forwardTitle = requiresPrivateFolder ? "Make private and continue" : action
+        let forward = buttons.first { $0.title == forwardTitle }!
+        let cancel = buttons.first { $0.title == "Cancel" }!
+        precondition(forward.isEnabled && window.defaultButtonCell === forward.cell,
+                     "The backend's actual action must be the displayed enabled default")
+        let texts = views.compactMap { ($0 as? NSTextField)?.stringValue }
+        precondition(texts.contains("\(action) for installer-check") && texts.contains("Channel: \(channel.title)"))
+        let detail = texts.first { $0.contains("Version: \(version)") }!
+        precondition(detail.contains("all users of this Mac"),
+                     "Account and trust scope belong to the actual-action confirmation")
+        if let installedVersion { precondition(detail.contains("Installed version: \(installedVersion)")) }
+        else { precondition(!detail.contains("Installed version:")) }
+        let chooser = views.compactMap { $0 as? NSPopUpButton }.first!
+        precondition(chooser.itemTitles == ["Change…", "Recommended", "Preview", "Experimental"])
+        return (forward, cancel, chooser)
+    }
+
+    let account = try! IntendedAccount(uid: 501, gid: 20, name: "installer-check", home: "/Users/installer-check")
+    let initialPlan = plan(action: "install", channel: .recommended, version: "1.2.3",
+                           installedVersion: nil, token: String(repeating: "a", count: 32))
+    let changedPlan = plan(action: "update", channel: .preview, version: "1.2.4",
+                           installedVersion: "1.2.2", token: String(repeating: "b", count: 32))
+    let planInvocations = InvocationCount(), decisions = InvocationCount()
+    let confirmed = DispatchSemaphore(value: 0), finishPlan = DispatchSemaphore(value: 0)
+    var firstPlanTicks = 0, changedPlanTicks = 0, confirmedProgressTicks = 0, planReentryRefusals = 0
+    var hasConfirmed = false
+    let planTimer = Timer(timeInterval: 0.02, repeats: true) { _ in
+        MainActor.assumeIsolated {
+            guard let window = application.modalWindow else { return }
+            if window.identifier?.rawValue == "packageSetupProgress" {
+                if !hasConfirmed { hasConfirmed = confirmed.wait(timeout: .now()) == .success }
+                if hasConfirmed {
+                    confirmedProgressTicks += 1
+                    if confirmedProgressTicks == 3 { finishPlan.signal() }
+                }
+                return
+            }
+            let isInitial = changedPlanTicks == 0 && firstPlanTicks < 2
+            let controls = checkPlan(window, action: isInitial ? "Install Amplifier" : "Update Amplifier",
+                version: isInitial ? "1.2.3" : "1.2.4", installedVersion: isInitial ? nil : "1.2.2",
+                channel: isInitial ? .recommended : .preview)
+            if isInitial { firstPlanTicks += 1 } else { changedPlanTicks += 1 }
+            if (isInitial && firstPlanTicks == 1) || (!isInitial && changedPlanTicks == 1) {
+                do {
+                    _ = try PackageApplication.perform(account: account) { _ -> Int in
+                        preconditionFailure("A confirmation must not admit a second setup operation")
+                    }
+                    preconditionFailure("The setup guard must remain held across plans")
+                } catch { planReentryRefusals += 1 }
+            }
+            if isInitial && firstPlanTicks == 1 {
+                controls.2.selectItem(at: 1)
+                application.sendAction(controls.2.action!, to: controls.2.target, from: controls.2)
+                precondition(application.modalWindow === window,
+                             "Choosing the same channel must not consume the current plan")
+            } else if isInitial && firstPlanTicks == 2 {
+                controls.2.selectItem(at: 2)
+                application.sendAction(controls.2.action!, to: controls.2.target, from: controls.2)
+            } else if !isInitial && changedPlanTicks == 2 { controls.0.performClick(nil) }
+        }
+    }
+    RunLoop.main.add(planTimer, forMode: .modalPanel)
+    do {
+        let result = try PackageApplication.perform(account: account) { decide in
+            precondition(!Thread.isMainThread)
+            planInvocations.increment()
+            let firstDecision = try decide(initialPlan)
+            precondition(firstDecision == .chooseChannel(.preview))
+            decisions.increment()
+            let secondDecision = try decide(changedPlan)
+            precondition(secondDecision == .confirm)
+            decisions.increment(); confirmed.signal()
+            guard finishPlan.wait(timeout: .now() + 3) == .success else { throw ProgressCheckFailure.stalled }
+            return 73
+        }
+        precondition(result == 73 && planInvocations.value == 1 && decisions.value == 2
+            && firstPlanTicks == 2 && changedPlanTicks == 2 && confirmedProgressTicks >= 3
+            && planReentryRefusals == 2,
+            "Channel changes must use one responsive original operation and one response per displayed plan")
+    } catch { preconditionFailure("Plan confirmation check failed: \(error)") }
+    planTimer.invalidate(); progressIsClosed()
+
+    let repairPlan = plan(action: "repair", channel: .experimental, version: "1.2.4",
+                          installedVersion: "1.2.4", token: String(repeating: "c", count: 32))
+    let cancelledInvocations = InvocationCount(), cancelledEffects = InvocationCount()
+    var cancelTicks = 0
+    let cancelTimer = Timer(timeInterval: 0.02, repeats: true) { _ in
+        MainActor.assumeIsolated {
+            guard let window = application.modalWindow,
+                  window.identifier?.rawValue == "packageSetupPlan" else { return }
+            let controls = checkPlan(window, action: "Repair Amplifier", version: "1.2.4",
+                                     installedVersion: "1.2.4", channel: .experimental)
+            cancelTicks += 1
+            if cancelTicks == 2 { controls.1.performClick(nil) }
+        }
+    }
+    RunLoop.main.add(cancelTimer, forMode: .modalPanel)
+    do {
+        let result = try PackageApplication.perform(account: account) { decide in
+            cancelledInvocations.increment()
+            let decision = try decide(repairPlan)
+            if decision == .confirm { cancelledEffects.increment() }
+            precondition(decision == .cancel)
+            return "cancelled"
+        }
+        precondition(result == "cancelled" && cancelledInvocations.value == 1
+            && cancelledEffects.value == 0 && cancelTicks == 2,
+            "Cancel must return only the original pre-effect decision, with no second setup")
+    } catch { preconditionFailure("Plan cancellation check failed: \(error)") }
+    cancelTimer.invalidate(); progressIsClosed()
+
+    // The UI consumes this offered permission; it never discovers or changes
+    // folder permissions itself. A new channel gets a new, unconsented plan.
+    let privateFolderPlan = plan(action: "update", channel: .preview, version: "1.2.4",
+        installedVersion: "1.2.2", token: String(repeating: "e", count: 32), requiresPrivateFolder: true)
+    let ordinaryFolderPlan = plan(action: "update", channel: .recommended, version: "1.2.3",
+        installedVersion: "1.2.2", token: String(repeating: "f", count: 32))
+    for replan in [false, true] {
+        let folderInvocations = InvocationCount(), folderDecisions = InvocationCount()
+        var changedChannel = false
+        let folderTimer = Timer(timeInterval: 0.02, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let window = application.modalWindow,
+                      window.identifier?.rawValue == "packageSetupPlan" else { return }
+                let controls = checkPlan(window, action: "Update Amplifier",
+                    version: changedChannel ? "1.2.3" : "1.2.4", installedVersion: "1.2.2",
+                    channel: changedChannel ? .recommended : .preview, requiresPrivateFolder: !changedChannel)
+                if replan && !changedChannel {
+                    changedChannel = true
+                    controls.2.selectItem(at: 1)
+                    application.sendAction(controls.2.action!, to: controls.2.target, from: controls.2)
+                } else { controls.0.performClick(nil) }
+            }
+        }
+        RunLoop.main.add(folderTimer, forMode: .modalPanel)
+        do {
+            let result = try PackageApplication.perform(account: account) { decide in
+                folderInvocations.increment()
+                let first = try decide(privateFolderPlan); folderDecisions.increment()
+                if replan {
+                    precondition(first == .chooseChannel(.recommended))
+                    let next = try decide(ordinaryFolderPlan); folderDecisions.increment()
+                    precondition(next == .confirm, "A channel change must not carry earlier folder consent")
+                    return next
+                }
+                precondition(first == .confirmPrivateFolder,
+                             "Only the explicitly named folder action may return folder consent")
+                return first
+            }
+            precondition(result == (replan ? .confirm : .confirmPrivateFolder)
+                && folderInvocations.value == 1 && folderDecisions.value == (replan ? 2 : 1))
+        } catch { preconditionFailure("Offered folder consent check failed: \(error)") }
+        folderTimer.invalidate(); progressIsClosed()
+    }
+
+    let unavailablePlan = plan(action: nil, channel: .recommended, version: "1.2.3",
+                               installedVersion: nil, token: String(repeating: "d", count: 32))
+    do {
+        _ = try PackageApplication.perform(account: account) { decide in try decide(unavailablePlan) }
+        preconditionFailure("A nonconfirmable plan cannot become a forward action")
+    } catch { }
+    progressIsClosed()
     precondition(launchNotifications == 1)
-    print("PASS: package launch, native default-button configuration/action and decision handler, channel override and responsive single-operation progress with cleanup; physical Return/Enter delivery and foreground keyboard admission not exercised")
+    print("PASS: package launch, native default-button configuration/action and decision handler, canonical action/channel confirmation, offered folder consent, same-operation channel re-plan/cancellation and responsive progress with cleanup; physical Return/Enter delivery and foreground keyboard admission not exercised")
 }

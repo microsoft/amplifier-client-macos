@@ -17,27 +17,15 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
 
 @MainActor private func userInstall(channel requested: ReleaseChannel?) throws {
     let account = try PackageAccount.current()
-    let application = PackageApplication.shared
-    let confirmation = NSAlert()
-    confirmation.messageText = "Set up Amplifier for \(account.name)"
-    confirmation.informativeText = "Set up Amplifier for this signed-in account. Your chats, settings and update preferences stay in place. If needed, Installer will allow this installation’s secure local connection for all users of this Mac."
-    confirmation.addButton(withTitle: "Continue setup"); confirmation.addButton(withTitle: "Cancel")
-    let channels = PackageChannelChoice(selected: requested)
-    confirmation.accessoryView = channels.view; application.activate(ignoringOtherApps: true)
-    guard PackageApplication.present(confirmation, cancelButton: 1) == .alertFirstButtonReturn else {
-        guard try PackageAccount.current() == account else {
-            throw PackageFailure.refused("The signed-in account changed before setup began.")
-        }
-        try PackageProcess.send(UserInstallReport.cancellation(account: account), to: .standardOutput)
-        throw PackageFailure.cancelled
-    }
-    let channel = channels.selected
     guard try PackageAccount.current() == account, let resources = Bundle.main.resourceURL else {
         throw PackageFailure.refused("The signed-in account changed before setup began.")
     }
-    let report = try PackageApplication.perform {
-        let report = try OnlineBootstrap.install(resources: resources, channel: channel, account: account)
+    let report = try PackageApplication.perform(account: account) { decide in
+        let report = try OnlineBootstrap.install(resources: resources, channel: requested, account: account, decide: decide)
         try PackageProcess.send(report, to: .standardOutput)
+        // The privileged owner deliberately sends no trust reply on cancellation.
+        // End this child with the canonical non-success exit before reading it.
+        if report.cancelled == true { throw PackageFailure.cancelled }
         let reply = try JSONDecoder().decode(TrustReply.self, from: PackageProcess.readLine(.standardInput, maximum: 8192))
         guard reply.ok, report.ok else { throw PackageFailure.refused(reply.message) }
         guard try PackageAccount.current() == account else { throw PackageFailure.refused("The account changed. Open Amplifier normally in the intended account.") }
