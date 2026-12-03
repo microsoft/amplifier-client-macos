@@ -90,6 +90,39 @@ public enum HostSetupRunner {
             return after
         }
     }
+    /// A closed continuation through the exact installed owner. Native code
+    /// carries no control token and never calls Reach or asks for OS grants.
+    public static func computerSetup(_ handoff: InstalledAppHandoff,
+                                     mode: InstalledComputerSetup.Mode) throws -> InstalledComputerSetupResult {
+        try computerSetup(handoff, mode: mode, observe: observeInstalled,
+            execute: { try run($0, $1, directory: $2, timeout: $3) })
+    }
+    static func computerSetup(_ handoff: InstalledAppHandoff, mode: InstalledComputerSetup.Mode,
+        observe: (URL) throws -> InstalledHostSnapshot,
+        execute: (URL, [String], URL, Double) throws -> (Int32, Data)) throws -> InstalledComputerSetupResult {
+        guard let setup = handoff.computerSetup else { throw HostSetupError.invalidPackage }
+        let installation = handoff.installation, root = URL(fileURLWithPath: installation.root, isDirectory: true)
+        let request = try setup.request(installation: installation, mode: mode)
+        let launcher = try installedLauncher(root), before = try observe(root)
+        guard before.installation == installation, before.registered, before.ready else {
+            throw HostSetupError.incomplete("Open Amplifier normally before checking this Mac’s browser and app access. No access request was repeated.")
+        }
+        return try installedCall(root: root) { stage in
+            let file = stage.appendingPathComponent("computer-setup.json")
+            try privateWrite(request, to: file)
+            let (code, data) = try execute(launcher, ["--consumer-computer-setup", file.path], stage,
+                                          mode == .connect ? 45 : 30)
+            guard code == 0 else {
+                throw HostSetupError.incomplete("Browser and app access has no confirmed result. Open Amplifier again to check the original request; it will not be repeated automatically.")
+            }
+            let result = try InstalledComputerSetupResult(data: data, installation: installation, requestId: setup.requestId)
+            let after = try observe(root)
+            guard after.installation == installation, after.registered, after.ready else {
+                throw CompanionError.changedService
+            }
+            return result
+        }
+    }
     private static func installedCall<T>(root: URL, operation: (URL) throws -> T) throws -> T {
         let files = FileManager.default
         let stage = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Amplifier-Service-" + UUID().uuidString)

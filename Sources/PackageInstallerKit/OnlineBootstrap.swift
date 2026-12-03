@@ -13,9 +13,15 @@ public struct UserInstallReport: Codable, Sendable {
     public let trust: PublicTrustRequest?
     public let launcher: String?
     public var installation: ManagedLocalInstallation? = nil
+    public var setupKind: String? = nil
+    public var setupOperation: HostSetupOperation? = nil
     public var stopped = false
     public var cancelled: Bool? = nil
     public var canOpen: Bool { cancelled != true && ok && installation != nil && (ready || stopped) }
+    public var canOfferComputerSetup: Bool {
+        canOpen && setupKind == "fresh" && setupOperation?.valid == true && setupOperation?.id.utf8.count == 32 &&
+            setupOperation?.root == installation?.root
+    }
 
     public static func cancellation(account: IntendedAccount) -> UserInstallReport {
         var result = UserInstallReport(schemaVersion: 1, account: account, ok: false, ready: false,
@@ -31,9 +37,24 @@ public struct UserInstallReport: Codable, Sendable {
             throw PackageFailure.refused("Setup returned a result for another account. No trust change was made.")
         }
         if cancelled == true {
-            guard !ok, !ready, !stopped, trust == nil, launcher == nil, installation == nil else {
+            guard !ok, !ready, !stopped, trust == nil, launcher == nil, installation == nil,
+                  setupKind == nil, setupOperation == nil else {
                 throw PackageFailure.refused("Setup returned an invalid cancellation result. No trust change was made.")
             }
+        }
+        if let setupKind {
+            guard ["fresh", "script", "consumer"].contains(setupKind), ok, installation != nil else {
+                throw PackageFailure.refused("Setup returned an invalid installation identity. No computer access was requested.")
+            }
+        }
+        if let setupOperation {
+            guard ok, setupOperation.valid, setupOperation.id.utf8.count == 32,
+                  setupOperation.root == installation?.root else {
+                throw PackageFailure.refused("Setup returned an operation for another installation. No computer access was requested.")
+            }
+        }
+        if setupKind == "fresh", setupOperation == nil {
+            throw PackageFailure.refused("Setup did not confirm its original installation operation. No computer access was requested.")
         }
     }
 }
@@ -306,8 +327,11 @@ public enum OnlineBootstrap {
             throw DER.invalid
         }
         report.installation = try ManagedLocalInstallation(root: root, home: home.path, origin: origin)
+        report.setupKind = installed.kind?.rawValue
+        report.setupOperation = installed.operation
         report.stopped = installed.status == "installed" && installed.service?.requested == false &&
             installed.service?.registered == true && installed.service?.ready == false
+        try report.validate(for: account)
         return report
     }
     private static func browserReport(_ installed: HostSetupResult, account: IntendedAccount,
