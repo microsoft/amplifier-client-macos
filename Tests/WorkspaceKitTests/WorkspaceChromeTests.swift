@@ -200,7 +200,7 @@ import ClientCore
         defer { try? FileManager.default.removeItem(at: folder) }
         defer { web.navigationDelegate = page }
         _ = try await web.evaluateJavaScript("document.querySelector('textarea').value = 'preserve this draft'")
-        func save(to target: URL, delay: UInt64 = 1_500_000_000,
+        func save(to target: URL, brokenResponse: Bool = false, delay: UInt64 = 1_500_000_000,
                   afterDestination: (() -> Void)? = nil) async throws -> WorkspaceDownloadProbe {
             let finished = expectation(description: "WebKit settled the canvas download")
             let observer = WorkspaceDownloadProbe(page: page, target: target, finished: finished,
@@ -209,28 +209,34 @@ import ClientCore
             _ = try await web.evaluateJavaScript("""
             window.downloadURLRevoked = false;
             setTimeout(async () => {
+              const link = document.createElement('a');
+              link.download = 'résumé — canvas.md';
+              if (\(brokenResponse ? "true" : "false")) {
+                link.href = '/broken-download'; link.click(); return;
+              }
               // Match canvas: an awaited fetch/blob before clicking an unattached
               // download link. The test bytes and origin contain no credentials.
               const response = await fetch('/canvas');
               const blob = new Blob([await response.text()], {type:'text/markdown;charset=utf-8'});
               const url = URL.createObjectURL(blob);
-              const link = document.createElement('a');
-              link.href = url; link.download = 'résumé — canvas.md'; link.click();
+              link.href = url; link.click();
               setTimeout(() => { URL.revokeObjectURL(url); window.downloadURLRevoked = true; }, 1000);
             }, 0);
             """)
             await fulfillment(of: [finished], timeout: 15)
             return observer
         }
-        let unavailable = folder.appendingPathComponent("absent-parent/canvas.md")
-        let failed = try await save(to: unavailable, delay: 0)
+        // A valid save destination plus a truncated HTTP body exercises an
+        // actual WebKit failure. A nonexistent parent is not a Save-panel choice
+        // and WebKit does not promise a terminal callback for that invalid input.
+        let failed = try await save(to: folder.appendingPathComponent("failed-one.md"), brokenResponse: true, delay: 0)
         XCTAssertNotNil(failed.error)
         XCTAssertEqual(page.status, "The download didn't finish. Try again from the page when you're ready.")
         let laterStatus = "This window stopped responding. Reload when you're ready; check your chat before sending again."
         let lateSuccess = try await save(to: folder.appendingPathComponent("first.md")) { page.message(laterStatus) }
         XCTAssertNil(lateSuccess.error)
         XCTAssertEqual(page.status, laterStatus, "A later unrelated outcome must survive an earlier download's success")
-        let failedAgain = try await save(to: unavailable, delay: 0)
+        let failedAgain = try await save(to: folder.appendingPathComponent("failed-two.md"), brokenResponse: true, delay: 0)
         XCTAssertNotNil(failedAgain.error)
         let target = folder.appendingPathComponent("résumé — canvas.md")
         let observer = try await save(to: target)
@@ -353,8 +359,12 @@ private final class PresentationServer {
                 let request = String(data: data ?? Data(), encoding: .utf8) ?? ""
                 let frame = request.hasPrefix("GET /frame ")
                 let canvas = request.hasPrefix("GET /canvas ")
+                let broken = request.hasPrefix("GET /broken-download ")
                 let body = Data((canvas ? "# Synthetic canvas\nSaved with WebKit.\n" : (frame ? "<!doctype html><p>Frame</p>" : "<!doctype html><style>body{margin:0}</style><textarea></textarea><iframe src='/frame'></iframe>")).utf8)
-                var reply = Data("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+                let type = broken ? "application/octet-stream" : "text/html; charset=utf-8"
+                let attachment = broken ? "Content-Disposition: attachment; filename=failed.md\r\n" : ""
+                let length = body.count + (broken ? 128 : 0)
+                var reply = Data("HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n\(attachment)Content-Length: \(length)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
                 reply.append(body)
                 connection.send(content: reply, completion: .contentProcessed { _ in connection.cancel() })
             }
