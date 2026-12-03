@@ -52,11 +52,11 @@ MainActor.assumeIsolated {
     precondition(launchNotifications == 1,
                  "Another package alert must reuse the completed application launch")
 
-    func decision(defaultButton: Int, finalKey: UInt16, expected: NSApplication.ModalResponse) {
+    @MainActor func decision(defaultButton: Int, finalKey: UInt16, expected: NSApplication.ModalResponse) {
         let alert = NSAlert(); alert.messageText = "Owned installer decision check"
         alert.addButton(withTitle: "Open Amplifier"); alert.addButton(withTitle: "Done")
         var ticks = 0
-        func key(_ code: UInt16, repeated: Bool) -> NSEvent {
+        @MainActor func key(_ code: UInt16, repeated: Bool) -> NSEvent {
             let text = code == 53 ? "\u{1b}" : "\r"
             return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                 windowNumber: alert.window.windowNumber, context: nil, characters: text,
