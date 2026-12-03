@@ -8,6 +8,9 @@ No account password, authorization policy or browser credential is changed.
 Machine-trust removal requires separate administrator consent and is not part
 of this hosted trial. Its exact rule remains for the disposable guest lifecycle;
 the result records that removal and guest disposal were not observed.
+The separately selected signed desktop app is only launched and observed in
+the same disposable account. This is not an in-app update, authenticated native
+chat, workspace-layout or Save-panel qualification. No desktop app is rebuilt.
 """
 import argparse
 import datetime
@@ -16,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import pwd
 import re
 import stat
@@ -24,6 +28,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zipfile
 
 import qualify_host_setup_ui as common
 
@@ -32,6 +37,16 @@ BUNDLE = 'com.microsoft.amplifier.online-installer'
 INSTALLED = Path('/Library/Application Support/Amplifier Installer')
 EXECUTABLE = INSTALLED / 'Amplifier Installer.app/Contents/MacOS/AmplifierPackageInstaller'
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+DESKTOP_BUNDLE = 'com.microsoft.amplifier.macos'
+INSTALLED_DESKTOP = Path('/Applications/Amplifier.app')
+DESKTOP_JXA = r'''
+function run(args) {
+  const matches = Application('System Events').applicationProcesses.whose({bundleIdentifier: args[0]})();
+  const owned = matches.filter(app => String(app.unixId()) === args[1]);
+  if (owned.length !== 1) return JSON.stringify({present:false, windowCount:0});
+  return JSON.stringify({present:true, windowCount:owned[0].windows().length});
+}
+'''
 
 
 class Refusal(ValueError):
@@ -41,6 +56,55 @@ class Refusal(ValueError):
 def require(value, message):
     if not value:
         raise Refusal(message)
+
+
+def os_version(value):
+    require(isinstance(value, str) and re.fullmatch(r'\d+\.\d+(?:\.\d+)?', value),
+            'The Mac system version is unavailable')
+    return tuple(int(part) for part in value.split('.')) + (0,) * (3 - len(value.split('.')))
+
+
+def intel_host(system, machine, version):
+    require(system == 'darwin' and machine == 'x86_64' and os_version(version) >= (26, 0, 0),
+            'Use the disposable macOS 26 Intel runner for the current signed applications')
+
+
+def desktop_selection(text):
+    require(isinstance(text, str) and len(text) <= 1024, 'Use a bounded original desktop selection')
+    value = json.loads(text)
+    require(isinstance(value, dict) and set(value) ==
+            {'runId', 'attempt', 'artifactId', 'source', 'version', 'build', 'sha256'}
+            and all(type(value[key]) is int and value[key] > 0
+                    for key in ('runId', 'attempt', 'artifactId', 'build'))
+            and re.fullmatch(r'[a-f0-9]{40}', str(value['source']))
+            and re.fullmatch(r'\d+\.\d+\.\d+', str(value['version']))
+            and re.fullmatch(r'[a-f0-9]{64}', str(value['sha256'])),
+            'Select one exact signed desktop source, original attempt and archive')
+    return value
+
+
+def check_desktop(folder, proof, selected, system_version):
+    """Use the release owner's validator, then bind the archived app identity."""
+    require(proof.get('artifactId') == selected['artifactId'] and proof.get('source') == selected['source'],
+            'The original signed desktop artifact changed')
+    publisher = common.module(Path(__file__).with_name('publish-public.py'))
+    build = publisher.validate(folder, 'v' + selected['version'], selected['source'])
+    metadata = json.loads((folder / 'BUILD-INFO.json').read_bytes())
+    archive = folder / publisher.ARCHIVE
+    require(build == selected['build'] and metadata.get('architectures') == ['arm64', 'x86_64']
+            and common.sha(archive) == selected['sha256'], 'The selected signed desktop bytes changed')
+    with zipfile.ZipFile(archive) as package:
+        info = plistlib.loads(package.read('Amplifier.app/Contents/Info.plist'))
+        inner = json.loads(package.read('Amplifier.app/Contents/Resources/BUILD-INFO.json'))
+    require(info.get('CFBundleIdentifier') == DESKTOP_BUNDLE
+            and info.get('CFBundleExecutable') == 'Amplifier'
+            and info.get('CFBundleShortVersionString') == selected['version']
+            and str(info.get('CFBundleVersion')) == str(selected['build'])
+            and all(inner.get(key) == metadata.get(key) for key in
+                    ('sourceRevision', 'version', 'build', 'architectures', 'bundleIdentifier', 'updateFeed'))
+            and os_version(info.get('LSMinimumSystemVersion')) <= os_version(system_version),
+            'The retained desktop app is not compatible with this exact selection and system')
+    return archive
 
 
 def check_candidate(folder, proof, args):
@@ -101,6 +165,7 @@ class Journey:
         console_uid = Path('/dev/console').stat().st_uid if sys.platform == 'darwin' else 0
         common.hosted_guard(os.environ, sys.platform, os.getuid(), Path.home(),
                             pwd.getpwuid(os.getuid()).pw_dir, console_uid)
+        intel_host(sys.platform, platform.machine(), platform.mac_ver()[0])
         require(pwd.getpwuid(os.getuid()).pw_name == 'runner' and os.getuid() == 501
                 and Path.home() == Path('/Users/runner'), 'Use the original disposable hosted runner account')
         self.args = args
@@ -114,6 +179,8 @@ class Journey:
         self.connection = self.private / 'connection.json'
         self.root = Path.home() / 'Library/Application Support/Amplifier'
         self.installer = None
+        self.desktop = None
+        self.desktop_app = None
         self.installation_started = False
         self.initialized = False
         self.registration_sha256 = None
@@ -121,6 +188,7 @@ class Journey:
         self.report = {'schemaVersion': 1, 'ok': False, 'target': args.target,
             'physicalHardware': False, 'adminApproval': 'hosted preauthorized sudo',
             'administratorPasswordUITested': False, 'browserAuthenticated': False,
+            'desktopScope': 'Exact signed app execution/window observation only; not an update, native sign-in, chat or Save check',
             'startedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
     def run(self, command, *, input=None, timeout=60, check=True):
@@ -146,6 +214,64 @@ class Journey:
         require(not check or result.returncode == 0,
                 f'{self.phase} command did not complete (exit {result.returncode})')
         return result
+
+    def prepare_desktop(self, handoff):
+        selected = desktop_selection(self.args.desktop_original)
+        folder = self.output / 'desktop-original'
+        proof = handoff.Github().artifact(REPOSITORY,
+            {'runId': str(selected['runId']), 'attempt': selected['attempt'], 'source': selected['source']},
+            workflows=['release.yml'], name='Amplifier-macOS-signed', destination=folder)
+        archive = check_desktop(folder, proof, selected, platform.mac_ver()[0])
+        # ditto preserves the signed app's framework symlinks. Only the exact
+        # trusted producer archive above enters this new, private destination.
+        stage = self.private / 'desktop'; stage.mkdir(mode=0o700)
+        self.run(['/usr/bin/ditto', '-x', '-k', archive, stage], timeout=90)
+        self.desktop_app = stage / 'Amplifier.app'
+        for command in [['codesign', '--verify', '--deep', '--strict', self.desktop_app],
+                        ['xcrun', 'stapler', 'validate', self.desktop_app],
+                        ['spctl', '--assess', '--type', 'execute', '--verbose=2', self.desktop_app]]:
+            self.run(command, timeout=90)
+        executable = self.desktop_app / 'Contents/MacOS/Amplifier'
+        require(set(self.run(['lipo', '-archs', executable]).stdout.split()) == {'arm64', 'x86_64'},
+                'The signed desktop executable lacks its original universal slices')
+        self.report['desktopOriginal'] = {**selected, 'proof': proof,
+            'signatureStapleGatekeeper': True, 'runnerArchitecture': platform.machine(),
+            'systemVersion': platform.mac_ver()[0], 'executableSHA256': common.sha(executable)}
+
+    def desktop_execution(self):
+        executable = self.desktop_app / 'Contents/MacOS/Amplifier'
+        # Start only these retained bytes, not the package's older app selected
+        # indirectly by bundle ID. No credential is supplied to this process.
+        environment = dict(os.environ)
+        for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'CONSUMER_QUALIFICATION_OPENAI_API_KEY'):
+            environment.pop(key, None)
+        self.desktop = subprocess.Popen([str(executable)], env=environment,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            require(self.desktop.poll() is None, 'The retained desktop app exited before observation')
+            require(self.run(['/bin/ps', '-p', str(self.desktop.pid), '-o', 'comm=']).stdout.strip() == str(executable),
+                    'The owned desktop process identity changed')
+            observed = json.loads(self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
+                DESKTOP_BUNDLE, str(self.desktop.pid)], input=DESKTOP_JXA, timeout=10).stdout)
+            require(isinstance(observed, dict) and set(observed) == {'present', 'windowCount'}
+                    and type(observed['present']) is bool and type(observed['windowCount']) is int
+                    and 0 <= observed['windowCount'] <= 32, 'The native execution observation is invalid')
+            if observed['present'] and observed['windowCount'] > 0:
+                require(self.desktop.poll() is None, 'The retained desktop app exited during observation')
+                self.report['desktopExecution'] = {'processIdentityMatched': True,
+                    'windowCount': observed['windowCount'], 'architecture': 'x86_64',
+                    'authenticated': False, 'modelTestedInNativeWindow': False,
+                    'savePanelTested': False, 'inAppUpdateTested': False}
+                return
+            time.sleep(0.5)
+        raise TimeoutError('The retained desktop app did not expose a native window')
+
+    def stop_desktop(self):
+        if self.desktop is not None and self.desktop.poll() is None:
+            # This is owned fixture-process cleanup, not a normal Quit test.
+            self.desktop.terminate()
+            self.desktop.wait(timeout=15)
 
     def window(self, action='inspect', button='', pid=None, title=''):
         # Read only the one public native confirmation, never SecurityAgent.
@@ -240,9 +366,10 @@ class Journey:
         a = self.args
         common.hosted_guard(os.environ, sys.platform, os.getuid(), Path.home(),
                             pwd.getpwuid(os.getuid()).pw_dir, Path('/dev/console').stat().st_uid)
+        intel_host(sys.platform, platform.machine(), platform.mac_ver()[0])
         arch = {'arm64': 'aarch64', 'x86_64': 'x86_64'}.get(platform.machine())
         require(a.target == 'darwin-' + str(arch), 'This runner has the wrong architecture')
-        require(not any(os.path.lexists(p) for p in [self.root, INSTALLED,
+        require(not any(os.path.lexists(p) for p in [self.root, INSTALLED, INSTALLED_DESKTOP,
             Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist',
             Path.home() / '.amplifier-unified', Path.home() / '.amplifier']),
             'This runner already contains an installation; keep it unchanged')
@@ -258,6 +385,8 @@ class Journey:
             workflows=['online-installer-candidate.yml'], name='amplifier-online-installer-macos', destination=folder)
         metadata, package = check_candidate(folder, proof, a)
         self.report.update(original=proof, package=metadata['asset'], nativeSource=a.native_source)
+        self.phase = 'retained-desktop-verification'
+        self.prepare_desktop(handoff)
         self.phase = 'native-package-verification'
         for command in [['pkgutil', '--check-signature', package], ['xcrun', 'stapler', 'validate', package],
                         ['spctl', '--assess', '--type', 'install', '--verbose=2', package]]:
@@ -300,6 +429,8 @@ class Journey:
         model = self.state('initialize', connectionFile=str(self.connection), nonce=nonce)
         self.report['model'] = common.check_model(model, nonce)
         cleanup_private(self.output)
+        self.phase = 'retained-desktop-execution'
+        self.desktop_execution()
         self.phase = 'clean-browser-signin'
         network = json.loads(common.owned_file(self.root / 'app/config/consumer-network.json'))
         port = network.get('port'); require(type(port) is int and 1 <= port <= 65535, 'Invalid installed port')
@@ -318,6 +449,7 @@ class Journey:
         live = self.installer is not None and self.installer.poll() is None
         cleanup['installerStillRunning'] = live
         try:
+            self.stop_desktop()
             if not live and self.initialized:
                 cleanup['model'] = self.state('cleanup')
             if self.installation_started and not live and (self.root / 'consumer-installation.json').is_file():
@@ -335,6 +467,9 @@ class Journey:
         except Exception as error:
             cleanup['errorType'] = type(error).__name__
         finally:
+            cleanup['desktopMainProcessExited'] = self.desktop is None or self.desktop.poll() is not None
+            cleanup['desktopMainProcessExitCode'] = None if self.desktop is None else self.desktop.poll()
+            cleanup['desktopCleanup'] = 'Owned main process termination; app files, profiles and helper disposal assigned to hosted job lifecycle, not observed'
             try:
                 cleanup_private(self.output)
             except Exception as error:
@@ -342,7 +477,7 @@ class Journey:
             cleanup['privateConnectionRemoved'] = not self.connection.exists()
         self.report['cleanup'] = cleanup
         self.report['ok'] = (self.report['ok'] and not live and cleanup['privateConnectionRemoved']
-                             and cleanup['serviceRemoved'])
+                             and cleanup['serviceRemoved'] and cleanup['desktopMainProcessExited'])
         self.report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         (self.output / 'result.json').write_text(json.dumps(self.report, indent=2) + '\n')
 
@@ -358,7 +493,7 @@ def main():
     for name in ('candidate-run', 'candidate-attempt', 'artifact'):
         parser.add_argument('--' + name, type=int, required=True)
     for name in ('native-source', 'bootstrap-source', 'bootstrap-sha256', 'qualification-source',
-                 'expected-version', 'expected-source', 'target'):
+                 'expected-version', 'expected-source', 'target', 'desktop-original'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--state-owner', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)

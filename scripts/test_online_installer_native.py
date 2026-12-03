@@ -1,9 +1,11 @@
 import copy
+import base64
 from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -12,6 +14,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import qualify_online_installer as fixture
 
@@ -138,6 +141,212 @@ class OriginalPackageTests(unittest.TestCase):
             fixture.check_candidate(self.root, self.proof, self.args)
 
 
+class RetainedDesktopTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.selection = {'runId': 123, 'attempt': 1, 'artifactId': 456,
+            'source': 'a' * 40, 'version': '0.1.17', 'build': 18, 'sha256': 'b' * 64}
+        self.proof = {'artifactId': 456, 'source': 'a' * 40}
+        self.metadata = {'product': 'Amplifier for Mac', 'bundleIdentifier': fixture.DESKTOP_BUNDLE,
+            'version': '0.1.17', 'build': '18', 'sourceRevision': 'a' * 40,
+            'architectures': ['arm64', 'x86_64'], 'notarizationRequired': True,
+            'diskImageNotarizationRequired': True,
+            'updateFeed': 'https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml'}
+        self.plist = {'CFBundleIdentifier': fixture.DESKTOP_BUNDLE, 'CFBundleExecutable': 'Amplifier',
+            'CFBundleShortVersionString': '0.1.17', 'CFBundleVersion': '18', 'LSMinimumSystemVersion': '26.0'}
+        self.write_original()
+
+    def write_original(self, *, inner=None):
+        (self.root / 'BUILD-INFO.json').write_text(json.dumps(self.metadata))
+        archive = self.root / 'Amplifier-macOS.zip'
+        with zipfile.ZipFile(archive, 'w') as output:
+            output.writestr('Amplifier.app/Contents/Info.plist', plistlib.dumps(self.plist))
+            output.writestr('Amplifier.app/Contents/Resources/BUILD-INFO.json',
+                            json.dumps(self.metadata if inner is None else inner))
+        (self.root / 'Amplifier-macOS.dmg').write_bytes(b'synthetic signed original disk image')
+        self.selection['sha256'] = fixture.common.sha(archive)
+        (self.root / 'SHA256SUMS').write_text(''.join(
+            fixture.common.sha(self.root / name) + '  ' + name + '\n'
+            for name in ('Amplifier-macOS.zip', 'Amplifier-macOS.dmg')))
+        signature = base64.b64encode(b'x' * 64).decode()
+        (self.root / 'appcast.xml').write_text(f'''<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>
+<sparkle:version>18</sparkle:version><enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.17/Amplifier-macOS.zip"
+length="{archive.stat().st_size}" sparkle:edSignature="{signature}"/></item></channel></rss>''')
+
+    def test_reuses_real_release_validator_and_binds_archived_app(self):
+        self.assertEqual(fixture.check_desktop(self.root, self.proof, self.selection, '26.2'),
+                         self.root / 'Amplifier-macOS.zip')
+        # A sidecar passed to the fixture must still pass the canonical publisher.
+        (self.root / 'Amplifier-macOS.dmg').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            fixture.check_desktop(self.root, self.proof, self.selection, '26.2')
+
+    def test_refuses_original_source_artifact_build_and_archive_substitution(self):
+        for changed in [dict(self.proof, artifactId=457), dict(self.proof, source='c' * 40)]:
+            with self.subTest(proof=changed), self.assertRaises(ValueError):
+                fixture.check_desktop(self.root, changed, self.selection, '26.0')
+        for key, value in [('build', 19), ('sha256', 'c' * 64), ('source', 'c' * 40), ('version', '0.1.18')]:
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                fixture.check_desktop(self.root, self.proof, dict(self.selection, **{key: value}), '26.0')
+
+    def test_refuses_missing_slice_inner_identity_and_unsupported_os(self):
+        for key, value in [('CFBundleIdentifier', 'example.other'), ('CFBundleExecutable', 'Other'),
+                           ('CFBundleVersion', '19'), ('CFBundleShortVersionString', '0.1.18'),
+                           ('LSMinimumSystemVersion', '27.0')]:
+            original = dict(self.plist)
+            with self.subTest(field=key):
+                self.plist[key] = value; self.write_original()
+                with self.assertRaises(ValueError):
+                    fixture.check_desktop(self.root, self.proof, self.selection, '26.2')
+            self.plist = original
+        self.write_original(inner=dict(self.metadata, sourceRevision='d' * 40))
+        with self.assertRaises(ValueError):
+            fixture.check_desktop(self.root, self.proof, self.selection, '26.2')
+        self.metadata['architectures'] = ['arm64']; self.write_original()
+        with self.assertRaises(ValueError):
+            fixture.check_desktop(self.root, self.proof, self.selection, '26.2')
+
+    def test_closed_original_selection_and_intel_system_gate(self):
+        self.assertEqual(fixture.desktop_selection(json.dumps(self.selection)), self.selection)
+        cases = [[], {}, dict(self.selection, extra='ignored'), dict(self.selection, attempt=True),
+                 dict(self.selection, artifactId=0), dict(self.selection, source='main'),
+                 dict(self.selection, sha256='unbound')]
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                fixture.desktop_selection(json.dumps(value))
+        fixture.intel_host('darwin', 'x86_64', '26.2')
+        for args in [('darwin', 'arm64', '26.2'), ('linux', 'x86_64', '26.2'),
+                     ('darwin', 'x86_64', '15.7'), ('darwin', 'x86_64', '')]:
+            with self.subTest(args=args), self.assertRaises(ValueError): fixture.intel_host(*args)
+
+    def test_old_intel_system_refused_before_fixture_files(self):
+        with (patch.object(fixture.common, 'hosted_guard'), patch.object(fixture.sys, 'platform', 'darwin'),
+              patch.object(fixture.platform, 'machine', return_value='x86_64'),
+              patch.object(fixture.platform, 'mac_ver', return_value=('15.7', (), '')),
+              patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=os.getuid())),
+              patch.object(Path, 'mkdir') as mkdir):
+            with self.assertRaisesRegex(ValueError, 'macOS 26 Intel'): fixture.Journey(SimpleNamespace())
+            mkdir.assert_not_called()
+
+    def test_preparation_uses_original_reader_and_checks_signature_before_launch(self):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.args = SimpleNamespace(desktop_original=json.dumps(self.selection))
+        journey.output = self.root / 'output'; journey.output.mkdir()
+        journey.private = self.root / 'private'; journey.private.mkdir()
+        journey.report = {}; commands = []
+        acquire = unittest.mock.Mock(return_value=self.proof)
+        owner = SimpleNamespace(Github=lambda: SimpleNamespace(artifact=acquire))
+        def run(command, **kwargs):
+            commands.append(command)
+            if command[0] == '/usr/bin/ditto':
+                binary = Path(command[-1]) / 'Amplifier.app/Contents/MacOS/Amplifier'
+                binary.parent.mkdir(parents=True); binary.write_bytes(b'synthetic executable')
+            return SimpleNamespace(stdout='x86_64 arm64' if command[0] == 'lipo' else '', returncode=0)
+        with (patch.object(fixture, 'check_desktop', return_value=self.root / 'Amplifier-macOS.zip') as validate,
+              patch.object(fixture.platform, 'machine', return_value='x86_64'),
+              patch.object(fixture.platform, 'mac_ver', return_value=('26.2', (), '')),
+              patch.object(journey, 'run', side_effect=run), patch.object(fixture.subprocess, 'Popen') as launch):
+            journey.prepare_desktop(owner)
+        acquire.assert_called_once_with(fixture.REPOSITORY,
+            {'runId': '123', 'attempt': 1, 'source': 'a' * 40}, workflows=['release.yml'],
+            name='Amplifier-macOS-signed', destination=journey.output / 'desktop-original')
+        validate.assert_called_once()
+        self.assertEqual([command[0] for command in commands], ['/usr/bin/ditto', 'codesign', 'xcrun', 'spctl', 'lipo'])
+        self.assertTrue(journey.report['desktopOriginal']['signatureStapleGatekeeper'])
+        launch.assert_not_called()
+
+    def test_exact_desktop_process_runs_without_key_and_only_finite_observation_survives(self):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.desktop_app = self.root / 'Amplifier.app'; journey.report = {}
+        process = unittest.mock.Mock(pid=543, poll=lambda: None)
+        executable = journey.desktop_app / 'Contents/MacOS/Amplifier'
+        commands = []
+        def run(command, **kwargs):
+            commands.append(command)
+            if command[0] == '/bin/ps': return SimpleNamespace(stdout=str(executable) + '\n')
+            self.assertEqual(kwargs['input'], fixture.DESKTOP_JXA)
+            self.assertEqual(command[-2:], [fixture.DESKTOP_BUNDLE, '543'])
+            return SimpleNamespace(stdout='{"present":true,"windowCount":1}')
+        with (patch.object(fixture.subprocess, 'Popen', return_value=process) as launch,
+              patch.object(journey, 'run', side_effect=run),
+              patch.dict(os.environ, {'GH_TOKEN': 'private-gh', 'GITHUB_TOKEN': 'private-token',
+                                     'CONSUMER_QUALIFICATION_OPENAI_API_KEY': 'private-key'})):
+            journey.desktop_execution()
+        args, kwargs = launch.call_args
+        self.assertEqual(args, ([str(executable)],))
+        self.assertEqual(kwargs['stdout'], subprocess.DEVNULL)
+        self.assertEqual(kwargs['stderr'], subprocess.DEVNULL)
+        for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'CONSUMER_QUALIFICATION_OPENAI_API_KEY'):
+            self.assertNotIn(name, kwargs['env'])
+        self.assertEqual(journey.report['desktopExecution']['windowCount'], 1)
+        self.assertNotIn('543', json.dumps(journey.report))
+        self.assertFalse(journey.report['desktopExecution']['inAppUpdateTested'])
+        self.assertFalse(journey.report['desktopExecution']['savePanelTested'])
+
+    def test_actual_desktop_selector_ignores_other_process_and_never_reads_window_contents(self):
+        node = shutil.which('node'); self.assertIsNotNone(node)
+        script = r'''
+const chosen = process.argv[1];
+function Application() {return {applicationProcesses:{whose:match=>{
+  if (match.bundleIdentifier !== 'com.microsoft.amplifier.macos') throw Error('wrong bundle');
+  return ()=>[{unixId:()=>111,windows:()=>Array(7)}, {unixId:()=>222,windows:()=>Array(1)}];
+}}};}
+''' + fixture.DESKTOP_JXA + r'''
+console.log(run(['com.microsoft.amplifier.macos', chosen]));
+'''
+        for pid, expected in [('222', {'present': True, 'windowCount': 1}),
+                              ('333', {'present': False, 'windowCount': 0})]:
+            with self.subTest(pid=pid):
+                result = subprocess.run([node, '-e', script, pid],
+                    capture_output=True, text=True, check=True, timeout=10)
+                self.assertEqual(json.loads(result.stdout), expected)
+
+    def test_changed_process_cannot_receive_desktop_observation(self):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.desktop_app = self.root / 'Amplifier.app'; journey.report = {}
+        process = unittest.mock.Mock(pid=543, poll=lambda: None)
+        with (patch.object(fixture.subprocess, 'Popen', return_value=process),
+              patch.object(journey, 'run', return_value=SimpleNamespace(stdout='/another/app')) as run):
+            with self.assertRaisesRegex(ValueError, 'identity changed'): journey.desktop_execution()
+        run.assert_called_once(); self.assertEqual(journey.report, {})
+
+    def test_execution_timeout_retains_no_success_and_cleanup_never_relaunches(self):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.desktop_app = self.root / 'Amplifier.app'; journey.report = {}
+        process = unittest.mock.Mock(pid=543, poll=lambda: None)
+        with (patch.object(fixture.subprocess, 'Popen', return_value=process) as launch,
+              patch.object(fixture.time, 'monotonic', side_effect=[1, 32]),
+              patch.object(journey, 'run') as run):
+            with self.assertRaises(TimeoutError): journey.desktop_execution()
+            journey.stop_desktop()
+        launch.assert_called_once(); run.assert_not_called()
+        process.terminate.assert_called_once(); process.wait.assert_called_once_with(timeout=15)
+        self.assertEqual(journey.report, {})
+
+    def test_uncertain_desktop_exit_keeps_cleanup_failed_and_model_evidence(self):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.output = self.root / 'result'; journey.output.mkdir()
+        journey.connection = self.root / 'absent-connection.json'
+        journey.installer = SimpleNamespace(poll=lambda: 0)
+        journey.desktop = unittest.mock.Mock(poll=lambda: None)
+        journey.desktop.wait.side_effect = subprocess.TimeoutExpired('owned-app', 15)
+        journey.initialized = True; journey.installation_started = True
+        journey.report = {'ok': True, 'model': {'terminal': 'completed'}}
+        with (patch.dict(os.environ, {'RUNNER_TEMP': str(self.root)}),
+              patch.object(journey, 'state') as state, patch.object(journey, 'run') as run):
+            journey.finish()
+        self.assertFalse(journey.report['ok'])
+        self.assertEqual(journey.report['model'], {'terminal': 'completed'})
+        self.assertEqual(journey.report['cleanup']['errorType'], 'TimeoutExpired')
+        self.assertFalse(journey.report['cleanup']['desktopMainProcessExited'])
+        self.assertIsNone(journey.report['cleanup']['desktopMainProcessExitCode'])
+        self.assertFalse(journey.report['cleanup']['serviceRemoved'])
+        self.assertTrue(journey.report['cleanup']['privateConnectionRemoved'])
+        state.assert_not_called(); run.assert_not_called()
+        journey.desktop.terminate.assert_called_once()
+
+
 class JourneyBoundaryTests(unittest.TestCase):
     def test_model_proof_precedes_browser_and_cleanup_survives_either_failure(self):
         for outcome in ('success', 'browser-timeout', 'model-error'):
@@ -159,6 +368,7 @@ class JourneyBoundaryTests(unittest.TestCase):
                 journey.args = args; journey.root = root; journey.private = private; journey.output = output
                 journey.connection = private / 'connection.json'; journey.report = {'ok': False}
                 journey.installer = None; journey.initialized = False; journey.installation_started = False
+                journey.desktop = None
                 journey.registration_sha256 = None; journey.phase = 'preflight'
                 events = []
                 def write(path, value):
@@ -199,6 +409,10 @@ class JourneyBoundaryTests(unittest.TestCase):
                     if outcome == 'browser-timeout':
                         raise subprocess.TimeoutExpired('synthetic-browser', 60)
                     return '<form action="/login"><input name="username"><input name="password"></form>'
+                def desktop():
+                    events.append('desktop')
+                    self.assertEqual(journey.report['model']['terminal'], 'completed')
+                    self.assertFalse(journey.connection.exists())
                 def run(command, **kwargs):
                     if command == [root / 'bin/amplifier-unified', 'service', 'uninstall']:
                         events.append('uninstall'); registration.unlink()
@@ -213,12 +427,15 @@ class JourneyBoundaryTests(unittest.TestCase):
                 patches = (patch.object(Path, 'home', return_value=home), patch.object(Path, 'stat', stat),
                       patch.object(fixture, 'CHROME', chrome), patch.object(fixture, 'INSTALLED', base / 'installer'),
                       patch.object(fixture.platform, 'machine', return_value='x86_64'),
+                      patch.object(fixture, 'intel_host'),
                       patch.object(fixture.common, 'hosted_guard'), patch.object(fixture.common, 'preflight_state_owner'),
                       patch.object(fixture.common, 'module', return_value=package),
                       patch.object(fixture, 'check_candidate', return_value=({'asset': {}}, base / 'candidate.pkg')),
                       patch.object(fixture.subprocess, 'Popen', side_effect=install),
                       patch.object(journey, 'run', side_effect=run), patch.object(journey, 'state', side_effect=state),
                       patch.object(journey, 'trust_receipt', side_effect=trust),
+                      patch.object(journey, 'prepare_desktop'),
+                      patch.object(journey, 'desktop_execution', side_effect=desktop),
                       patch.object(journey, 'browser', side_effect=browser), patch.object(journey, 'window'),
                       patch.object(journey, 'wait_button', return_value={'pid': 123}),
                       patch.dict(os.environ, {'RUNNER_TEMP': temporary}))
@@ -236,7 +453,7 @@ class JourneyBoundaryTests(unittest.TestCase):
                     self.assertEqual(journey.report['ok'], outcome == 'success')
                     journey.finish()
                 self.assertEqual(events, ['observe', 'trust', 'initialize'] +
-                    ([] if outcome == 'model-error' else ['browser']) + ['cleanup', 'uninstall'])
+                    ([] if outcome == 'model-error' else ['desktop', 'browser']) + ['cleanup', 'uninstall'])
                 self.assertEqual('model' in journey.report, outcome != 'model-error')
                 self.assertEqual(journey.report['ok'], outcome == 'success')
                 self.assertTrue(journey.report['cleanup']['privateConnectionRemoved'])
@@ -434,6 +651,7 @@ assert Path({str(ready)!r}).exists()
             journey.connection = Path(temporary) / 'connection.json'
             journey.root = Path(temporary) / 'install'
             journey.installer = SimpleNamespace(poll=lambda: None)
+            journey.desktop = None
             journey.initialized = True; journey.installation_started = True
             journey.report = {'ok': False}
             with (patch.object(journey, 'state') as state, patch.object(journey, 'run') as run,
@@ -458,6 +676,7 @@ assert Path({str(ready)!r}).exists()
             journey.private = home; journey.connection = home / 'absent-connection.json'
             journey.root = root; journey.args = args; journey.initialized = True
             journey.installer = SimpleNamespace(poll=lambda: 0); journey.installation_started = True
+            journey.desktop = None
             journey.registration_sha256 = hashlib.sha256(registration.read_bytes()).hexdigest()
             journey.report = {'ok': True}
             def uninstall(command, **kwargs):
