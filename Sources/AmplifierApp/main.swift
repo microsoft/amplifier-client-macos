@@ -942,12 +942,16 @@ enum Keychain {
             // Current readiness may be true while the original request remains
             // unknown. Keep its correlation without resurfacing an old error.
             if sentConnect && !result.ready {
-                showComputerSetupNotice(result.message)
+                if result.status == .unknown { showUnconfirmedComputerSetup() }
+                else { showComputerSetupNotice(result.message) }
             }
         } catch {
             guard newChoice, registryReady, !quitting, registry.services.contains(service) else { return }
-            showComputerSetupNotice("Browser and app access has no confirmed result. You can check it in Computers. Amplifier is ready to use; the access request will not be repeated automatically.")
+            showUnconfirmedComputerSetup()
         }
+    }
+    private func showUnconfirmedComputerSetup() {
+        showComputerSetupNotice("Browser and app access has no confirmed result. Open Amplifier again to check the original request. You can keep using Amplifier; the access request will not be repeated automatically.")
     }
     private func showComputerSetupNotice(_ message: String) {
         let alert = NSAlert(); alert.messageText = "Finish connecting this Mac"

@@ -113,7 +113,7 @@ public enum HostSetupRunner {
             let (code, data) = try execute(launcher, ["--consumer-computer-setup", file.path], stage,
                                           mode == .connect ? 45 : 30)
             guard code == 0 else {
-                throw HostSetupError.incomplete("Browser and app access has no confirmed result. Check it in Computers; the request will not be repeated automatically.")
+                throw HostSetupError.incomplete("Browser and app access has no confirmed result. Open Amplifier again to check the original request; it will not be repeated automatically.")
             }
             let result = try InstalledComputerSetupResult(data: data, installation: installation, requestId: setup.requestId)
             let after = try observe(root)
