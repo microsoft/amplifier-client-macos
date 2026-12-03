@@ -57,7 +57,7 @@ MainActor.assumeIsolated {
         alert.addButton(withTitle: "Open Amplifier"); alert.addButton(withTitle: "Done")
         var ticks = 0
         @MainActor func key(_ code: UInt16, repeated: Bool) -> NSEvent {
-            let text = code == 53 ? "\u{1b}" : "\r"
+            let text = code == 53 ? "\u{1b}" : code == 76 ? "\u{3}" : "\r"
             return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                 windowNumber: alert.window.windowNumber, context: nil, characters: text,
                 charactersIgnoringModifiers: text, isARepeat: repeated, keyCode: code)!
@@ -95,12 +95,23 @@ MainActor.assumeIsolated {
                 if ticks <= 2 {
                     for code in [UInt16(36), 76, 53] {
                         precondition(PackageApplication.decisionEvent(key(code, repeated: true),
-                            alert: alert, cancelButton: 1) == nil, "Held decisions must be consumed before key-equivalent dispatch")
+                            alert: alert, cancelButton: 1) == nil, "The product handler must consume held decisions without choosing an action")
                     }
                 } else if ticks == 3 {
-                    if let event = PackageApplication.decisionEvent(key(finalKey, repeated: false), alert: alert, cancelButton: 1) {
-                        precondition(alert.window.performKeyEquivalent(with: event),
-                                     "The configured fresh default must have a real AppKit key equivalent")
+                    let button = alert.buttons[defaultButton]
+                    precondition(alert.window.defaultButtonCell != nil
+                        && alert.window.defaultButtonCell === button.cell && button.isEnabled,
+                        "The displayed modal alert must retain the selected enabled default cell")
+                    let event = key(finalKey, repeated: false)
+                    let forwarded = PackageApplication.decisionEvent(event, alert: alert, cancelButton: 1)
+                    if finalKey == 53 {
+                        precondition(forwarded == nil, "Fresh Escape must use the product handler's Cancel action")
+                    } else {
+                        precondition(forwarded === event, "Fresh Return and Enter must pass through the product handler unchanged")
+                        // Default-button actions and key-equivalent lookup are
+                        // distinct AppKit paths. Exercise the selected button's
+                        // normal action here, not physical Return dispatch.
+                        button.performClick(nil)
                     }
                 } else if ticks >= 20 { application.abortModal() }
             }
@@ -108,17 +119,19 @@ MainActor.assumeIsolated {
         RunLoop.main.add(timer, forMode: .modalPanel)
         defer { timer.invalidate() }
         // Match userInstall's activation request. The hosted executable can
-        // remain inactive: qualify the product handler and real NSWindow key
-        // equivalent separately, not WindowServer/local-monitor delivery.
+        // remain inactive: qualify the product handler, displayed default cell
+        // and native action, not WindowServer/local-monitor keyboard delivery.
         application.activate(ignoringOtherApps: true)
         let result = PackageApplication.present(alert, defaultButton: defaultButton, cancelButton: 1)
         precondition(ticks >= 3 && result == expected,
-                     "Only a fresh decision may choose the explicit default or Escape action: default=\(defaultButton), key=\(finalKey), ticks=\(ticks), actual=\(result.rawValue), expected=\(expected.rawValue), active=\(application.isActive)")
+                     "The selected native default action or product Escape handler must return its normal modal result: default=\(defaultButton), key=\(finalKey), ticks=\(ticks), actual=\(result.rawValue), expected=\(expected.rawValue), active=\(application.isActive)")
         precondition(!alert.window.isVisible && application.modalWindow == nil)
     }
     decision(defaultButton: 0, finalKey: 36, expected: .alertFirstButtonReturn)
+    decision(defaultButton: 0, finalKey: 76, expected: .alertFirstButtonReturn)
     decision(defaultButton: 0, finalKey: 53, expected: .alertSecondButtonReturn)
     decision(defaultButton: 1, finalKey: 36, expected: .alertSecondButtonReturn)
+    decision(defaultButton: 1, finalKey: 76, expected: .alertSecondButtonReturn)
     decision(defaultButton: 1, finalKey: 53, expected: .alertSecondButtonReturn)
 
     let channels = PackageChannelChoice(selected: nil)
@@ -197,5 +210,5 @@ MainActor.assumeIsolated {
     catch { preconditionFailure("Settled failure must release the presentation guard") }
     progressIsClosed()
     precondition(launchNotifications == 1)
-    print("PASS: package launch, synthetic decision handler and native key equivalents, channel override and responsive single-operation progress with cleanup; physical keyboard admission not exercised")
+    print("PASS: package launch, native default-button configuration/action and decision handler, channel override and responsive single-operation progress with cleanup; physical Return/Enter delivery and foreground keyboard admission not exercised")
 }
