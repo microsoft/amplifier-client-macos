@@ -1,45 +1,45 @@
 name: Qualify original online Mac package on Intel
-run-name: Online Mac package ${{ inputs.candidate_run }} on Intel
+run-name: Online Mac qualification on Intel (desktop-only=${{ inputs.desktop_only }})
 
 on:
   workflow_dispatch:
     inputs:
       candidate_run:
         description: Exact successful online-installer-candidate original
-        required: true
+        required: false
         type: string
       candidate_attempt:
         description: Original successful attempt
-        required: true
+        required: false
         default: '1'
         type: string
       artifact:
         description: Exact amplifier-online-installer-macos artifact ID
-        required: true
+        required: false
         type: string
       native_source:
         description: Exact signed package native source
-        required: true
+        required: false
         type: string
       bootstrap_source:
         description: Exact original Unified bootstrap source
-        required: true
+        required: false
         type: string
       bootstrap_sha256:
         description: Exact original public bootstrap digest
-        required: true
+        required: false
         type: string
       qualification_source:
         description: Exact Unified source owning the maintained state helper
-        required: true
+        required: false
         type: string
       expected_version:
         description: Expected current public Recommended application (observe, never override selection)
-        required: true
+        required: false
         type: string
       expected_source:
         description: Exact expected public application source
-        required: true
+        required: false
         type: string
       desktop_original:
         description: Exact signed app JSON (runId, attempt, artifactId, source, version, build, sha256)
@@ -47,6 +47,11 @@ on:
         type: string
       observe_first_confirmation:
         description: Observe the original first confirmation only; no key or Continue
+        required: false
+        default: false
+        type: boolean
+      desktop_only:
+        description: Start retained signed17 only in a fresh account; no Installer, key or channel
         required: false
         default: false
         type: boolean
@@ -76,6 +81,11 @@ jobs:
       EXPECTED_SOURCE: ${{ inputs.expected_source }}
       DESKTOP_ORIGINAL: ${{ inputs.desktop_original }}
     steps:
+      - name: Reject incompatible qualification modes
+        if: ${{ inputs.desktop_only && inputs.observe_first_confirmation }}
+        run: |
+          echo 'Choose desktop-only or first-confirmation observation, not both.'
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -83,7 +93,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/amplifier-unified
-          ref: ${{ inputs.qualification_source }}
+          ref: ${{ inputs.desktop_only && 'a7084786cf55593de8ed50dbe98afa5f4575cc53' || inputs.qualification_source }}
           path: state-owner
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -92,7 +102,7 @@ jobs:
       - name: Check the bounded online package fixture
         run: python3 -B -m unittest discover -s scripts -p 'test_online_installer_native.py'
       - name: Qualify the original installer, installed model and retained signed desktop app
-        if: ${{ !inputs.observe_first_confirmation }}
+        if: ${{ !inputs.observe_first_confirmation && !inputs.desktop_only }}
         env:
           CONSUMER_QUALIFICATION_OPENAI_API_KEY: ${{ secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY }}
         run: |
@@ -115,6 +125,12 @@ jobs:
             --expected-version "$EXPECTED_VERSION" --expected-source "$EXPECTED_SOURCE" \
             --desktop-original "$DESKTOP_ORIGINAL" \
             --target darwin-x86_64 --output "$RUNNER_TEMP/online-installer-native"
+      - name: Observe retained signed desktop startup and normal Quit only
+        if: ${{ inputs.desktop_only }}
+        run: |
+          python3 -B scripts/qualify_online_installer.py --desktop-only \
+            --desktop-original "$DESKTOP_ORIGINAL" \
+            --output "$RUNNER_TEMP/online-installer-native"
       - name: Remove only the exact private connection file
         if: always()
         run: python3 -B scripts/qualify_online_installer.py cleanup-private --output "$RUNNER_TEMP/online-installer-native"

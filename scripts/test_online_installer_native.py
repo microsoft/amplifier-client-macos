@@ -348,6 +348,414 @@ console.log(run(['com.microsoft.amplifier.macos', chosen]));
         journey.desktop.terminate.assert_called_once()
 
 
+class AppOnlyDesktopTests(unittest.TestCase):
+    def journey(self, root):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.args = SimpleNamespace(desktop_only=True, state_owner=root / 'reader',
+            desktop_original=json.dumps(fixture.RETAINED_DESKTOP17))
+        journey.root = root / 'home/Library/Application Support/Amplifier'
+        journey.output = root / 'output'; journey.output.mkdir()
+        journey.private = root / 'private'; journey.private.mkdir(mode=0o700)
+        journey.private_identity = fixture.owned_path_identity(journey.private)
+        journey.desktop = None; journey.desktop_app = None; journey.desktop_identity = None
+        journey.desktop_witnesses = {}; journey.desktop_profile_admitted = False
+        journey.desktop_parent_identities = {root: fixture.owned_path_identity(root)}
+        journey.report = {'ok': False}; journey.phase = 'preflight'
+        return journey
+
+    def arguments(self, *, desktop=None):
+        return ['--desktop-only', '--desktop-original',
+                json.dumps(fixture.RETAINED_DESKTOP17) if desktop is None else desktop,
+                '--output', '/synthetic/output']
+
+    def test_app_only_inputs_bind_retained_original_and_fixed_reader_without_installer(self):
+        args = fixture.parse_args(self.arguments())
+        self.assertTrue(args.desktop_only)
+        self.assertFalse(args.observe_first_confirmation)
+        self.assertEqual(json.loads(args.desktop_original), fixture.RETAINED_DESKTOP17)
+        self.assertEqual(args.target, 'darwin-x86_64')
+        self.assertEqual(args.qualification_source, fixture.DESKTOP_READER_SOURCE)
+        self.assertEqual(args.state_owner, Path('state-owner'))
+        self.assertEqual(args.output, Path('/synthetic/output'))
+        for name in ('candidate_run', 'candidate_attempt', 'artifact', 'native_source',
+                     'bootstrap_source', 'bootstrap_sha256', 'expected_version', 'expected_source'):
+            self.assertIsNone(getattr(args, name))
+        selected = fixture.parse_args(self.arguments() + ['--state-owner', '/synthetic/reader'])
+        self.assertEqual(selected.state_owner, Path('/synthetic/reader'))
+
+    def test_app_only_refuses_changed_original_mixed_mode_and_installer_inputs(self):
+        invalid = ['{', '{}', '[]', json.dumps(dict(fixture.RETAINED_DESKTOP17, attempt=2)),
+                   json.dumps(dict(fixture.RETAINED_DESKTOP17, sha256='0' * 64))]
+        cases = [self.arguments(desktop=value) for value in invalid]
+        cases.append(self.arguments() + ['--observe-first-confirmation'])
+        forbidden = {'candidate-run': '42', 'candidate-attempt': '1', 'artifact': '43',
+            'native-source': 'a' * 40, 'bootstrap-source': 'b' * 40, 'bootstrap-sha256': 'c' * 64,
+            'qualification-source': fixture.DESKTOP_READER_SOURCE, 'expected-version': '1.2.3',
+            'expected-source': 'd' * 40, 'target': 'darwin-x86_64'}
+        cases += [self.arguments() + ['--' + name, value] for name, value in forbidden.items()]
+        for argv in cases:
+            with (self.subTest(argv=argv), patch.object(fixture.sys, 'argv', ['fixture'] + argv),
+                  patch.object(fixture, 'Journey') as journey, patch.object(fixture.sys, 'stderr'),
+                  patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': ''})):
+                with self.assertRaises((ValueError, SystemExit)) as refused:
+                    fixture.main()
+                if isinstance(refused.exception, SystemExit):
+                    self.assertEqual(refused.exception.code, 2)
+                journey.assert_not_called()
+
+    def test_installer_and_observation_modes_still_require_every_original_input(self):
+        values = {'candidate-run': '42', 'candidate-attempt': '1', 'artifact': '43',
+            'native-source': 'a' * 40, 'bootstrap-source': 'b' * 40, 'bootstrap-sha256': 'c' * 64,
+            'qualification-source': 'd' * 40, 'expected-version': '1.2.3',
+            'expected-source': 'd' * 40, 'target': 'darwin-x86_64', 'state-owner': '/synthetic/reader'}
+        for observe in (False, True):
+            prefix = ['--output', '/synthetic/output', '--desktop-original', json.dumps(fixture.RETAINED_DESKTOP17)]
+            if observe:
+                prefix.append('--observe-first-confirmation')
+            valid = prefix + [part for name, value in values.items() for part in ('--' + name, value)]
+            self.assertFalse(fixture.parse_args(valid).desktop_only)
+            for omitted in values:
+                with self.subTest(observe=observe, omitted=omitted), patch.object(fixture.sys, 'stderr'):
+                    argv = prefix + [part for name, value in values.items() if name != omitted
+                                     for part in ('--' + name, value)]
+                    with self.assertRaises((ValueError, SystemExit)):
+                        fixture.parse_args(argv)
+
+    def test_app_only_rejects_api_key_before_journey_resources(self):
+        with (patch.object(fixture.sys, 'argv', ['fixture'] + self.arguments()),
+              patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': 'PRIVATE-SENTINEL'}),
+              patch.object(fixture, 'Journey') as journey):
+            with self.assertRaises(ValueError) as refused:
+                fixture.main()
+            journey.assert_not_called()
+            self.assertNotIn('PRIVATE-SENTINEL', str(refused.exception))
+
+    def test_app_only_workflow_has_no_key_or_installer_selection(self):
+        workflow = (Path(fixture.__file__).parent.parent / '.github/workflows/online-installer-native.yml').read_text()
+        blocks = workflow.split('      - name:')
+        selected = [block for block in blocks if '--desktop-only' in block]
+        self.assertEqual(len(selected), 1)
+        self.assertIn('if: ${{ inputs.desktop_only }}', selected[0])
+        self.assertNotIn('secrets.', selected[0])
+        self.assertNotIn('CONSUMER_QUALIFICATION_OPENAI_API_KEY', selected[0])
+        self.assertEqual(set(re.findall(r'(?<!\S)--[a-z-]+', selected[0])),
+                         {'--desktop-only', '--desktop-original', '--output'})
+        self.assertIn('--desktop-original "$DESKTOP_ORIGINAL"', selected[0])
+        self.assertIn(fixture.DESKTOP_READER_SOURCE, workflow)
+        mode = re.search(r'^      desktop_only:\n((?:        .*\n)+)', workflow, re.MULTILINE).group(1)
+        self.assertIn('default: false', mode)
+        self.assertIn('type: boolean', mode)
+        for name in ('candidate_run', 'candidate_attempt', 'artifact', 'native_source', 'bootstrap_source',
+                     'bootstrap_sha256', 'qualification_source', 'expected_version', 'expected_source'):
+            field = re.search(r'^      ' + name + r':\n((?:        .*\n)+)', workflow, re.MULTILINE).group(1)
+            self.assertIn('required: false', field)
+        normal = [block for block in blocks if 'CONSUMER_QUALIFICATION_OPENAI_API_KEY:' in block]
+        self.assertEqual(len(normal), 1)
+        self.assertIn('!inputs.observe_first_confirmation', normal[0])
+        self.assertIn('!inputs.desktop_only', normal[0])
+
+    def test_incompatible_workflow_modes_fail_before_checkout(self):
+        workflow = (Path(fixture.__file__).parent.parent / '.github/workflows/online-installer-native.yml').read_text()
+        first = workflow.split('    steps:', 1)[1].split('      - uses:', 1)[0]
+        self.assertTrue(first.startswith('\n      - name: Reject incompatible qualification modes\n'))
+        self.assertIn('if: ${{ inputs.desktop_only && inputs.observe_first_confirmation }}', first)
+        body = re.search(r'        run: \|\n((?:          .*\n)+)', first).group(1)
+        script = '\n'.join(line[10:] for line in body.splitlines())
+        result = subprocess.run(['/bin/bash', '-e', '-c', script], capture_output=True, text=True,
+            timeout=5, env={'PATH': '/usr/bin:/bin'}, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, 'Choose desktop-only or first-confirmation observation, not both.\n')
+        self.assertEqual(result.stderr, '')
+
+    def test_process_architecture_uses_native_slice_and_rejects_partial_or_unknown_reads(self):
+        for cpu_type, count, expected in ((0x01000007, 8, 'x86_64'), (0x0100000c, 8, 'arm64'),
+                                          (0x01000007, 4, None), (7, 8, None), (-1, 8, None)):
+            with self.subTest(cpu_type=cpu_type, count=count):
+                proc = unittest.mock.MagicMock()
+                def info(pid, flavor, arg, pointer, size):
+                    self.assertEqual((pid, flavor, arg, size), (123, 19, 0, 8))
+                    fields = fixture.ctypes.cast(pointer, fixture.ctypes.POINTER(fixture.ctypes.c_int32))
+                    fields[0] = cpu_type; fields[1] = 0
+                    return count
+                proc.proc_pidinfo.side_effect = info
+                with patch.object(fixture.ctypes, 'CDLL', return_value=proc):
+                    if expected is None:
+                        with self.assertRaises(ValueError): fixture.native_process_architecture(123)
+                    else:
+                        self.assertEqual(fixture.native_process_architecture(123), expected)
+                proc.proc_pidinfo.assert_called_once()
+
+    def test_normal_quit_selector_addresses_only_exact_process_and_bundle(self):
+        node = shutil.which('node'); self.assertIsNotNone(node)
+        script = r'''
+const input = JSON.parse(process.argv[1]);
+const requests = [];
+global.ObjC = {import:()=>{}, unwrap:value=>value};
+function app(value) {
+  return {processIdentifier:value.pid, bundleIdentifier:value.bundle,
+    get terminate() {requests.push(value.pid); return value.accepted;},
+    get forceTerminate() {throw Error('Unexpected forced termination');}};
+}
+const values = input.apps.map(app);
+global.$ = {NSWorkspace:{sharedWorkspace:{runningApplications:{
+  count:values.length, objectAtIndex:index=>values[index]}}}};
+''' + fixture.DESKTOP_QUIT_JXA + r'''
+console.log(JSON.stringify({result:JSON.parse(run(['123', 'com.microsoft.amplifier.macos'])),requests}));
+'''
+        for selected in (None, False, True):
+            apps = [{'pid': 456, 'bundle': fixture.DESKTOP_BUNDLE, 'accepted': True},
+                    {'pid': 123, 'bundle': 'example.other', 'accepted': True}]
+            if selected is not None:
+                apps.append({'pid': 123, 'bundle': fixture.DESKTOP_BUNDLE, 'accepted': selected})
+            with self.subTest(selected=selected):
+                result = subprocess.run([node, '-e', script, json.dumps({'apps': apps})],
+                    capture_output=True, text=True, check=True, timeout=10)
+                self.assertEqual(json.loads(result.stdout), {'result': {'requested': selected is True},
+                    'requests': [] if selected is None else [123]})
+
+    def test_app_only_fresh_guards_precede_acquisition_and_only_desktop_startup_is_admitted(self):
+        for blocked in (None, 'host', 'profile', 'preferences', 'running-app', 'console', 'elevated', 'embedded-host', 'auto-update'):
+            with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); journey = self.journey(root)
+                profile = root / 'owned-profile'
+                if blocked == 'profile': profile.mkdir()
+                handoff = object(); source = SimpleNamespace(shared_module=unittest.mock.Mock(return_value=handoff))
+                real_uid = os.getuid(); path_identity = fixture.owned_path_identity
+                def identity(path):
+                    # Admission models hosted UID501; temporary files remain
+                    # owned by this test process's ordinary account.
+                    with patch.object(fixture.os, 'getuid', return_value=real_uid):
+                        return path_identity(path)
+                def prepare(owner):
+                    self.assertIs(owner, handoff)
+                    self.assertTrue(journey.desktop_profile_admitted)
+                    journey.desktop_app = journey.private / 'Amplifier.app'
+                    contents = journey.desktop_app / 'Contents'; contents.mkdir(parents=True)
+                    (contents / 'Info.plist').write_bytes(plistlib.dumps({'SUAutomaticallyUpdate': blocked == 'auto-update'}))
+                    if blocked == 'embedded-host': (contents / 'Resources/Host').mkdir(parents=True)
+                original_stat = Path.stat
+                def stat(path, *args, **kwargs):
+                    if str(path) == '/dev/console':
+                        return SimpleNamespace(st_uid=502 if blocked == 'console' else 501)
+                    return original_stat(path, *args, **kwargs)
+                with ExitStack() as stack:
+                    for context in (patch.object(fixture.os, 'getuid', return_value=501),
+                        patch.object(fixture.os, 'geteuid', return_value=0 if blocked == 'elevated' else 501),
+                        patch.object(Path, 'home', return_value=root),
+                        patch.object(fixture, 'owned_path_identity', side_effect=identity),
+                        patch.object(Path, 'stat', stat), patch.object(journey, 'desktop_absent_hosts', return_value=blocked != 'host'),
+                        patch.object(journey, 'desktop_profile_paths', return_value=[profile]),
+                        patch.object(fixture, 'desktop_preferences', return_value=blocked != 'preferences'),
+                        patch.object(journey, 'desktop_rows', return_value=[(123, 1, '/other/Amplifier.app/Contents/MacOS/Amplifier')]
+                                     if blocked == 'running-app' else []),
+                        patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': ''})):
+                        stack.enter_context(context)
+                    module = stack.enter_context(patch.object(fixture.common, 'module', return_value=source))
+                    preparation = stack.enter_context(patch.object(journey, 'prepare_desktop', side_effect=prepare))
+                    startup = stack.enter_context(patch.object(journey, 'desktop_execution'))
+                    prohibited = [stack.enter_context(patch.object(journey, name)) for name in
+                                  ('run', 'state', 'browser', 'trust_receipt', 'window', 'wait_button')]
+                    if blocked:
+                        with self.assertRaises(ValueError): journey.execute('')
+                        startup.assert_not_called()
+                        if blocked not in ('embedded-host', 'auto-update'):
+                            module.assert_not_called(); preparation.assert_not_called()
+                    else:
+                        journey.execute('')
+                        startup.assert_called_once_with(startup_only=True)
+                        source.shared_module.assert_called_once_with(journey.args.state_owner,
+                            fixture.DESKTOP_READER_SOURCE, 'consumer_release_handoff')
+                        self.assertTrue(journey.report['freshAccount']['preferencesAbsent'])
+                    for operation in prohibited: operation.assert_not_called()
+                self.assertEqual(journey.report['ok'], blocked is None)
+
+    def test_startup_requires_observed_intel_slice_and_onscreen_window(self):
+        for case in ('visible', 'hidden', 'arm-slice', 'changed-birth', 'truncated'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary)); journey.desktop_app = journey.private / 'Amplifier.app'
+                identity = {'pid': 123, 'uid': os.getuid(), 'euid': os.getuid(), 'startedSeconds': 100,
+                            'startedMicroseconds': 1, 'executable': str(journey.desktop_app / 'Contents/MacOS/Amplifier')}
+                process = unittest.mock.Mock(pid=123, poll=lambda: None); clock = SimpleNamespace(now=0.0)
+                windows = {'windowListAvailable': True, 'windowListTruncated': case == 'truncated',
+                           'windowCounts': [{'pid': 123, 'total': 3, 'onScreen': 1 if case == 'visible' else 0}]}
+                def sleep(seconds): clock.now += seconds
+                with (patch.object(fixture.subprocess, 'Popen', return_value=process) as launch,
+                      patch.object(fixture, 'native_process_identity', return_value=identity),
+                      patch.object(fixture, 'native_process_architecture', return_value='arm64' if case == 'arm-slice' else 'x86_64'),
+                      patch.object(journey, 'desktop_unchanged', side_effect=ValueError('changed') if case == 'changed-birth' else None),
+                      patch.object(journey, 'desktop_inventory'), patch.object(journey, 'run') as run,
+                      patch.object(fixture, 'native_window_counts', return_value=windows) as observed,
+                      patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
+                      patch.object(fixture.time, 'sleep', side_effect=sleep)):
+                    if case == 'visible': journey.desktop_execution(startup_only=True)
+                    else:
+                        with self.assertRaises(TimeoutError if case == 'hidden' else ValueError):
+                            journey.desktop_execution(startup_only=True)
+                    run.assert_not_called(); launch.assert_called_once()
+                if case == 'visible':
+                    observed.assert_called_once_with([123], [], 30.0)
+                    result = journey.report['desktopExecution']
+                    self.assertEqual(result['architecture'], 'x86_64')
+                    self.assertEqual(result['onScreenWindowCount'], 1)
+                    for name in ('foregroundTested', 'authenticated', 'modelTestedInNativeWindow', 'savePanelTested', 'inAppUpdateTested'):
+                        self.assertIs(result[name], False)
+                else:
+                    self.assertNotIn('desktopExecution', journey.report)
+                if case == 'hidden': self.assertEqual(clock.now, 30.0)
+
+    def test_normal_quit_refusal_or_timeout_is_distinct_from_forced_cleanup(self):
+        for outcome in ('normal', 'refused', 'timeout', 'invalid', 'changed'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary)); alive = SimpleNamespace(value=True)
+                process = unittest.mock.Mock(pid=123, poll=lambda: None if alive.value else 0)
+                journey.desktop = process
+                def wait(timeout):
+                    self.assertEqual(timeout, 15)
+                    if outcome == 'timeout': raise subprocess.TimeoutExpired('owned-app', 15)
+                    alive.value = False
+                    return 0
+                process.wait.side_effect = wait
+                def force(): alive.value = False
+                response = {'requested': outcome != 'refused'} if outcome != 'invalid' else {'requested': 1}
+                with (patch.object(journey, 'desktop_unchanged', side_effect=ValueError('PRIVATE') if outcome == 'changed' else None),
+                      patch.object(journey, 'desktop_inventory'),
+                      patch.object(journey, 'run', return_value=SimpleNamespace(stdout=json.dumps(response))) as run,
+                      patch.object(journey, 'stop_desktop', side_effect=force) as stop):
+                    result = journey.quit_desktop()
+                self.assertEqual(result['normalQuit'], outcome == 'normal')
+                self.assertEqual(result['forcedTermination'], outcome in ('refused', 'timeout', 'invalid'))
+                self.assertEqual(run.call_count, 0 if outcome == 'changed' else 1)
+                self.assertEqual(stop.call_count, int(outcome in ('refused', 'timeout', 'invalid')))
+                if run.called:
+                    run.assert_called_once_with(['/usr/bin/osascript', '-l', 'JavaScript', '-', '123', fixture.DESKTOP_BUNDLE],
+                        input=fixture.DESKTOP_QUIT_JXA, timeout=10)
+                self.assertNotIn('PRIVATE', json.dumps(result))
+
+    def test_actual_process_witness_refuses_reused_birth_or_changed_console(self):
+        for changed in (None, 'birth', 'console', 'exited'):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary))
+                identity = {'pid': 123, 'uid': 501, 'euid': 501, 'startedSeconds': 100,
+                            'startedMicroseconds': 25, 'executable': '/synthetic/Amplifier'}
+                journey.desktop = SimpleNamespace(pid=123, poll=lambda: 0 if changed == 'exited' else None)
+                journey.desktop_identity = identity
+                observed = dict(identity, startedMicroseconds=26) if changed == 'birth' else identity
+                with (patch.object(fixture, 'native_process_identity', return_value=observed),
+                      patch.object(fixture.os, 'getuid', return_value=501),
+                      patch.object(fixture.os, 'geteuid', return_value=501),
+                      patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=502 if changed == 'console' else 501))):
+                    if changed:
+                        with self.assertRaises(ValueError): journey.desktop_unchanged()
+                    else:
+                        journey.desktop_unchanged()
+
+    def test_owned_path_cleanup_refuses_replacement_foreign_mode_and_symlink_roots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); owner = root / 'owned'; owner.mkdir(mode=0o700)
+            outside = root / 'outside'; outside.write_text('preserve')
+            (owner / 'file').write_text('owned')
+            (owner / 'link').symlink_to(outside)
+            fixture.remove_owned_path(owner, fixture.owned_path_identity(owner))
+            self.assertFalse(owner.exists()); self.assertEqual(outside.read_text(), 'preserve')
+            for case in ('replacement', 'root-link', 'foreign-owner', 'writable', 'hardlink'):
+                path = root / case; path.write_text('preserve')
+                identity = fixture.owned_path_identity(path)
+                if case == 'replacement':
+                    path.rename(root / 'old-inode'); path.write_text('new owned file')
+                elif case == 'root-link':
+                    path.unlink(); path.symlink_to(outside)
+                elif case == 'writable': path.chmod(0o666)
+                elif case == 'hardlink': os.link(path, root / 'other-link')
+                with patch.object(fixture.os, 'getuid', return_value=os.getuid() + 1 if case == 'foreign-owner' else os.getuid()):
+                    with self.assertRaises(ValueError): fixture.remove_owned_path(path, identity)
+                self.assertTrue(os.path.lexists(path))
+
+    def test_cleanup_binds_full_open_parent_identity_not_only_inode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'owned'; path.write_text('preserve')
+            identity = fixture.owned_path_identity(path)
+            parent = path.parent.lstat()
+            for field, value in (('st_dev', parent.st_dev + 1), ('st_uid', parent.st_uid + 1),
+                                 ('st_mode', fixture.stat.S_IFREG | 0o600)):
+                opened = SimpleNamespace(**{name: getattr(parent, name) for name in
+                    ('st_dev', 'st_ino', 'st_uid', 'st_mode')})
+                setattr(opened, field, value)
+                with self.subTest(field=field), patch.object(fixture.os, 'fstat', return_value=opened):
+                    with self.assertRaisesRegex(ValueError, 'parent changed'):
+                        fixture.remove_owned_path(path, identity)
+                self.assertEqual(path.read_text(), 'preserve')
+
+    def test_process_inventory_keeps_long_executable_spelling(self):
+        journey = fixture.Journey.__new__(fixture.Journey); journey.desktop_app = None
+        executable = '/synthetic/' + 'long-folder/' * 30 + 'Amplifier.app/Contents/MacOS/Amplifier'
+        with patch.object(journey, 'run', return_value=SimpleNamespace(
+                stdout=f'123 1 {os.getuid()} {executable}\n')) as run:
+            self.assertEqual(journey.desktop_rows(), [(123, 1, executable)])
+        run.assert_called_once_with(['/bin/ps', '-ww', '-axo', 'pid=,ppid=,uid=,comm='], timeout=10)
+
+    def test_preference_cleanup_refreshes_other_process_writes_before_removing_own_domain(self):
+        cf = unittest.mock.MagicMock(); events = []
+        pointer = SimpleNamespace(in_dll=lambda library, name: name)
+        cf.CFStringCreateWithCString.side_effect = lambda allocator, text, encoding: text
+        cf.CFPreferencesCopyKeyList.side_effect = lambda *args: events.append('read') or (b'keys' if len(events) == 2 else None)
+        cf.CFPreferencesCopyAppValue.return_value = None
+        cf.CFPreferencesSynchronize.side_effect = lambda *args: events.append('synchronize') or True
+        cf.CFPreferencesSetMultiple.side_effect = lambda *args: events.append('clear')
+        with patch.object(fixture.ctypes, 'CDLL', return_value=cf), patch.object(fixture.ctypes, 'c_void_p', pointer):
+            self.assertTrue(fixture.desktop_preferences(clear=True))
+        self.assertEqual(events, ['synchronize', 'read', 'clear', 'synchronize', 'read'])
+        cf.CFPreferencesSetMultiple.assert_called_once_with(None, b'keys', fixture.DESKTOP_BUNDLE.encode(),
+            'kCFPreferencesCurrentUser', 'kCFPreferencesAnyHost')
+
+    def test_unconfirmed_helpers_preserve_profiles_and_forced_cleanup_never_qualifies(self):
+        for mode in ('normal', 'forced', 'unknown-helper', 'changed-parent'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); journey = self.journey(root)
+                profile = root / 'new-profile'; profile.mkdir(mode=0o700)
+                journey.desktop_app = journey.private / 'Amplifier.app'; journey.desktop_app.mkdir()
+                journey.desktop_profile_admitted = True; journey.report['ok'] = True
+                if mode == 'changed-parent':
+                    device, inode, uid, kind = journey.desktop_parent_identities[root]
+                    journey.desktop_parent_identities[root] = (device, inode + 1, uid, kind)
+                quit_result = {'normalQuit': mode != 'forced', 'forcedTermination': mode == 'forced'}
+                with (patch.object(journey, 'quit_desktop', return_value=quit_result),
+                      patch.object(journey, 'desktop_inventory', return_value=set(),
+                          side_effect=ValueError('PRIVATE-UNKNOWN') if mode == 'unknown-helper' else None),
+                      patch.object(journey, 'desktop_profile_paths', return_value=[profile]),
+                      patch.object(journey, 'desktop_absent_hosts', return_value=True),
+                      patch.object(fixture, 'desktop_preferences', return_value=True) as preferences,
+                      patch.object(journey, 'state') as state, patch.object(journey, 'run') as run):
+                    journey.finish_desktop_only()
+                self.assertEqual(journey.report['ok'], mode == 'normal')
+                preserved = mode in ('unknown-helper', 'changed-parent')
+                self.assertEqual(profile.exists(), preserved)
+                self.assertEqual(journey.private.exists(), preserved)
+                if preserved: preferences.assert_not_called()
+                state.assert_not_called(); run.assert_not_called()
+                self.assertFalse(journey.report['cleanup']['serviceActionAttempted'])
+                self.assertFalse(journey.report['cleanup']['trustActionAttempted'])
+                self.assertNotIn('PRIVATE', (journey.output / 'result.json').read_text())
+
+    def test_original_transport_cleanup_requires_its_bound_digest(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
+                journey = self.journey(Path(temporary)); journey.desktop_profile_admitted = True
+                original = journey.output / 'desktop-original'; original.mkdir(mode=0o700)
+                transport = original.with_suffix('.transport.zip'); transport.write_bytes(b'owned original transport')
+                journey.report = {'ok': True, 'desktopOriginal': {'proof': {'transportSha256': fixture.common.sha(transport)}}}
+                if changed: transport.write_bytes(b'changed transport')
+                with (patch.object(journey, 'quit_desktop', return_value={'normalQuit': True, 'forcedTermination': False}),
+                      patch.object(journey, 'desktop_inventory', return_value=set()),
+                      patch.object(journey, 'desktop_profile_paths', return_value=[]),
+                      patch.object(journey, 'desktop_absent_hosts', return_value=True),
+                      patch.object(fixture, 'desktop_preferences', return_value=True)):
+                    journey.finish_desktop_only()
+                self.assertEqual(journey.report['ok'], not changed)
+                self.assertEqual(transport.exists(), changed)
+                self.assertEqual(original.exists(), changed)
+                self.assertEqual(journey.report['cleanup']['stagedFilesRemoved'], not changed)
+
+
 class JourneyBoundaryTests(unittest.TestCase):
     def test_model_proof_precedes_browser_and_cleanup_survives_either_failure(self):
         for outcome in ('success', 'browser-timeout', 'model-error'):
@@ -1055,7 +1463,7 @@ class FirstConfirmationObservationTests(unittest.TestCase):
         self.assertIn('type: string', desktop)
         normal = [block for block in blocks if 'CONSUMER_QUALIFICATION_OPENAI_API_KEY:' in block]
         self.assertEqual(len(normal), 1)
-        self.assertIn('if: ${{ !inputs.observe_first_confirmation }}', normal[0])
+        self.assertIn('if: ${{ !inputs.observe_first_confirmation && !inputs.desktop_only }}', normal[0])
         self.assertIn('--desktop-original', normal[0])
         self.assertNotIn('secrets.', workflow.split('    steps:', 1)[0])
         mode = re.search(r'^      observe_first_confirmation:\n((?:        .*\n)+)', workflow, re.MULTILINE).group(1)
@@ -1282,6 +1690,7 @@ console.log(run(['com.microsoft.amplifier.online-installer']));
     @unittest.skipUnless(sys.platform == 'darwin', 'Requires the native macOS APIs')
     def test_native_counts_for_own_process_preserve_closed_unknown_or_count_shape(self):
         pid = os.getpid()
+        self.assertEqual(fixture.native_process_architecture(pid), fixture.platform.machine())
         identity = fixture.native_process_identity(pid)
         self.assertEqual((identity['pid'], identity['uid'], identity['euid']), (pid, os.getuid(), os.geteuid()))
         self.assertTrue(Path(identity['executable']).is_absolute())

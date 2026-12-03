@@ -17,6 +17,11 @@ It never continues the Installer and keeps the product/cleanup result failed;
 its one passive observation does not qualify installation or guest disposal.
 An absent-window capture may sample the same user helper once within the original
 deadline. Only fixed main-thread symbols survive; raw output stays private and is removed.
+Desktop-only uses the exact retained signed17 app on a fresh hosted Intel account.
+It never acquires or runs Installer, selects a channel or supplies a model key.
+Ordinary app launch can create native preferences/journal and Sparkle state; no
+first-run/update prompt is answered. Only observed process slice and onscreen
+window presence are qualified. Normal Quit and owned cleanup have separate results.
 """
 import argparse
 import ctypes
@@ -30,6 +35,7 @@ import plistlib
 import pwd
 import re
 import resource
+import shutil
 import stat
 import subprocess
 import sys
@@ -47,6 +53,11 @@ EXECUTABLE = INSTALLED / 'Amplifier Installer.app/Contents/MacOS/AmplifierPackag
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
 DESKTOP_BUNDLE = 'com.microsoft.amplifier.macos'
 INSTALLED_DESKTOP = Path('/Applications/Amplifier.app')
+# Infrastructure only: the already-used canonical original artifact reader.
+DESKTOP_READER_SOURCE = 'a7084786cf55593de8ed50dbe98afa5f4575cc53'
+RETAINED_DESKTOP17 = {'runId': 47017296452, 'attempt': 1, 'artifactId': 15676823795,
+    'source': 'e63a84df07f02ca1eb484ea62f52eb65c75db41d', 'version': '0.1.17', 'build': 18,
+    'sha256': 'c7c6ea4ccf057bbe147d58d45a343dcc32cc146921b6afa81d9cf7db3492a652'}
 DESKTOP_JXA = r'''
 function run(args) {
   const matches = Application('System Events').applicationProcesses.whose({bundleIdentifier: args[0]})();
@@ -55,6 +66,158 @@ function run(args) {
   return JSON.stringify({present:true, windowCount:owned[0].windows().length});
 }
 '''
+DESKTOP_QUIT_JXA = r'''
+ObjC.import('AppKit');
+function run(args) {
+  const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+  for (let i = 0; i < apps.count; i++) {
+    const app = apps.objectAtIndex(i);
+    if (String(app.processIdentifier) === args[0] && ObjC.unwrap(app.bundleIdentifier) === args[1])
+      return JSON.stringify({requested:Boolean(app.terminate)});
+  }
+  return JSON.stringify({requested:false});
+}
+'''
+
+
+def native_process_architecture(pid):
+    """Observe the running slice, not lipo's available slices or runner machine.
+
+    Darwin xnu bsd/sys/proc_info.h: PROC_PIDARCHINFO (19), proc_archinfo;
+    osfmk/mach/machine.h: CPU_ARCH_ABI64 | CPU_TYPE_X86/CPU_TYPE_ARM.
+    """
+    require(type(pid) is int and 0 < pid <= 2147483647, 'Invalid desktop process')
+    class Architecture(ctypes.Structure):
+        _fields_ = [('cpu_type', ctypes.c_int32), ('cpu_subtype', ctypes.c_int32)]
+    proc = ctypes.CDLL('/usr/lib/libproc.dylib')
+    proc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                 ctypes.c_void_p, ctypes.c_int]
+    proc.proc_pidinfo.restype = ctypes.c_int
+    value = Architecture()
+    require(ctypes.sizeof(value) == 8 and
+            proc.proc_pidinfo(pid, 19, 0, ctypes.byref(value), 8) == 8,
+            'The running desktop architecture is unavailable')
+    architecture = {0x01000007: 'x86_64', 0x0100000c: 'arm64'}.get(value.cpu_type)
+    require(architecture is not None, 'The running desktop architecture is unsupported')
+    return architecture
+
+
+def desktop_profiles(home):
+    """Exact native/Sparkle/WebKit roots; no other app or shared store is removed."""
+    library = Path(home) / 'Library'
+    return [library / part for part in (
+        'Application Support/Amplifier for Mac',
+        'Application Support/' + DESKTOP_BUNDLE,
+        'Preferences/' + DESKTOP_BUNDLE + '.plist',
+        'Caches/' + DESKTOP_BUNDLE,
+        'WebKit/' + DESKTOP_BUNDLE,
+        'HTTPStorages/' + DESKTOP_BUNDLE,
+        'HTTPStorages/' + DESKTOP_BUNDLE + '.binarycookies',
+        'Saved Application State/' + DESKTOP_BUNDLE + '.savedState',
+        'Containers/' + DESKTOP_BUNDLE)]
+
+
+def desktop_preferences(*, clear=False):
+    """Use the public exact application-domain owner; retain no keys or values.
+
+    Clear is admitted only by the caller's absent-before-launch profile witness.
+    Never edit a shared global domain, keychain, notification or TCC database.
+    """
+    cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    pointer = ctypes.c_void_p
+    cf.CFStringCreateWithCString.argtypes = [pointer, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = pointer
+    cf.CFPreferencesCopyKeyList.argtypes = [pointer, pointer, pointer]
+    cf.CFPreferencesCopyKeyList.restype = pointer
+    cf.CFPreferencesCopyAppValue.argtypes = [pointer, pointer]
+    cf.CFPreferencesCopyAppValue.restype = pointer
+    cf.CFArrayGetCount.argtypes = [pointer]; cf.CFArrayGetCount.restype = ctypes.c_long
+    cf.CFPreferencesSetMultiple.argtypes = [pointer, pointer, pointer, pointer, pointer]
+    cf.CFPreferencesSetMultiple.restype = None
+    cf.CFPreferencesSynchronize.argtypes = [pointer, pointer, pointer]
+    cf.CFPreferencesSynchronize.restype = ctypes.c_bool
+    cf.CFRelease.argtypes = [pointer]; cf.CFRelease.restype = None
+    user = pointer.in_dll(cf, 'kCFPreferencesCurrentUser')
+    host = pointer.in_dll(cf, 'kCFPreferencesAnyHost')
+    app = cf.CFStringCreateWithCString(None, DESKTOP_BUNDLE.encode(), 0x08000100)
+    require(app, 'The native preferences domain is unavailable')
+    keys = None
+    try:
+        if clear:
+            require(cf.CFPreferencesSynchronize(app, user, host), 'Native preferences could not be refreshed')
+        keys = cf.CFPreferencesCopyKeyList(app, user, host)
+        if clear:
+            cf.CFPreferencesSetMultiple(None, keys, app, user, host)
+            require(cf.CFPreferencesSynchronize(app, user, host), 'Native preference cleanup did not settle')
+            if keys: cf.CFRelease(keys)
+            keys = cf.CFPreferencesCopyKeyList(app, user, host)
+        empty = not keys or cf.CFArrayGetCount(keys) == 0
+        # Defaults can fall through to the global domain. Refuse effective
+        # connection/update state without reading or changing its value.
+        for name in ('registeredServices.v1', 'endpoint', 'connectionPaused',
+                     'SUEnableAutomaticChecks', 'SUAutomaticallyUpdate', 'SUFeedURL'):
+            key = cf.CFStringCreateWithCString(None, name.encode(), 0x08000100)
+            require(key, 'The native preference key is unavailable')
+            value = None
+            try:
+                value = cf.CFPreferencesCopyAppValue(key, app)
+                empty = empty and not value
+            finally:
+                if value: cf.CFRelease(value)
+                cf.CFRelease(key)
+        return bool(empty)
+    finally:
+        if keys: cf.CFRelease(keys)
+        cf.CFRelease(app)
+
+
+def owned_path_identity(path):
+    value = path.lstat()
+    require(value.st_uid == os.getuid() and
+            (stat.S_ISDIR(value.st_mode) or stat.S_ISREG(value.st_mode)) and
+            not value.st_mode & 0o022 and
+            (not stat.S_ISREG(value.st_mode) or value.st_nlink == 1),
+            'An owned desktop path changed type or owner')
+    return (value.st_dev, value.st_ino, value.st_uid, stat.S_IFMT(value.st_mode))
+
+
+def remove_owned_path(path, identity):
+    """Delete only a previously absent, now owned path after process exit."""
+    require(owned_path_identity(path) == identity, 'An owned desktop path was replaced')
+    for ancestor in path.parents:
+        value = ancestor.lstat()
+        require(stat.S_ISDIR(value.st_mode) and value.st_uid in (0, os.getuid()),
+                'An owned desktop parent is not an ordinary account directory')
+    # Do not follow a replaced parent. shutil's fd-based rmtree also checks each
+    # opened directory against its original stat and unlinks symlinks as links.
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened, named = os.fstat(parent), path.parent.lstat()
+        require((opened.st_dev, opened.st_ino, opened.st_uid, stat.S_IFMT(opened.st_mode)) ==
+                (named.st_dev, named.st_ino, named.st_uid, stat.S_IFMT(named.st_mode)) and
+                stat.S_ISDIR(opened.st_mode),
+                'An owned desktop parent changed')
+        count = 0
+        if path.is_dir():
+            for folder, dirs, files in os.walk(path, followlinks=False):
+                for name in dirs + files:
+                    value = (Path(folder) / name).lstat(); count += 1
+                    require(count <= 20000 and value.st_uid == os.getuid() and
+                            (stat.S_ISLNK(value.st_mode) or
+                             ((stat.S_ISREG(value.st_mode) or stat.S_ISDIR(value.st_mode)) and
+                              not value.st_mode & 0o022 and
+                              (not stat.S_ISREG(value.st_mode) or value.st_nlink == 1))),
+                            'Desktop cleanup found an unowned or unsupported entry')
+            require(owned_path_identity(path) == identity and shutil.rmtree.avoids_symlink_attacks,
+                    'Safe owned desktop directory removal is unavailable')
+            shutil.rmtree(path.name, dir_fd=parent)
+        else:
+            value = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            require((value.st_dev, value.st_ino, value.st_uid, stat.S_IFMT(value.st_mode)) == identity,
+                    'An owned desktop file was replaced')
+            os.unlink(path.name, dir_fd=parent)
+    finally:
+        os.close(parent)
 
 
 # Retained read-only launch reader from 12c6876; no activation or contents.
@@ -469,6 +632,14 @@ class Journey:
             'administratorPasswordUITested': False, 'browserAuthenticated': False,
             'desktopScope': 'Exact signed app execution/window observation only; not an update, native sign-in, chat or Save check',
             'startedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        self.desktop_identity = None
+        self.desktop_witnesses = {}
+        self.desktop_profile_admitted = False
+        self.desktop_parent_identities = {}
+        self.private_identity = owned_path_identity(self.private) if getattr(args, 'desktop_only', False) else None
+        if getattr(args, 'desktop_only', False):
+            self.report.update(desktopOnly=True, adminApproval='not requested',
+                desktopScope='Retained signed app startup, observed Intel slice and onscreen window only; no host, sign-in, layout, model, Save or update qualification')
         if getattr(args, 'observe_first_confirmation', False):
             self.report['observationOnly'] = True
             self.report['desktopScope'] = (
@@ -523,7 +694,7 @@ class Journey:
             'signatureStapleGatekeeper': True, 'runnerArchitecture': platform.machine(),
             'systemVersion': platform.mac_ver()[0], 'executableSHA256': common.sha(executable)}
 
-    def desktop_execution(self):
+    def desktop_execution(self, *, startup_only=False):
         executable = self.desktop_app / 'Contents/MacOS/Amplifier'
         # Start only these retained bytes, not the package's older app selected
         # indirectly by bundle ID. No credential is supplied to this process.
@@ -532,9 +703,39 @@ class Journey:
             environment.pop(key, None)
         self.desktop = subprocess.Popen([str(executable)], env=environment,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if startup_only:
+            self.desktop_identity = native_process_identity(self.desktop.pid)
+            require(self.desktop_identity['uid'] == self.desktop_identity['euid'] == os.getuid()
+                    and self.desktop_identity['executable'] == str(executable),
+                    'The owned desktop process identity changed')
+            architecture = native_process_architecture(self.desktop.pid)
+            self.desktop_unchanged()
+            require(architecture == 'x86_64', 'The retained desktop is not running its Intel slice')
+            self.report['desktopProcess'] = {'identityMatched': True,
+                'realEffectiveConsoleUIDMatched': True, 'birthIdentityMatched': True,
+                'architecture': architecture, 'architectureObservation': 'PROC_PIDARCHINFO'}
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             require(self.desktop.poll() is None, 'The retained desktop app exited before observation')
+            if startup_only:
+                self.desktop_unchanged()
+                self.desktop_inventory()
+                # Hidden Tempo panels are not visible startup evidence. Reuse
+                # the exact-PID WindowServer reader without an AX permission request.
+                windows = native_window_counts([self.desktop.pid], [], deadline)
+                rows = windows.get('windowCounts', [])
+                observed = [row for row in rows if row.get('pid') == self.desktop.pid]
+                require(not windows.get('windowListTruncated'), 'The native window inventory was incomplete')
+                if windows.get('windowListAvailable') and len(observed) == 1 and observed[0]['onScreen'] > 0:
+                    self.desktop_unchanged()
+                    self.report['desktopExecution'] = {'processIdentityMatched': True,
+                        'windowCount': observed[0]['total'], 'onScreenWindowCount': observed[0]['onScreen'],
+                        'architecture': architecture, 'foregroundTested': False,
+                        'authenticated': False, 'modelTestedInNativeWindow': False,
+                        'savePanelTested': False, 'inAppUpdateTested': False}
+                    return
+                time.sleep(0.5)
+                continue
             require(self.run(['/bin/ps', '-p', str(self.desktop.pid), '-o', 'comm=']).stdout.strip() == str(executable),
                     'The owned desktop process identity changed')
             observed = json.loads(self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
@@ -551,6 +752,187 @@ class Journey:
                 return
             time.sleep(0.5)
         raise TimeoutError('The retained desktop app did not expose a native window')
+
+    def desktop_unchanged(self):
+        require(self.desktop is not None and self.desktop.poll() is None
+                and self.desktop_identity is not None
+                and native_process_identity(self.desktop.pid) == self.desktop_identity
+                and os.getuid() == os.geteuid() == Path('/dev/console').stat().st_uid == 501,
+                'The owned desktop process or signed-in account changed')
+
+    def desktop_rows(self):
+        text = self.run(['/bin/ps', '-ww', '-axo', 'pid=,ppid=,uid=,comm='], timeout=10).stdout
+        require(len(text) <= 2 * 1024 * 1024, 'The process inventory exceeded its bound')
+        result = []
+        for line in text.splitlines():
+            parts = line.strip().split(None, 3)
+            require(len(parts) == 4 and all(p.isascii() and p.isdecimal() for p in parts[:3]),
+                    'The process inventory was incomplete')
+            pid, parent, uid = map(int, parts[:3])
+            if uid == os.getuid() or (self.desktop_app is not None and
+                                     parts[3].startswith(str(self.desktop_app) + '/')):
+                result.append((pid, parent, parts[3]))
+        require(len(result) <= 8192, 'The process inventory exceeded its bound')
+        return result
+
+    def desktop_inventory(self):
+        rows = self.desktop_rows()
+        known = set(self.desktop_witnesses)
+        if self.desktop is not None: known.add(self.desktop.pid)
+        # Include reparented Sparkle executables under the exact staged app and
+        # any still-descended helpers. Never act on a name/bundle-ID match alone.
+        selected = {pid for pid, _, path in rows
+                    if path.startswith(str(self.desktop_app) + '/') or pid in known}
+        while True:
+            children = {pid for pid, parent, _ in rows if parent in selected}
+            if children.issubset(selected): break
+            selected |= children
+        for pid, _, path in rows:
+            if pid not in selected: continue
+            identity = native_process_identity(pid)
+            require(identity['uid'] == identity['euid'] == os.getuid()
+                    and identity['executable'] == path,
+                    'A desktop helper changed owner or executable')
+            old = self.desktop_witnesses.get(pid)
+            require(old is None or old == identity, 'A desktop helper identity was reused')
+            self.desktop_witnesses[pid] = identity
+        return selected
+
+    def desktop_profile_paths(self):
+        paths = desktop_profiles(Path.home())
+        by_host = Path.home() / 'Library/Preferences/ByHost'
+        if os.path.lexists(by_host):
+            owned_path_identity(by_host)
+            matches = list(by_host.glob(DESKTOP_BUNDLE + '.*'))
+            require(len(matches) <= 8 and all(re.fullmatch(re.escape(DESKTOP_BUNDLE) +
+                    r'\.[a-fA-F0-9-]{36}\.plist', path.name) for path in matches),
+                    'The native per-host preference inventory is unsupported')
+            paths += matches
+        return paths
+
+    def desktop_absent_hosts(self):
+        home = Path.home()
+        return not any(os.path.lexists(path) for path in (
+            self.root, home / 'Library/Application Support/Amplifier Host', INSTALLED, INSTALLED_DESKTOP,
+            home / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist',
+            home / '.amplifier-unified', home / '.amplifier'))
+
+    def execute_desktop_only(self):
+        self.phase = 'desktop-only-admission'
+        require(os.getuid() == os.geteuid() == Path('/dev/console').stat().st_uid == 501,
+                'Use the original nonelevated signed-in hosted account')
+        require(not os.environ.get('CONSUMER_QUALIFICATION_OPENAI_API_KEY'),
+                'Desktop-only qualification must not receive an API key')
+        require(self.desktop_absent_hosts() and
+                not any(os.path.lexists(path) for path in self.desktop_profile_paths()) and
+                desktop_preferences(), 'Keep existing native profiles and installations unchanged')
+        require(not any(path.endswith('/Amplifier.app/Contents/MacOS/Amplifier')
+                        for _, _, path in self.desktop_rows()), 'An Amplifier desktop is already running')
+        for path in self.desktop_profile_paths():
+            for parent in path.parents:
+                if parent == Path.home().parent: break
+                if os.path.lexists(parent):
+                    self.desktop_parent_identities[parent] = owned_path_identity(parent)
+        self.desktop_profile_admitted = True
+        self.report['freshAccount'] = {'nativeProfilesAbsent': True, 'hostRootsAbsent': True,
+            'preferencesAbsent': True, 'realEffectiveConsoleUIDMatched': True}
+        package_owner = common.module(Path(__file__).with_name('package-online-installer.py'))
+        handoff = package_owner.shared_module(self.args.state_owner, DESKTOP_READER_SOURCE,
+                                               'consumer_release_handoff')
+        self.phase = 'retained-desktop-verification'
+        self.prepare_desktop(handoff)
+        info = plistlib.loads((self.desktop_app / 'Contents/Info.plist').read_bytes())
+        require(info.get('SUAutomaticallyUpdate') is False and
+                not (self.desktop_app / 'Contents/Resources/Host').exists(),
+                'Use the unchanged standalone app with automatic installation disabled')
+        self.phase = 'desktop-only-startup'
+        self.desktop_execution(startup_only=True)
+        self.report['ok'] = True
+
+    def quit_desktop(self):
+        result = {'requested': False, 'normalQuit': False, 'forcedTermination': False}
+        if self.desktop is None:
+            return result
+        try:
+            self.desktop_unchanged()
+            self.desktop_inventory()
+            reply = self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
+                str(self.desktop.pid), DESKTOP_BUNDLE], input=DESKTOP_QUIT_JXA, timeout=10)
+            value = json.loads(reply.stdout)
+            require(isinstance(value, dict) and set(value) == {'requested'}
+                    and type(value['requested']) is bool, 'The normal Quit response is invalid')
+            result['requested'] = value['requested']
+            require(value['requested'], 'The normal Quit request was refused')
+            result['exitCode'] = self.desktop.wait(timeout=15)
+            result['normalQuit'] = result['exitCode'] == 0
+        except Exception as error:
+            result['errorType'] = type(error).__name__
+        if self.desktop.poll() is None:
+            try:
+                self.desktop_unchanged()
+                result['forcedTermination'] = True
+                self.stop_desktop()
+            except Exception as error:
+                result['forcedCleanupErrorType'] = type(error).__name__
+        result['mainProcessExited'] = self.desktop.poll() is not None
+        return result
+
+    def finish_desktop_only(self):
+        cleanup = {'normalQuit': False, 'helpersExited': False, 'profilesRemoved': False,
+            'stagedFilesRemoved': False, 'hostRootsStillAbsent': False,
+            'serviceActionAttempted': False, 'trustActionAttempted': False,
+            'guestDisposalObservedByThisProcess': False,
+            'helperScope': 'Exact staged executables and observed descendants; not shared OS services',
+            'systemMetadataRemoval': 'OS notification/LaunchServices metadata and hosted account disposal unobserved'}
+        try:
+            cleanup.update(self.quit_desktop())
+            deadline = time.monotonic() + 10
+            while self.desktop_app is not None and self.desktop_inventory():
+                require(time.monotonic() < deadline, 'Owned desktop helpers have not exited')
+                time.sleep(0.2)
+            cleanup['helpersExited'] = True
+            require(self.desktop_profile_admitted, 'No fresh native profile cleanup authority was recorded')
+            require(all(owned_path_identity(path) == identity
+                        for path, identity in self.desktop_parent_identities.items()),
+                    'An admitted native profile parent was replaced')
+            paths = self.desktop_profile_paths()
+            # Check all newly-created roots before clearing the exact fresh
+            # preference domain through its owner. Unknown paths are preserved.
+            identities = {path: owned_path_identity(path) for path in paths if os.path.lexists(path)}
+            require(all(owned_path_identity(path) == identity for path, identity in identities.items()),
+                    'The fresh native profile changed before cleanup')
+            require(desktop_preferences(clear=True), 'Native preferences remain after normal cleanup')
+            for path in paths:
+                if os.path.lexists(path):
+                    identity = owned_path_identity(path)
+                    # CFPreferences may replace only its own exact plist while
+                    # synchronizing the empty domain; other identities stay bound.
+                    if path.name != DESKTOP_BUNDLE + '.plist':
+                        require(identities.get(path) == identity, 'A fresh native profile was replaced')
+                    remove_owned_path(path, identity)
+            cleanup['profilesRemoved'] = (not any(os.path.lexists(path) for path in self.desktop_profile_paths())
+                                          and desktop_preferences())
+            cleanup['hostRootsStillAbsent'] = self.desktop_absent_hosts()
+            require(cleanup['hostRootsStillAbsent'], 'A host path appeared during desktop-only qualification')
+            remove_owned_path(self.private, self.private_identity)
+            original = self.output / 'desktop-original'
+            transport = original.with_suffix('.transport.zip')
+            if os.path.lexists(transport):
+                proof = self.report.get('desktopOriginal', {}).get('proof', {})
+                require(common.sha(transport) == proof.get('transportSha256'),
+                        'The retained desktop transport changed before cleanup')
+            for path in (original, transport):
+                if os.path.lexists(path): remove_owned_path(path, owned_path_identity(path))
+            cleanup['stagedFilesRemoved'] = not any(os.path.lexists(path)
+                                                   for path in (self.private, original, transport))
+        except Exception as error:
+            cleanup['errorType'] = type(error).__name__
+        self.report['cleanup'] = cleanup
+        self.report['ok'] = bool(self.report['ok'] and all(cleanup[key] for key in
+            ('normalQuit', 'helpersExited', 'profilesRemoved', 'stagedFilesRemoved', 'hostRootsStillAbsent'))
+            and not cleanup.get('forcedTermination'))
+        self.report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        (self.output / 'result.json').write_text(json.dumps(self.report, indent=2) + '\n')
 
     def stop_desktop(self):
         if self.desktop is not None and self.desktop.poll() is None:
@@ -805,6 +1187,9 @@ class Journey:
         return identity, {k: value[k] for k in ('installationID', 'phase', 'owned', 'derSHA256')}
 
     def execute(self, key):
+        if getattr(self.args, 'desktop_only', False):
+            require(not key, 'Desktop-only qualification must not receive an API key')
+            return self.execute_desktop_only()
         a = self.args
         observation = getattr(a, 'observe_first_confirmation', False)
         desktop_preflight = not observation or bool(getattr(a, 'desktop_original', None))
@@ -893,6 +1278,8 @@ class Journey:
         self.report['ok'] = True
 
     def finish(self):
+        if getattr(getattr(self, 'args', None), 'desktop_only', False):
+            return self.finish_desktop_only()
         cleanup = {'privateConnectionRemoved': False, 'serviceRemoved': False, 'trustRemoved': False,
                    'trustRemoval': 'not attempted: interactive administrator consent is unavailable in this hosted trial',
                    'remainingFiles': 'assigned to original GitHub-hosted job lifecycle; disposal not observed',
@@ -946,6 +1333,42 @@ class Journey:
         (self.output / 'result.json').write_text(json.dumps(self.report, indent=2) + '\n')
 
 
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('candidate-run', 'candidate-attempt', 'artifact'):
+        parser.add_argument('--' + name, type=int)
+    for name in ('native-source', 'bootstrap-source', 'bootstrap-sha256', 'qualification-source',
+                 'expected-version', 'expected-source', 'target'):
+        parser.add_argument('--' + name)
+    parser.add_argument('--desktop-original')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--observe-first-confirmation', action='store_true',
+                        help='Read the first confirmation only; no Continue or API credential')
+    modes.add_argument('--desktop-only', action='store_true',
+                       help='Launch only retained signed17 in a fresh hosted Intel account; no Installer or key')
+    parser.add_argument('--state-owner', type=Path)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args(argv)
+    old_fields = ('candidate_run', 'candidate_attempt', 'artifact', 'native_source', 'bootstrap_source',
+                  'bootstrap_sha256', 'qualification_source', 'expected_version', 'expected_source', 'target')
+    if args.desktop_only:
+        require(not any(getattr(args, name) is not None for name in old_fields),
+                'Desktop-only needs no Installer, bootstrap, channel or application inputs')
+        require(desktop_selection(args.desktop_original) == RETAINED_DESKTOP17,
+                'Desktop-only selects the exact retained signed17 original')
+        require(not os.environ.get('CONSUMER_QUALIFICATION_OPENAI_API_KEY'),
+                'Desktop-only qualification must not receive an API key')
+        args.state_owner = args.state_owner or Path('state-owner')
+        args.qualification_source = DESKTOP_READER_SOURCE
+        args.target = 'darwin-x86_64'
+    else:
+        require(all(getattr(args, name) not in (None, '') for name in old_fields) and args.state_owner is not None,
+                'Installer qualification still requires every original, application and state-owner input')
+    if not args.observe_first_confirmation or args.desktop_original:
+        desktop_selection(args.desktop_original)
+    return args
+
+
 def main():
     if sys.argv[1:2] == ['cleanup-private']:
         parser = argparse.ArgumentParser(description='Remove only this job\'s exact private connection file')
@@ -953,25 +1376,12 @@ def main():
         args = parser.parse_args(sys.argv[2:])
         cleanup_private(args.output)
         return 0
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('candidate-run', 'candidate-attempt', 'artifact'):
-        parser.add_argument('--' + name, type=int, required=True)
-    for name in ('native-source', 'bootstrap-source', 'bootstrap-sha256', 'qualification-source',
-                 'expected-version', 'expected-source', 'target'):
-        parser.add_argument('--' + name, required=True)
-    parser.add_argument('--desktop-original')
-    parser.add_argument('--observe-first-confirmation', action='store_true',
-                        help='Read the first confirmation only; no Continue or API credential')
-    parser.add_argument('--state-owner', type=Path, required=True)
-    parser.add_argument('--output', type=Path, required=True)
-    args = parser.parse_args()
-    if not args.observe_first_confirmation or args.desktop_original:
-        desktop_selection(args.desktop_original)
+    args = parse_args()
     # The opt-in workflow step has no secret reference. Refuse accidental key
     # injection before creating or launching any owned resource.
-    if args.observe_first_confirmation:
+    if args.observe_first_confirmation or args.desktop_only:
         require(not os.environ.get('CONSUMER_QUALIFICATION_OPENAI_API_KEY'),
-                'First-confirmation observation must not receive an API key')
+                'No-key qualification must not receive an API key')
         key = ''
     else:
         key = os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', '')
