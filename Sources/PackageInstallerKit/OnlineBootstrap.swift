@@ -44,7 +44,110 @@ public struct TrustReply: Codable {
     public init(ok: Bool, message: String) { self.ok = ok; self.message = message }
 }
 
+/// A nonsecret, freshly observed connection witness, not a setup selection or
+/// authority grant. The helper checks it again before each actual confirmation.
+public struct RepairWitness: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let installation: ManagedLocalInstallation
+    public let caFingerprint, caSHA256, leafSHA256: String
+
+    public init(data: Data) throws {
+        guard data.count <= 16_384,
+              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys) == ["schemaVersion", "installation", "caFingerprint", "caSHA256", "leafSHA256"],
+              BootstrapFrame.schema(object),
+              let local = object["installation"] as? [String: Any], Set(local.keys) == ["root", "home", "origin"] else {
+            throw OnlineBootstrap.repairUnavailable
+        }
+        let value = try JSONDecoder().decode(Self.self, from: data)
+        guard value.installation.origin.hasPrefix("https://"), value.caFingerprint.utf8.count == 95,
+              value.caFingerprint.range(of: #"^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$"#, options: .regularExpression) != nil,
+              value.caSHA256.utf8.count == 64, value.leafSHA256.utf8.count == 64,
+              BootstrapConfiguration.hash(value.caSHA256), BootstrapConfiguration.hash(value.leafSHA256) else {
+            throw OnlineBootstrap.repairUnavailable
+        }
+        self = value
+    }
+    init(installation: ManagedLocalInstallation, caFingerprint: String, caSHA256: String, leafSHA256: String) {
+        schemaVersion = 1; self.installation = installation; self.caFingerprint = caFingerprint
+        self.caSHA256 = caSHA256; self.leafSHA256 = leafSHA256
+    }
+    public func argument() throws -> String {
+        let data = try JSONEncoder().encode(self)
+        _ = try Self(data: data)
+        guard let text = String(data: data, encoding: .utf8) else { throw OnlineBootstrap.repairUnavailable }
+        return text
+    }
+}
+
 public enum OnlineBootstrap {
+    public static let installedInstaller = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Amplifier Installer.app")
+    public static var repairUnavailable: PackageFailure {
+        .refused("This Mac’s installation or existing secure connection could not be confirmed. Open the signed Amplifier package with Apple Installer to check it. Setup will not run again automatically.")
+    }
+    /// Only the fixed, root-owned package helper can consume this role. Normal
+    /// NSWorkspace launch retains macOS's application/signature checks.
+    public static func repairResources(bundle: URL = installedInstaller) throws -> URL {
+        guard bundle.isFileURL, bundle.path == installedInstaller.path else { throw repairUnavailable }
+        let resources = bundle.appendingPathComponent("Contents/Resources")
+        let binary = bundle.appendingPathComponent("Contents/MacOS/AmplifierPackageInstaller")
+        let files = [binary, bundle.appendingPathComponent("Contents/Info.plist"),
+                     resources.appendingPathComponent("bootstrap.json"), resources.appendingPathComponent("amplifier-unified-bootstrap.pyz")]
+        let folders = [URL(fileURLWithPath: "/Library"), URL(fileURLWithPath: "/Library/Application Support"),
+                       bundle.deletingLastPathComponent(), bundle, bundle.appendingPathComponent("Contents"),
+                       bundle.appendingPathComponent("Contents/MacOS"), resources]
+        for item in folders + files {
+            var info = stat()
+            guard lstat(item.path, &info) == 0, info.st_uid == 0, info.st_mode & 0o022 == 0,
+                  info.st_mode & S_IFMT == (files.contains(item) ? S_IFREG : S_IFDIR),
+                  !files.contains(item) || info.st_nlink == 1 else { throw repairUnavailable }
+        }
+        guard FileManager.default.isExecutableFile(atPath: binary.path), let helper = Bundle(url: bundle),
+              helper.bundleIdentifier == "com.microsoft.amplifier.online-installer",
+              helper.executableURL == binary else { throw repairUnavailable }
+        return resources
+    }
+    public static func repairEntry(for installation: ManagedLocalInstallation) throws -> (application: URL, arguments: [String]) {
+        let account = try PackageAccount.current()
+        _ = try repairResources()
+        let witness = try repairWitness(for: installation)
+        guard try PackageAccount.current() == account else { throw repairUnavailable }
+        return (installedInstaller, ["repair", try witness.argument()])
+    }
+    public static func repairWitness(for installation: ManagedLocalInstallation) throws -> RepairWitness {
+        do { return try repairWitness(for: installation, observed: HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: installation.root))) }
+        catch { throw repairUnavailable }
+    }
+    static func repairWitness(for installation: ManagedLocalInstallation, observed: InstalledHostSnapshot,
+        existingBrowserTrust: (Data, Data, String) throws -> Bool = HostSetupRunner.existingBrowserTrust) throws -> RepairWitness {
+        guard observed.installation == installation, observed.registered, observed.ready || observed.stopped,
+              let origin = URLComponents(string: installation.origin), origin.scheme == "https", let hostname = origin.host,
+              let fingerprint = observed.caFingerprint,
+              let caPath = observed.caCertificate,
+              caPath == URL(fileURLWithPath: installation.home).appendingPathComponent("config/tls/ca.crt").path else { throw repairUnavailable }
+        let ca = try PackageProcess.readOwned(URL(fileURLWithPath: caPath), limit: 32_768)
+        let leaf = try PackageProcess.readOwned(URL(fileURLWithPath: installation.home).appendingPathComponent("config/tls/leaf.crt"), limit: 32_768)
+        guard let pem = String(data: ca, encoding: .ascii) else { throw repairUnavailable }
+        let (_, der) = try MachineTrust.certificate(pem)
+        let actual = MachineTrust.digest(der).uppercased().enumerated()
+            .map { ($0.offset > 0 && $0.offset % 2 == 0 ? ":" : "") + String($0.element) }.joined()
+        let host = hostname.hasPrefix("[") && hostname.hasSuffix("]") ? String(hostname.dropFirst().dropLast()) : hostname
+        guard actual == fingerprint, try existingBrowserTrust(ca, leaf, host) else { throw repairUnavailable }
+        return RepairWitness(installation: installation, caFingerprint: fingerprint,
+                             caSHA256: MachineTrust.digest(ca), leafSHA256: MachineTrust.digest(leaf))
+    }
+    public static func verifyRepair(_ expected: RepairWitness) throws {
+        guard try repairWitness(for: expected.installation) == expected else { throw repairUnavailable }
+    }
+    static func repairDecision(_ plan: BootstrapPlan, existing: RepairWitness?,
+        decide: (BootstrapPlan) throws -> BootstrapDecision,
+        verify: (RepairWitness) throws -> Void = verifyRepair) throws -> BootstrapDecision {
+        let choice = try decide(plan)
+        // Check after the person chooses Confirm, including after any channel
+        // re-plan. Choosing or cancelling a plan never performs setup.
+        if let existing, choice == .confirm || choice == .confirmPrivateFolder { try verify(existing) }
+        return choice
+    }
     public static var target: String {
         #if arch(arm64)
         return "darwin-aarch64"
@@ -52,14 +155,17 @@ public enum OnlineBootstrap {
         return "darwin-x86_64"
         #endif
     }
-    public static func bootstrapArguments(bootstrap: URL, result: URL, channel: ReleaseChannel?) -> [String] {
+    public static func bootstrapArguments(bootstrap: URL, result: URL, channel: ReleaseChannel?, existing: RepairWitness? = nil) -> [String] {
         var arguments = ["-B", "-I", bootstrap.path, "--confirm-pipe", "--repair", "--no-open", "--json", "--result-file", result.path]
         if let channel { arguments += ["--channel", channel.rawValue] }
+        if let existing { arguments += ["--adopt-existing", "--existing-home", existing.installation.home,
+                                        "--destination", existing.installation.root] }
         return arguments
     }
-    public static func install(resources: URL, channel: ReleaseChannel?, account: IntendedAccount,
+    public static func install(resources: URL, channel: ReleaseChannel?, account: IntendedAccount, existing: RepairWitness? = nil,
         decide: @escaping @Sendable (BootstrapPlan) throws -> BootstrapDecision) throws -> UserInstallReport {
         guard try PackageAccount.current() == account else { throw DER.invalid }
+        if let existing { try verifyRepair(existing) }
         let configuration = try JSONDecoder().decode(BootstrapConfiguration.self,
             from: Data(contentsOf: resources.appendingPathComponent("bootstrap.json")))
         let selected = try configuration.selectedPython(target: target)
@@ -94,14 +200,16 @@ public enum OnlineBootstrap {
               FileManager.default.isExecutableFile(atPath: interpreter.path), try PackageAccount.current() == account else { throw DER.invalid }
         let resultFile = stage.appendingPathComponent("result.json")
         let (frame, status) = try PackageProcess.exchange(interpreter.path,
-            bootstrapArguments(bootstrap: bootstrap, result: resultFile, channel: channel),
+            bootstrapArguments(bootstrap: bootstrap, result: resultFile, channel: channel, existing: existing),
             log: stage.appendingPathComponent("setup.log"), timeout: 1800) { input, output, deadline, running in
                 try exchange(input: input, output: output, deadline: deadline, running: running,
                     channel: channel, checkAccount: {
                         guard try PackageAccount.current() == account else {
                             throw PackageFailure.refused("The signed-in account changed. Setup has kept its existing operation.")
                         }
-                    }, decide: decide)
+                    }, decide: { plan in
+                        try repairDecision(plan, existing: existing, decide: decide)
+                    })
             }
         let data = try PackageProcess.readOwned(resultFile, limit: 1_048_576)
         let result = try confirmedResult(frame: frame, file: data, status: status)
@@ -120,6 +228,10 @@ public enum OnlineBootstrap {
         // network validation. Extra online release fields do not weaken it.
         let installed = try HostSetupResult(data: data, destination: URL(fileURLWithPath: root))
         let report = try connectionReport(installed, account: account)
+        if let existing {
+            guard report.installation == existing.installation, report.trust == nil else { throw repairUnavailable }
+            try verifyRepair(existing)
+        }
         confirmed = true
         return report
     }

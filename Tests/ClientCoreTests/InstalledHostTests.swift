@@ -25,4 +25,14 @@ final class InstalledHostTests: XCTestCase {
         let invalid = Data(#"{"root":"/example/../other","home":"/example/data","origin":"https://localhost"}"#.utf8)
         XCTAssertThrowsError(try JSONDecoder().decode(ManagedLocalInstallation.self, from: invalid))
     }
+    func testInstalledObservationRetainsCanonicalCertificateWitness() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: observation(ready: true)) as? [String: Any])
+        let fingerprint = Array(repeating: "AB", count: 32).joined(separator: ":")
+        value["network"] = ["origin": "https://localhost:8941", "caCertificate": "/example/data/config/tls/ca.crt",
+                            "caFingerprint": fingerprint]
+        let result = try InstalledHostSnapshot(data: JSONSerialization.data(withJSONObject: value), root: URL(fileURLWithPath: "/example/install"))
+        XCTAssertEqual(result.caCertificate, "/example/data/config/tls/ca.crt")
+        XCTAssertEqual(result.caFingerprint, fingerprint)
+        XCTAssertTrue(result.ready)
+    }
 }

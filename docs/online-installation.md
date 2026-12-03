@@ -20,6 +20,32 @@ than a separate browser shortcut.
 
 ## Ownership and recovery
 
+The native **Repair This Mac…** menu and the selected local computer's
+**Repair Amplifier…** control enter the same confirmation flow through the fixed
+installed Installer app. This same-account route is limited to a freshly observed
+local installation with already-verified HTTPS trust. The saved connection is a
+target, not proof: native checks its exact root, data home, origin, private CA and
+leaf before launch, after each Confirm choice, and at completion. The common
+bootstrap's restrictive `--existing-home` option is used with `--repair` and
+`--adopt-existing`; its existing target/selection checks reject a different or
+fresh installation before effects.
+
+This route sends no privileged-parent report and waits for no `TrustReply`.
+It neither adds trust nor changes the native app, saved connections or startup
+preferences. A missing/older helper, unreadable installation, unproved trust or
+changed certificate identity directs the person to the signed package in Apple
+Installer; it does not download, elevate or retry automatically. An uncertain
+canonical result remains uncertain. A stopped completion still defaults to
+**Done**. Root-owned helper/native-app replacement and new machine-wide trust
+remain the standard package's responsibility. A Sparkle-only client update
+cannot install this root-owned helper.
+
+There is no web-settings Repair command in the current native presentation
+bridge. Its layout/computer-menu messages retain presentation-only authority;
+the supported entry described here is in the native menu and local Settings.
+Source and normal native checks are separate from paired signed-package Repair
+acceptance.
+
 `PackageInstaller` treats the active GUI account as a candidate until the user
 confirms it. Root retains the exact UID/name/home and invalidates an attempt on
 any observed console-session change. The signed user process runs in that

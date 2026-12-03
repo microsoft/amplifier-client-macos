@@ -15,19 +15,32 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
     _ = PackageApplication.present(alert)
 }
 
-@MainActor private func userInstall(channel requested: ReleaseChannel?) throws {
+@MainActor private func userInstall(channel requested: ReleaseChannel?, repair: RepairWitness? = nil) throws {
     let account = try PackageAccount.current()
     guard try PackageAccount.current() == account, let resources = Bundle.main.resourceURL else {
         throw PackageFailure.refused("The signed-in account changed before setup began.")
     }
+    if repair != nil {
+        _ = try OnlineBootstrap.repairResources(bundle: Bundle.main.bundleURL)
+    }
     let report = try PackageApplication.perform(account: account) { decide in
-        let report = try OnlineBootstrap.install(resources: resources, channel: requested, account: account, decide: decide)
-        try PackageProcess.send(report, to: .standardOutput)
-        // The privileged owner deliberately sends no trust reply on cancellation.
-        // End this child with the canonical non-success exit before reading it.
-        if report.cancelled == true { throw PackageFailure.cancelled }
-        let reply = try JSONDecoder().decode(TrustReply.self, from: PackageProcess.readLine(.standardInput, maximum: 8192))
-        guard reply.ok, report.ok else { throw PackageFailure.refused(reply.message) }
+        let report = try OnlineBootstrap.install(resources: resources, channel: requested, account: account, existing: repair, decide: decide)
+        if let repair {
+            // Ordinary same-account repair has no privileged parent. Its
+            // existing trust must remain proved; never invent a TrustReply.
+            try report.validate(for: account)
+            if report.cancelled == true { throw PackageFailure.cancelled }
+            guard report.ok else { throw PackageFailure.refused(report.message) }
+            guard report.trust == nil, report.installation == repair.installation else {
+                throw OnlineBootstrap.repairUnavailable
+            }
+        } else {
+            try PackageProcess.send(report, to: .standardOutput)
+            // The privileged owner deliberately sends no trust reply on cancellation.
+            if report.cancelled == true { throw PackageFailure.cancelled }
+            let reply = try JSONDecoder().decode(TrustReply.self, from: PackageProcess.readLine(.standardInput, maximum: 8192))
+            guard reply.ok, report.ok else { throw PackageFailure.refused(reply.message) }
+        }
         guard try PackageAccount.current() == account else { throw PackageFailure.refused("The account changed. Open Amplifier normally in the intended account.") }
         if let trust = report.trust, try !MachineTrust.verifyInstalled(trust) {
             throw PackageFailure.refused("Amplifier is installed, but this account's secure connection has not been confirmed. The existing installation and trust receipt are kept.")
@@ -116,6 +129,11 @@ private func privilegedInstall(channel: ReleaseChannel?) throws {
 
 @MainActor private func main() throws {
     let arguments = Array(CommandLine.arguments.dropFirst())
+    if arguments.count == 2, arguments[0] == "repair" {
+        let witness = try RepairWitness(data: Data(arguments[1].utf8))
+        try userInstall(channel: nil, repair: witness)
+        return
+    }
     if arguments.count == 2, arguments[0] == "remove-trust" {
         guard geteuid() == 0, Bundle.main.bundleURL.path == installedBundle else {
             throw PackageFailure.refused("Administrative cleanup must use the installed signed helper.")

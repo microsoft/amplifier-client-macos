@@ -20,7 +20,7 @@ let package = Package(
         .executableTarget(name: "PackageInstaller", dependencies: ["PackageInstallerKit"]),
         .target(name: "HostSetupKit", dependencies: ["ClientCore", "HostProcess"]),
         .executableTarget(name: "HostSetupApp", dependencies: ["HostSetupKit", "ClientCore"]),
-        .executableTarget(name: "AmplifierApp", dependencies: ["ClientCore", "HostSetupKit", "WorkspaceKit", .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS]))],
+        .executableTarget(name: "AmplifierApp", dependencies: ["ClientCore", "HostSetupKit", "PackageInstallerKit", "WorkspaceKit", .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS]))],
                           resources: [.copy("Resources")],
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"], .when(platforms: [.macOS]))]),
         .testTarget(name: "ClientCoreTests", dependencies: ["ClientCore"]),

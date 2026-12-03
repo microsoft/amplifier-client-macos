@@ -1,5 +1,22 @@
 # Contract and host compatibility record
 
+## Same-account native Repair source candidate (2026-12-03)
+
+The existing installed Installer gains an explicit same-account Repair role,
+sharing the canonical confirmation flow and read-only effective trust check.
+The app captures a freshly observed managed local identity and certificate
+witness; the helper revalidates it after each confirmation and at completion.
+It consumes the shared bootstrap's restrictive `--existing-home` option with
+`--repair --adopt-existing`, preserving canonical target/selection authority.
+The matching common bootstrap is required; no older command fallback exists.
+
+This role has no privileged parent or trust import. An unproved connection,
+missing helper or required new trust stays on the ordinary signed-package path.
+The retained helper must be delivered by the paired package; native-only Sparkle
+delivery cannot update it. Native menu/local Settings are the entry points;
+the presentation bridge grants no web Repair action. Source tests, native CI,
+signing, paired Repair and kept-device adoption are distinct evidence.
+
 ## Native unsent-draft candidate (2026-12-03)
 
 The private native journal has an optional `composerDraft` beside its existing
