@@ -52,6 +52,99 @@ MainActor.assumeIsolated {
     precondition(launchNotifications == 1,
                  "Another package alert must reuse the completed application launch")
 
+    @MainActor func decision(defaultButton: Int, finalKey: UInt16, expected: NSApplication.ModalResponse) {
+        let alert = NSAlert(); alert.messageText = "Owned installer decision check"
+        alert.addButton(withTitle: "Open Amplifier"); alert.addButton(withTitle: "Done")
+        var ticks = 0
+        @MainActor func key(_ code: UInt16, repeated: Bool) -> NSEvent {
+            let text = code == 53 ? "\u{1b}" : code == 76 ? "\u{3}" : "\r"
+            return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: alert.window.windowNumber, context: nil, characters: text,
+                charactersIgnoringModifiers: text, isARepeat: repeated, keyCode: code)!
+        }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                ticks += 1
+                precondition(application.modalWindow === alert.window)
+                if ticks == 1 {
+                    // Observe AppKit's actual modal configuration before any
+                    // synthetic decision; never emit titles or responder text.
+                    let defaultCell = alert.window.defaultButtonCell
+                    let defaultIndex = defaultCell.flatMap { cell in alert.buttons.firstIndex { $0.cell === cell } }
+                    let responder = alert.window.firstResponder
+                    let responderIndex = alert.buttons.firstIndex { $0 === responder }
+                    let responderKind = responder == nil ? "none" : responder is NSButton ? "button"
+                        : responder is NSTextView ? "text-editor" : responder is NSView ? "view" : "other"
+                    let buttons = alert.buttons.enumerated().map { index, button -> [String: Any] in
+                        let equivalent = button.keyEquivalent
+                        return ["index": index,
+                            "keyEquivalent": equivalent.isEmpty ? "none" : equivalent == "\r" ? "return"
+                                : equivalent == "\u{1b}" ? "escape" : "other",
+                            "modifierMask": button.keyEquivalentModifierMask.rawValue,
+                            "enabled": button.isEnabled]
+                    }
+                    let facts: [String: Any] = ["phase": "first-modal-tick", "applicationActive": application.isActive,
+                        "defaultCell": defaultIndex.map { String($0) } ?? (defaultCell == nil ? "none" : "other"),
+                        "firstResponderKind": responderKind,
+                        "firstResponderRelation": responderIndex.map { "button-\($0)" }
+                            ?? (responder == nil ? "none" : responder === alert.window ? "window" : "other"),
+                        "buttons": buttons]
+                    let record = try! JSONSerialization.data(withJSONObject: facts, options: .sortedKeys)
+                    FileHandle.standardError.write(Data("MODAL_CONFIGURATION: ".utf8) + record + Data("\n".utf8))
+                }
+                if ticks <= 2 {
+                    for code in [UInt16(36), 76, 53] {
+                        precondition(PackageApplication.decisionEvent(key(code, repeated: true),
+                            alert: alert, cancelButton: 1) == nil, "The product handler must consume held decisions without choosing an action")
+                    }
+                } else if ticks == 3 {
+                    let button = alert.buttons[defaultButton]
+                    precondition(alert.window.defaultButtonCell != nil
+                        && alert.window.defaultButtonCell === button.cell && button.isEnabled,
+                        "The displayed modal alert must retain the selected enabled default cell")
+                    let event = key(finalKey, repeated: false)
+                    let forwarded = PackageApplication.decisionEvent(event, alert: alert, cancelButton: 1)
+                    if finalKey == 53 {
+                        precondition(forwarded == nil, "Fresh Escape must use the product handler's Cancel action")
+                    } else {
+                        precondition(forwarded === event, "Fresh Return and Enter must pass through the product handler unchanged")
+                        // Default-button actions and key-equivalent lookup are
+                        // distinct AppKit paths. Exercise the selected button's
+                        // normal action here, not physical Return dispatch.
+                        button.performClick(nil)
+                    }
+                } else if ticks >= 20 { application.abortModal() }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        defer { timer.invalidate() }
+        // Match userInstall's activation request. The hosted executable can
+        // remain inactive: qualify the product handler, displayed default cell
+        // and native action, not WindowServer/local-monitor keyboard delivery.
+        application.activate(ignoringOtherApps: true)
+        let result = PackageApplication.present(alert, defaultButton: defaultButton, cancelButton: 1)
+        precondition(ticks >= 3 && result == expected,
+                     "The selected native default action or product Escape handler must return its normal modal result: default=\(defaultButton), key=\(finalKey), ticks=\(ticks), actual=\(result.rawValue), expected=\(expected.rawValue), active=\(application.isActive)")
+        precondition(!alert.window.isVisible && application.modalWindow == nil)
+    }
+    decision(defaultButton: 0, finalKey: 36, expected: .alertFirstButtonReturn)
+    decision(defaultButton: 0, finalKey: 76, expected: .alertFirstButtonReturn)
+    decision(defaultButton: 0, finalKey: 53, expected: .alertSecondButtonReturn)
+    decision(defaultButton: 1, finalKey: 36, expected: .alertSecondButtonReturn)
+    decision(defaultButton: 1, finalKey: 76, expected: .alertSecondButtonReturn)
+    decision(defaultButton: 1, finalKey: 53, expected: .alertSecondButtonReturn)
+
+    let channels = PackageChannelChoice(selected: nil)
+    let row = channels.view.arrangedSubviews[0] as! NSStackView
+    let summary = row.arrangedSubviews[0] as! NSTextField
+    let change = row.arrangedSubviews[1] as! NSPopUpButton
+    precondition(channels.selected == nil && summary.stringValue == "Channel: Use the saved channel")
+    change.selectItem(at: 3); application.sendAction(change.action!, to: change.target, from: change)
+    precondition(channels.selected == .preview && summary.stringValue == "Channel: Preview")
+    change.selectItem(at: 1); application.sendAction(change.action!, to: change.target, from: change)
+    precondition(channels.selected == nil, "Keeping the existing choice must not become an explicit Recommended override")
+    precondition(PackageChannelChoice(selected: .experimental).selected == .experimental)
+
     func progressIsClosed() {
         precondition(application.modalWindow == nil)
         precondition(!application.windows.contains {
@@ -117,5 +210,5 @@ MainActor.assumeIsolated {
     catch { preconditionFailure("Settled failure must release the presentation guard") }
     progressIsClosed()
     precondition(launchNotifications == 1)
-    print("PASS: package launch and responsive single-operation progress, immediate success/error and cleanup")
+    print("PASS: package launch, native default-button configuration/action and decision handler, channel override and responsive single-operation progress with cleanup; physical Return/Enter delivery and foreground keyboard admission not exercised")
 }

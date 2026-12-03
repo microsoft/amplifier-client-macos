@@ -15,6 +15,20 @@ continuity. It adds no host wire interface, webpage checkpoint, workspace
 restoration or unattended Sparkle behavior. Native source CI and actual signed
 client adoption remain separate evidence.
 
+## Installer decision presentation candidate (2026-12-03)
+
+The package's account confirmation and completion share explicit Return/Escape
+handling, ignore held-key repeats across app-owned alerts and keep a stopped
+host stopped by default. Channel changes remain explicit overrides; the current
+bootstrap cannot provide a preview before invocation, so the UI states the
+saved/default policy instead of claiming a detected channel or install action.
+The paired signed helper processes exchange a typed pre-effect cancellation
+with no trust/readiness/handoff, and retain a non-success package exit without
+the native error alert. Apple Installer's own package outcome remains separate.
+This consumes the unchanged Unified bootstrap interface and changes no lifecycle
+or trust authority. Source checks, actual AppKit interaction, signing and public
+delivery remain distinct; see [online installation](online-installation.md).
+
 ## Standard online package candidate (2026-12-01)
 
 The standard package consumes Unified's canonical bootstrap and public

@@ -6,6 +6,31 @@ import ClientCore
 @testable import PackageInstallerKit
 
 final class LegacyConnectionTests: XCTestCase {
+    func testCancellationRoundTripsWithoutReadinessTrustOrHandoff() throws {
+        let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+        let report = UserInstallReport.cancellation(account: account)
+        let encoded = try JSONEncoder().encode(report)
+        let decoded = try JSONDecoder().decode(UserInstallReport.self, from: encoded)
+        try decoded.validate(for: account)
+        XCTAssertEqual(decoded.cancelled, true)
+        XCTAssertFalse(decoded.ok); XCTAssertFalse(decoded.ready); XCTAssertFalse(decoded.stopped)
+        XCTAssertFalse(decoded.canOpen); XCTAssertNil(decoded.trust); XCTAssertNil(decoded.installation)
+        XCTAssertEqual(PackageFailure.cancelledExitStatus, 2)
+        XCTAssertThrowsError(try decoded.validate(for:
+            IntendedAccount(uid: 502, gid: 20, name: "other", home: "/Users/other")))
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let changes: [[String: Any]] = [["schemaVersion": 2], ["ok": true], ["ready": true],
+            ["stopped": true], ["launcher": "/example/launcher"],
+            ["installation": ["root": "/example", "home": "/example/home", "origin": "https://localhost:8941"]],
+            ["trust": ["schemaVersion": 1, "installationID": String(repeating: "a", count: 32),
+                "root": "/example", "home": "/example/home", "origin": "https://localhost:8941",
+                "caSHA256": String(repeating: "a", count: 64), "caPEM": "fixture", "leafPEM": "fixture"]]]
+        for change in changes {
+            let data = try JSONSerialization.data(withJSONObject: value.merging(change) { _, new in new })
+            XCTAssertThrowsError(try JSONDecoder().decode(UserInstallReport.self, from: data).validate(for: account))
+        }
+    }
+
     private func installed(kind: String? = "consumer", fingerprint: String? = nil) throws -> HostSetupResult {
         let base = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-legacy-connection-" + UUID().uuidString)

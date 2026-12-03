@@ -23,7 +23,7 @@ import qualify_online_installer as fixture
 class NativeWindowTests(unittest.TestCase):
     """Execute the same bounded JXA selector with finite accessibility objects."""
     def select(self, windows, *, action='inspect', title='Set up Amplifier for runner',
-               button='Continue', pid='123'):
+               button='Continue setup', pid='123'):
         script = r'''
 const input = JSON.parse(process.argv[1]);
 const clicks = [];
@@ -50,7 +50,7 @@ catch (error) { console.log(JSON.stringify({error:error.message,clicks:clicks}))
     def prompt(self, title='Set up Amplifier for runner', *, enabled=True):
         return {'role': 'AXWindow', 'name': 'Amplifier Installer', 'children': [
             {'role': 'AXStaticText', 'text': title},
-            {'role': 'AXButton', 'name': 'Continue', 'enabled': enabled}]}
+            {'role': 'AXButton', 'name': 'Continue setup', 'enabled': enabled}]}
 
     def test_missing_window_preserves_count_without_claiming_confirmation(self):
         result = self.select([])
@@ -66,11 +66,11 @@ catch (error) { console.log(JSON.stringify({error:error.message,clicks:clicks}))
         self.assertEqual(len(observed['value']['windowSummaries']), 2)
         self.assertEqual(observed['clicks'], [])
         clicked = self.select(windows, action='click')
-        self.assertEqual(clicked['clicks'], ['Continue'])
+        self.assertEqual(clicked['clicks'], ['Continue setup'])
         self.assertTrue(clicked['value']['frontmost'])
 
     def test_ambiguous_windows_or_buttons_never_clicked(self):
-        repeated = self.prompt(); repeated['children'].append({'role': 'AXButton', 'name': 'Continue'})
+        repeated = self.prompt(); repeated['children'].append({'role': 'AXButton', 'name': 'Continue setup'})
         for windows in [[self.prompt(), self.prompt()], [repeated]]:
             with self.subTest(windows=windows):
                 result = self.select(windows, action='click')
@@ -1701,14 +1701,14 @@ class FirstConfirmationObservationTests(unittest.TestCase):
         journey = self.observation()
         title = 'Set up Amplifier for runner'
         view = {'present': True, 'pid': 123, 'texts': [title, 'PRIVATE-EXTRA-TEXT'],
-                'buttons': [{'name': 'Continue', 'enabled': True}]}
+                'buttons': [{'name': 'Continue setup', 'enabled': True}]}
         with (patch.object(fixture.time, 'monotonic', return_value=0),
               patch.object(fixture.pwd, 'getpwuid', return_value=SimpleNamespace(pw_name='runner')),
               patch.object(journey, 'window', return_value=view) as window,
               patch.object(journey, 'sample_installer_wait') as sample,
               patch.object(journey, 'first_confirmation_snapshot', return_value={'available': True}) as snapshot):
             journey.observe_first_confirmation()
-        window.assert_called_once_with(button='Continue', title=title, deadline=90)
+        window.assert_called_once_with(button='Continue setup', title=title, deadline=90)
         snapshot.assert_called_once_with(90)
         sample.assert_not_called()
         self.assertTrue(journey.report['firstConfirmationObserved'])
@@ -1723,9 +1723,9 @@ class FirstConfirmationObservationTests(unittest.TestCase):
             self.assertLessEqual(seconds, 90.0 - clock.now)
             clock.now += seconds
         def window(**kwargs):
-            self.assertEqual(kwargs, {'button': 'Continue', 'title': title, 'deadline': 90.0})
+            self.assertEqual(kwargs, {'button': 'Continue setup', 'title': title, 'deadline': 90.0})
             return {'present': clock.now >= 85.0, 'pid': 123, 'texts': [title],
-                    'buttons': [{'name': 'Continue', 'enabled': True}]}
+                    'buttons': [{'name': 'Continue setup', 'enabled': True}]}
         def sample(deadline):
             samples.append((clock.now, deadline))
             clock.now += 1.0

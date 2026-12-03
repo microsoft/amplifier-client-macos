@@ -1276,8 +1276,8 @@ class Journey:
         try:
             while time.monotonic() < deadline:
                 require(self.installer.poll() is None, 'Installer exited before its native confirmation')
-                view = self.window(button='Continue', title=title, deadline=deadline)
-                if view.get('present') and any(b['name'] == 'Continue' and b['enabled'] for b in view['buttons']):
+                view = self.window(button='Continue setup', title=title, deadline=deadline)
+                if view.get('present') and any(b['name'] == 'Continue setup' and b['enabled'] for b in view['buttons']):
                     require(title in view.get('texts', []), 'The native confirmation is for another operation')
                     self.report['firstConfirmationObserved'] = True
                     capture()
@@ -1390,8 +1390,8 @@ class Journey:
         if observation:
             self.observe_first_confirmation()
             return
-        view = self.wait_button('Continue', title='Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name, seconds=90)
-        self.window('click', 'Continue', view['pid'], 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name)
+        view = self.wait_button('Continue setup', title='Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name, seconds=90)
+        self.window('click', 'Continue setup', view['pid'], 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name)
         self.phase = 'native-package-ready'
         view = self.wait_button('Done', title='Amplifier is ready', seconds=1800)
         self.window('click', 'Done', view['pid'], 'Amplifier is ready')
@@ -1499,7 +1499,7 @@ def parse_args(argv=None):
     parser.add_argument('--desktop-original')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--observe-first-confirmation', action='store_true',
-                        help='Read the first confirmation only; no Continue or API credential')
+                        help='Read the first confirmation only; no setup confirmation or API credential')
     modes.add_argument('--desktop-only', action='store_true',
                        help='Launch only retained signed17 in a fresh hosted Intel account; no Installer or key')
     parser.add_argument('--state-owner', type=Path)

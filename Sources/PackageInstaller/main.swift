@@ -11,7 +11,8 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
 @MainActor private func alert(_ title: String, _ message: String) {
     _ = PackageApplication.shared
     let alert = NSAlert(); alert.messageText = title; alert.informativeText = message
-    alert.addButton(withTitle: "OK"); NSApp.activate(ignoringOtherApps: true); alert.runModal()
+    alert.addButton(withTitle: "OK"); NSApp.activate(ignoringOtherApps: true)
+    _ = PackageApplication.present(alert)
 }
 
 @MainActor private func userInstall(channel requested: ReleaseChannel?) throws {
@@ -19,18 +20,18 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
     let application = PackageApplication.shared
     let confirmation = NSAlert()
     confirmation.messageText = "Set up Amplifier for \(account.name)"
-    confirmation.informativeText = "Set up or repair Amplifier for this signed-in account. Your chats, settings and update preferences stay in place. Installer will allow this installation's local secure connection for all users of this Mac."
-    confirmation.addButton(withTitle: "Continue"); confirmation.addButton(withTitle: "Cancel")
-    let channels = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 360, height: 28))
-    channels.addItems(withTitles: ["Keep current choice (Recommended for a new install)", "Recommended", "Preview", "Experimental"])
-    channels.setAccessibilityLabel("Release channel")
-    if let requested { channels.selectItem(at: ReleaseChannel.allCases.firstIndex(of: requested)! + 1) }
-    confirmation.accessoryView = channels; application.activate(ignoringOtherApps: true)
-    guard confirmation.runModal() == .alertFirstButtonReturn else {
-        throw PackageFailure.refused("Installation was cancelled before setup began.")
+    confirmation.informativeText = "Set up Amplifier for this signed-in account. Your chats, settings and update preferences stay in place. If needed, Installer will allow this installation’s secure local connection for all users of this Mac."
+    confirmation.addButton(withTitle: "Continue setup"); confirmation.addButton(withTitle: "Cancel")
+    let channels = PackageChannelChoice(selected: requested)
+    confirmation.accessoryView = channels.view; application.activate(ignoringOtherApps: true)
+    guard PackageApplication.present(confirmation, cancelButton: 1) == .alertFirstButtonReturn else {
+        guard try PackageAccount.current() == account else {
+            throw PackageFailure.refused("The signed-in account changed before setup began.")
+        }
+        try PackageProcess.send(UserInstallReport.cancellation(account: account), to: .standardOutput)
+        throw PackageFailure.cancelled
     }
-    let channel = channels.indexOfSelectedItem == 0 ? nil : ReleaseChannel.allCases[channels.indexOfSelectedItem - 1]
-    confirmation.window.orderOut(nil)
+    let channel = channels.selected
     guard try PackageAccount.current() == account, let resources = Bundle.main.resourceURL else {
         throw PackageFailure.refused("The signed-in account changed before setup began.")
     }
@@ -56,7 +57,10 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
             ? "Amplifier is in Applications. Closing a window keeps work running; Quit stops this Mac’s service after confirmation."
             : "Open Amplifier to start this Mac’s service. Choose Done to leave it stopped."
         finish.addButton(withTitle: "Open Amplifier"); finish.addButton(withTitle: "Done")
-        if finish.runModal() == .alertFirstButtonReturn {
+        // A stopped installation stays stopped on Return or Escape. Starting it
+        // remains the explicit Open choice, never a trailing setup keystroke.
+        if PackageApplication.present(finish, defaultButton: report.stopped ? 1 : 0,
+                                      cancelButton: 1) == .alertFirstButtonReturn {
             guard NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Amplifier.app")) else {
                 throw PackageFailure.refused("Amplifier is installed. Open it from Applications when you are ready.")
             }
@@ -74,6 +78,8 @@ private func privilegedInstall(channel: ReleaseChannel?) throws {
     process.arguments = fence.account.command(executable: executable, channel: channel)
     process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
     let output = Pipe(), input = Pipe()
+    let ended = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in ended.signal() }
     process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
     try fence.check(); try process.run()
     try output.fileHandleForWriting.close(); try input.fileHandleForReading.close()
@@ -89,27 +95,33 @@ private func privilegedInstall(channel: ReleaseChannel?) throws {
     guard received.wait(timeout: .now() + 2100) == .success, let result = box.result else {
         throw PackageFailure.refused("Setup has not confirmed completion. Its existing operation is kept; inspect it before another attempt.")
     }
+    var cancelled = false
     do {
         let report = try JSONDecoder().decode(UserInstallReport.self, from: result.get())
-        guard report.schemaVersion == 1, report.account == fence.account else {
-            throw PackageFailure.refused("Setup returned a result for another account. No trust change was made.")
-        }
+        try report.validate(for: fence.account)
         try fence.check()
-        guard report.ok else { throw PackageFailure.refused(report.message) }
-        if let trust = report.trust {
-            guard report.ready else { throw PackageFailure.refused("Setup has not confirmed that Amplifier is ready.") }
-            try MachineTrust.install(trust, account: fence.account, directory: trustDirectory)
+        cancelled = report.cancelled == true
+        if !cancelled {
+            guard report.ok else { throw PackageFailure.refused(report.message) }
+            if let trust = report.trust {
+                guard report.ready else { throw PackageFailure.refused("Setup has not confirmed that Amplifier is ready.") }
+                try MachineTrust.install(trust, account: fence.account, directory: trustDirectory)
+            }
+            try PackageProcess.send(TrustReply(ok: true, message: report.message), to: input.fileHandleForWriting)
         }
-        try PackageProcess.send(TrustReply(ok: true, message: report.message), to: input.fileHandleForWriting)
     } catch {
         try? PackageProcess.send(TrustReply(ok: false, message: error.localizedDescription), to: input.fileHandleForWriting)
         throw error
     }
     // Keep Installer's outcome coupled to the user's actual leaf verification.
-    let ended = DispatchSemaphore(value: 0)
-    process.terminationHandler = { _ in ended.signal() }
     if process.isRunning, ended.wait(timeout: .now() + 900) != .success {
         throw PackageFailure.refused("The user has not confirmed the final result. Open Amplifier normally to inspect it.")
+    }
+    if cancelled {
+        guard process.terminationStatus == PackageFailure.cancelledExitStatus else {
+            throw PackageFailure.refused("Setup did not confirm cancellation. Check its result before trying again.")
+        }
+        throw PackageFailure.cancelled
     }
     guard process.terminationStatus == 0 else { throw PackageFailure.refused("Amplifier's final connection check was not confirmed.") }
 }
@@ -136,6 +148,13 @@ private func privilegedInstall(channel: ReleaseChannel?) throws {
 }
 MainActor.assumeIsolated {
     do { try main() }
+    catch PackageFailure.cancelled {
+        // Apple package scripts have no cancelled result. Keep a distinct
+        // non-success exit and fixed explanation; never claim host readiness or
+        // turn an explicit pre-effect Cancel into a native error alert.
+        fputs(PackageFailure.cancelled.localizedDescription + "\n", stderr)
+        exit(PackageFailure.cancelledExitStatus)
+    }
     catch {
         if getuid() != 0 { alert("Setup needs attention", error.localizedDescription) }
         // Only a bounded public explanation reaches Installer's log.
