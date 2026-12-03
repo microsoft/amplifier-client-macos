@@ -24,19 +24,24 @@ import CoreFoundation
         if let cancelButton, cancelButton != defaultButton { alert.buttons[cancelButton].keyEquivalent = "\u{1b}" }
         alert.window.defaultButtonCell = alert.buttons[defaultButton].cell as? NSButtonCell
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.window === alert.window, RunLoop.current.currentMode != .eventTracking else { return event }
-            if blocksRepeatedDecision(event) { return nil }
-            if event.keyCode == 53, let cancelButton {
-                alert.buttons[cancelButton].performClick(nil)
-                return nil
-            }
-            return event
+            decisionEvent(event, alert: alert, cancelButton: cancelButton)
         }
         defer {
             if let monitor { NSEvent.removeMonitor(monitor) }
             alert.window.orderOut(nil)
         }
         return alert.runModal()
+    }
+
+    /// The local monitor's decision rule, separate from WindowServer delivery.
+    static func decisionEvent(_ event: NSEvent, alert: NSAlert, cancelButton: Int?) -> NSEvent? {
+        guard event.window === alert.window, RunLoop.current.currentMode != .eventTracking else { return event }
+        if blocksRepeatedDecision(event) { return nil }
+        if event.keyCode == 53, let cancelButton {
+            alert.buttons[cancelButton].performClick(nil)
+            return nil
+        }
+        return event
     }
 
     static func blocksRepeatedDecision(_ event: NSEvent) -> Bool {

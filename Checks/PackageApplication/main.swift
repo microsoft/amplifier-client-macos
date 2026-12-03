@@ -67,17 +67,23 @@ MainActor.assumeIsolated {
                 ticks += 1
                 precondition(application.modalWindow === alert.window)
                 if ticks <= 2 {
-                    for code in [UInt16(36), 76, 53] { application.sendEvent(key(code, repeated: true)) }
+                    for code in [UInt16(36), 76, 53] {
+                        precondition(PackageApplication.decisionEvent(key(code, repeated: true),
+                            alert: alert, cancelButton: 1) == nil, "Held decisions must be consumed before key-equivalent dispatch")
+                    }
                 } else if ticks == 3 {
-                    application.sendEvent(key(finalKey, repeated: false))
+                    if let event = PackageApplication.decisionEvent(key(finalKey, repeated: false), alert: alert, cancelButton: 1) {
+                        precondition(alert.window.performKeyEquivalent(with: event),
+                                     "The configured fresh default must have a real AppKit key equivalent")
+                    }
                 } else if ticks >= 20 { application.abortModal() }
             }
         }
         RunLoop.main.add(timer, forMode: .modalPanel)
         defer { timer.invalidate() }
-        // Match userInstall's activation request. A hosted command-line check
-        // may remain inactive; deliver synthetic input through AppKit's event
-        // dispatcher, without claiming physical foreground keyboard admission.
+        // Match userInstall's activation request. The hosted executable can
+        // remain inactive: qualify the product handler and real NSWindow key
+        // equivalent separately, not WindowServer/local-monitor delivery.
         application.activate(ignoringOtherApps: true)
         let result = PackageApplication.present(alert, defaultButton: defaultButton, cancelButton: 1)
         precondition(ticks >= 3 && result == expected,
@@ -165,5 +171,5 @@ MainActor.assumeIsolated {
     catch { preconditionFailure("Settled failure must release the presentation guard") }
     progressIsClosed()
     precondition(launchNotifications == 1)
-    print("PASS: package launch, explicit keyboard decisions, channel override and responsive single-operation progress with cleanup")
+    print("PASS: package launch, synthetic decision handler and native key equivalents, channel override and responsive single-operation progress with cleanup; physical keyboard admission not exercised")
 }
