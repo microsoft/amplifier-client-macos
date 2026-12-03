@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -610,7 +611,7 @@ assert Path({str(ready)!r}).exists()
         with patch.object(journey, 'run', return_value=SimpleNamespace(stdout='/another/program\n')) as run:
             with self.assertRaises(fixture.Refusal):
                 journey.window('click', 'Done', 123, 'Amplifier is ready')
-            run.assert_called_once_with(['/bin/ps', '-p', '123', '-o', 'comm='])
+            run.assert_called_once_with(['/bin/ps', '-p', '123', '-o', 'comm='], timeout=60)
         with patch.object(journey, 'run') as run:
             with self.assertRaises(fixture.Refusal):
                 journey.window('click', 'Done', None, 'Amplifier is ready')
@@ -695,6 +696,464 @@ assert Path({str(ready)!r}).exists()
             self.assertFalse(journey.report['cleanup']['trustRemoved'])
             self.assertFalse(journey.report['cleanup']['guestDisposalObservedByThisProcess'])
             self.assertIn('not attempted', journey.report['cleanup']['trustRemoval'])
+
+
+class FirstConfirmationObservationTests(unittest.TestCase):
+    def journey(self, root):
+        home = root / 'home'; home.mkdir()
+        private = home / 'Library/Caches/AmplifierOnlineQualification' / ('a' * 32)
+        private.mkdir(parents=True, mode=0o700)
+        output = root / 'result'; output.mkdir()
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.args = SimpleNamespace(observe_first_confirmation=True,
+            target='darwin-x86_64', expected_version='1.2.3', expected_source='a' * 40,
+            qualification_source='b' * 40, state_owner=root, native_source='c' * 40,
+            candidate_run=42, candidate_attempt=1)
+        journey.root = home / 'Library/Application Support/Amplifier'
+        journey.private = private; journey.output = output
+        journey.connection = private / 'connection.json'
+        journey.report = {'ok': False}; journey.phase = 'preflight'
+        journey.installer = None; journey.desktop = None; journey.desktop_app = None
+        journey.initialized = False; journey.installation_started = False
+        journey.registration_sha256 = None
+        return journey, home
+
+    def test_no_key_path_verifies_only_original_package_and_never_admits_installation_actions(self):
+        for outcome in ('observed', 'timeout'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve(); journey, home = self.journey(root)
+                package = root / 'original.pkg'
+                acquisition = unittest.mock.Mock(return_value={'artifactId': 42})
+                handoff = SimpleNamespace(Github=lambda: SimpleNamespace(artifact=acquisition))
+                package_owner = SimpleNamespace(shared_module=lambda *args: handoff)
+                installer = SimpleNamespace(poll=lambda: None)
+                original_stat = Path.stat
+                def stat(path, *args, **kwargs):
+                    if str(path) == '/dev/console':
+                        return SimpleNamespace(st_uid=os.getuid())
+                    return original_stat(path, *args, **kwargs)
+                observed = unittest.mock.Mock(side_effect=(
+                    TimeoutError('The original confirmation remained unavailable')
+                    if outcome == 'timeout' else None))
+                with ExitStack() as stack:
+                    for context in (
+                        patch.object(Path, 'home', return_value=home), patch.object(Path, 'stat', stat),
+                        patch.object(fixture, 'CHROME', root / 'absent-browser'),
+                        patch.object(fixture, 'INSTALLED', root / 'absent-installer'),
+                        patch.object(fixture, 'INSTALLED_DESKTOP', root / 'absent-desktop'),
+                        patch.object(fixture.platform, 'machine', return_value='x86_64'),
+                        patch.object(fixture, 'intel_host'), patch.object(fixture.common, 'hosted_guard'),
+                        patch.object(fixture.common, 'preflight_state_owner'),
+                        patch.object(fixture.common, 'module', return_value=package_owner),
+                        patch.object(fixture, 'check_candidate', return_value=({'asset': {}}, package)),
+                        patch.object(fixture.subprocess, 'Popen', return_value=installer),
+                        patch.object(journey, 'run', return_value=SimpleNamespace(stdout='', returncode=0)),
+                        patch.object(journey, 'observe_first_confirmation', observed),
+                    ):
+                        stack.enter_context(context)
+                    prohibited = {name: stack.enter_context(patch.object(journey, name)) for name in (
+                        'prepare_desktop', 'desktop_execution', 'wait_button', 'window',
+                        'state', 'trust_receipt', 'browser')}
+                    if outcome == 'timeout':
+                        with self.assertRaises(TimeoutError):
+                            journey.execute('')
+                    else:
+                        journey.execute('')
+                    observed.assert_called_once_with()
+                    acquisition.assert_called_once()
+                    self.assertEqual(acquisition.call_args.kwargs['workflows'], ['online-installer-candidate.yml'])
+                    self.assertEqual(acquisition.call_args.kwargs['name'], 'amplifier-online-installer-macos')
+                    fixture.subprocess.Popen.assert_called_once_with(
+                        ['sudo', '-n', '/usr/sbin/installer', '-pkg', str(package), '-target', '/'],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    commands = [call.args[0] for call in journey.run.call_args_list]
+                    self.assertIn(['pkgutil', '--check-signature', package], commands)
+                    self.assertIn(['xcrun', 'stapler', 'validate', package], commands)
+                    self.assertIn(['spctl', '--assess', '--type', 'install', '--verbose=2', package], commands)
+                    for operation in prohibited.values():
+                        operation.assert_not_called()
+                self.assertFalse(journey.report['ok'])
+                self.assertFalse(journey.connection.exists())
+                self.assertFalse((journey.output / 'private-cleanup.json').exists())
+                self.assertTrue(journey.installation_started)
+
+    def test_observation_cleanup_never_claims_or_performs_service_trust_or_model_cleanup(self):
+        for exit_code in (None, 7):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve(); journey, home = self.journey(root)
+                journey.installer = SimpleNamespace(poll=lambda: exit_code)
+                # Even contradictory later-stage flags cannot admit ordinary
+                # cleanup effects in the explicitly observation-only mode.
+                journey.initialized = True; journey.installation_started = True
+                journey.root.mkdir(parents=True)
+                (journey.root / 'consumer-installation.json').write_text('{}')
+                journey.report['failure'] = {'phase': 'native-package-install', 'errorType': 'TimeoutError'}
+                with (patch.object(journey, 'state') as state,
+                      patch.object(journey, 'run') as run,
+                      patch.object(journey, 'trust_receipt') as trust,
+                      patch.dict(os.environ, {'RUNNER_TEMP': temporary})):
+                    journey.finish()
+                state.assert_not_called(); run.assert_not_called(); trust.assert_not_called()
+                self.assertFalse(journey.report['ok'])
+                self.assertEqual(journey.report['failure']['errorType'], 'TimeoutError')
+                cleanup = journey.report['cleanup']
+                self.assertEqual(cleanup['installerStillRunning'], exit_code is None)
+                self.assertFalse(cleanup['serviceRemoved'])
+                self.assertFalse(cleanup['trustRemoved'])
+                self.assertFalse(cleanup['guestDisposalObservedByThisProcess'])
+                self.assertFalse(journey.connection.exists())
+                self.assertIn('not observed', cleanup['remainingFiles'])
+
+    def observation(self, *, installer_exit=None):
+        journey = fixture.Journey.__new__(fixture.Journey)
+        journey.report = {'ok': False}; journey.phase = 'native-package-install'
+        journey.installer = SimpleNamespace(poll=lambda: installer_exit)
+        journey.args = SimpleNamespace(observe_first_confirmation=True)
+        return journey
+
+    def test_clean_zero_windows_keeps_original_timeout_and_one_passive_snapshot(self):
+        journey = self.observation(); clock = SimpleNamespace(now=0.0)
+        def sleep(seconds):
+            self.assertGreaterEqual(seconds, 0)
+            clock.now += seconds
+        private = 'PRIVATE-WINDOW-CONTENT-MUST-NOT-BE-RETAINED'
+        view = {'present': False, 'pid': 123, 'windowCount': 0,
+                'windowSummaries': [], 'texts': [private]}
+        with (patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
+              patch.object(fixture.time, 'sleep', side_effect=sleep),
+              patch.object(journey, 'window', return_value=view) as window,
+              patch.object(journey, 'first_confirmation_snapshot', return_value={'available': True}) as snapshot):
+            with self.assertRaises(TimeoutError):
+                journey.observe_first_confirmation()
+        self.assertEqual(clock.now, 90.0)
+        snapshot.assert_called_once()
+        self.assertEqual(snapshot.call_args.args, (90.0,))
+        self.assertGreater(window.call_count, 0)
+        for call in window.call_args_list:
+            self.assertEqual(call.args[0] if call.args else call.kwargs.get('action', 'inspect'), 'inspect')
+            self.assertEqual(call.kwargs['deadline'], 90.0)
+        self.assertNotIn(private, json.dumps(journey.report))
+        self.assertFalse(journey.report['ok'])
+
+    def test_original_exit_or_reader_failure_is_not_replaced_by_diagnostic_success(self):
+        for original_exit in (7, None):
+            with self.subTest(original_exit=original_exit):
+                journey = self.observation(installer_exit=original_exit)
+                original = fixture.Refusal('The original native reader failed')
+                with (patch.object(fixture.time, 'monotonic', return_value=0.0),
+                      patch.object(journey, 'window', side_effect=original) as window,
+                      patch.object(journey, 'first_confirmation_snapshot', return_value={'available': True}) as snapshot):
+                    with self.assertRaises(fixture.Refusal) as caught:
+                        journey.observe_first_confirmation()
+                snapshot.assert_called_once()
+                if original_exit is None:
+                    self.assertIs(caught.exception, original)
+                else:
+                    window.assert_not_called()
+                self.assertFalse(journey.report['ok'])
+
+    def test_observed_confirmation_stops_before_activation_or_continue(self):
+        journey = self.observation()
+        title = 'Set up Amplifier for runner'
+        view = {'present': True, 'pid': 123, 'texts': [title, 'PRIVATE-EXTRA-TEXT'],
+                'buttons': [{'name': 'Continue', 'enabled': True}]}
+        with (patch.object(fixture.time, 'monotonic', return_value=0),
+              patch.object(fixture.pwd, 'getpwuid', return_value=SimpleNamespace(pw_name='runner')),
+              patch.object(journey, 'window', return_value=view) as window,
+              patch.object(journey, 'first_confirmation_snapshot', return_value={'available': True}) as snapshot):
+            journey.observe_first_confirmation()
+        window.assert_called_once_with(button='Continue', title=title, deadline=90)
+        snapshot.assert_called_once_with(90)
+        self.assertTrue(journey.report['firstConfirmationObserved'])
+        self.assertFalse(journey.report['ok'])
+        self.assertNotIn(title, json.dumps(journey.report))
+        self.assertNotIn('PRIVATE-EXTRA-TEXT', json.dumps(journey.report))
+
+    def test_window_clamps_each_subprocess_to_remaining_deadline(self):
+        for action in ('inspect', 'click'):
+            for started, elapsed, completes in ((88.0, 0.75, True), (90.0, 0.75, False), (88.0, 2.0, False)):
+                with self.subTest(action=action, started=started, elapsed=elapsed):
+                    journey = self.observation(); clock = SimpleNamespace(now=started)
+                    calls = []
+                    view = {'present': False, 'pid': 123}
+                    def run(command, **kwargs):
+                        self.assertGreater(kwargs['timeout'], 0)
+                        self.assertLessEqual(kwargs['timeout'], 90.0 - clock.now)
+                        calls.append((command, kwargs['timeout']))
+                        is_script = command[0] == '/usr/bin/osascript'
+                        self.assertEqual(is_script, (len(calls) == 1) == (action == 'inspect'))
+                        if len(calls) == 1:
+                            clock.now += elapsed
+                        if is_script:
+                            self.assertEqual(command[:4], ['/usr/bin/osascript', '-l', 'JavaScript', '-'])
+                            return SimpleNamespace(stdout=json.dumps(view))
+                        self.assertEqual(command, ['/bin/ps', '-p', '123', '-o', 'comm='])
+                        return SimpleNamespace(stdout=str(fixture.EXECUTABLE) + '\n')
+                    with (patch.object(fixture.time, 'monotonic', side_effect=lambda: clock.now),
+                          patch.object(journey, 'run', side_effect=run)):
+                        if completes:
+                            self.assertEqual(journey.window(action, pid=123, deadline=90), view)
+                        else:
+                            with self.assertRaises(TimeoutError):
+                                journey.window(action, pid=123, deadline=90)
+                    self.assertEqual([timeout for _, timeout in calls],
+                                     [2.0, 1.25] if completes else ([] if started == 90 else [2.0]))
+
+    def test_snapshot_error_does_not_mask_original_reader_failure_or_retain_its_message(self):
+        journey = self.observation()
+        original = fixture.Refusal('The original native reader failed')
+        private = 'PRIVATE-DIAGNOSTIC-CONTENT'
+        with (patch.object(fixture.time, 'monotonic', return_value=0.0),
+              patch.object(journey, 'window', side_effect=original),
+              patch.object(journey, 'first_confirmation_snapshot', side_effect=RuntimeError(private))):
+            with self.assertRaises(fixture.Refusal) as caught:
+                journey.observe_first_confirmation()
+        self.assertIs(caught.exception, original)
+        self.assertNotIn(private, json.dumps(journey.report))
+
+    def test_workflow_opt_in_has_no_api_secret_and_keeps_normal_qualification_separate(self):
+        workflow = (Path(fixture.__file__).parent.parent / '.github/workflows/online-installer-native.yml').read_text()
+        blocks = workflow.split('      - name:')
+        diagnostic = [block for block in blocks if '--observe-first-confirmation' in block]
+        self.assertEqual(len(diagnostic), 1)
+        self.assertIn('if: ${{ inputs.observe_first_confirmation }}', diagnostic[0])
+        self.assertNotIn('secrets.', diagnostic[0])
+        self.assertNotIn('CONSUMER_QUALIFICATION_OPENAI_API_KEY', diagnostic[0])
+        self.assertNotIn('--desktop-original', diagnostic[0])
+        normal = [block for block in blocks if 'CONSUMER_QUALIFICATION_OPENAI_API_KEY:' in block]
+        self.assertEqual(len(normal), 1)
+        self.assertIn('if: ${{ !inputs.observe_first_confirmation }}', normal[0])
+        self.assertIn('--desktop-original', normal[0])
+        self.assertNotIn('secrets.', workflow.split('    steps:', 1)[0])
+        mode = re.search(r'^      observe_first_confirmation:\n((?:        .*\n)+)', workflow, re.MULTILINE).group(1)
+        self.assertIn('default: false', mode)
+        self.assertIn('type: boolean', mode)
+
+    def test_accidental_api_key_is_refused_before_any_owned_resource(self):
+        argv = ['qualify_online_installer.py', '--observe-first-confirmation',
+            '--candidate-run', '42', '--candidate-attempt', '1', '--artifact', '43',
+            '--native-source', 'a' * 40, '--bootstrap-source', 'b' * 40,
+            '--bootstrap-sha256', 'c' * 64, '--qualification-source', 'd' * 40,
+            '--expected-version', '1.2.3', '--expected-source', 'd' * 40,
+            '--target', 'darwin-x86_64', '--state-owner', '/synthetic/state-owner',
+            '--output', '/synthetic/output']
+        with (patch.object(fixture.sys, 'argv', argv),
+              patch.dict(os.environ, {'CONSUMER_QUALIFICATION_OPENAI_API_KEY': 'PRIVATE-SENTINEL'}),
+              patch.object(fixture, 'Journey') as journey):
+            with self.assertRaises(fixture.Refusal) as refused:
+                fixture.main()
+            journey.assert_not_called()
+            self.assertNotIn('PRIVATE-SENTINEL', str(refused.exception))
+
+    def test_launch_observer_distinguishes_zero_windows_from_unavailable_data_without_content(self):
+        node = shutil.which('node'); self.assertIsNotNone(node)
+        for outcome in ('zero', 'code', 'unknown'):
+            with self.subTest(outcome=outcome):
+                harness = r'''
+const outcome = process.argv[1];
+global.ObjC = {import:()=>{ if (outcome === 'unknown') throw Error('PRIVATE-AX-DETAIL'); }};
+global.$ = {AXIsProcessTrusted:()=>false};
+const app = {unixId:()=>123, windows:()=>{
+  if (outcome === 'code') throw {errorNumber:-25211, message:'PRIVATE-WINDOW-DETAIL'};
+  if (outcome === 'unknown') throw Error('PRIVATE-WINDOW-DETAIL');
+  return [];
+}};
+Object.defineProperty(app, 'frontmost', {get:()=>{throw Error('Unexpected activation read');},
+  set:()=>{throw Error('Unexpected activation');}});
+function Application() {return {UIElementsEnabled:()=>false,
+  applicationProcesses:{whose:()=>()=>[app]}};}
+''' + fixture.LAUNCH_OBSERVER + r'''
+console.log(run(['com.microsoft.amplifier.online-installer']));
+'''
+                process = subprocess.run([node, '-e', harness, outcome],
+                    capture_output=True, text=True, check=True, timeout=10)
+                observed = fixture.observer_result(json.loads(process.stdout))
+                self.assertNotIn('PRIVATE-', json.dumps(observed))
+                self.assertFalse(observed['uiElementsEnabled'])
+                self.assertEqual(observed['matchingProcessCount'], 1)
+                row = observed['processes'][0]
+                self.assertEqual(row['pid'], 123)
+                if outcome == 'zero':
+                    self.assertEqual(row['windowCount'], 0)
+                    self.assertNotIn('windowError', row)
+                else:
+                    self.assertNotIn('windowCount', row)
+                    self.assertEqual(row['windowError'], -25211 if outcome == 'code' else None)
+                if outcome == 'unknown':
+                    self.assertNotIn('axTrusted', observed)
+                    self.assertIsNone(observed['axTrustError'])
+                else:
+                    self.assertIs(observed['axTrusted'], False)
+
+    def test_observer_projection_retains_only_closed_typed_fields(self):
+        observed = fixture.observer_result({'axTrusted': False, 'uiElementsEnabled': True,
+            'processQueryError': None, 'matchingProcessCount': 1,
+            'privatePath': 'PRIVATE-PATH', 'title': 'PRIVATE-TITLE',
+            'processes': [{'pid': 123, 'windowError': None, 'text': 'PRIVATE-CONTENT'}]})
+        self.assertEqual(observed, {'axTrusted': False, 'uiElementsEnabled': True,
+            'processQueryError': None, 'matchingProcessCount': 1,
+            'processes': [{'pid': 123, 'windowError': None}]})
+        for invalid in ({'processes': [{}] * 9}, {'matchingProcessCount': True},
+                        {'matchingProcessCount': -1}, {'axTrustError': 'PRIVATE-DETAIL'},
+                        {'processes': [{'pid': 0}]}, {'processes': [{'windowCount': False}]},
+                        {'processes': [{'windowError': 2 ** 31}]}, {'processes': ['PRIVATE']}):
+            with self.subTest(invalid=invalid), self.assertRaises(fixture.Refusal):
+                fixture.observer_result(invalid)
+
+    def test_process_filter_and_role_never_retain_foreign_commands_or_arguments(self):
+        executable = str(fixture.EXECUTABLE)
+        inventory = ('99 501 501 1 /private/foreign-person/app\n'
+                     f'100 0 0 1 {executable}\n101 501 501 100 {executable}\n')
+        self.assertEqual(fixture.installer_processes(inventory), [
+            {'pid': 100, 'uid': 0, 'euid': 0, 'parentPID': 1},
+            {'pid': 101, 'uid': 501, 'euid': 501, 'parentPID': 100}])
+        for role in ('install', 'user-install'):
+            self.assertEqual(fixture.installer_role(executable + ' ' + role), role)
+            self.assertEqual(fixture.installer_role(executable + ' ' + role + ' --channel recommended'), role)
+        for command in (executable + ' user-install --password PRIVATE',
+                        executable + ' user-install --channel PRIVATE',
+                        executable + '-another user-install', '/private/foreign install'):
+            self.assertEqual(fixture.installer_role(command), 'unrecognized')
+        with self.assertRaises(fixture.Refusal):
+            fixture.installer_processes(f'100 bad 501 1 {executable}\n')
+        with self.assertRaises(fixture.Refusal):
+            fixture.installer_processes(''.join(f'{i} 501 501 1 {executable}\n' for i in range(1, 10)))
+
+    def test_snapshot_direct_ax_targets_only_exact_same_user_install_process(self):
+        executable = str(fixture.EXECUTABLE)
+        rows = '\n'.join(f'{pid} {uid} {uid} 1 {executable}' for pid, uid in
+                         [(101, 0), (102, 501), (103, 502), (104, 501)])
+        commands = {101: executable + ' install', 102: executable + ' user-install',
+                    103: executable + ' user-install', 104: executable + ' PRIVATE-ARGUMENT'}
+        for exit_code in (0, 1):
+            with self.subTest(observer_exit=exit_code):
+                journey = self.observation()
+                def run(command, **kwargs):
+                    self.assertLessEqual(kwargs['timeout'], 100)
+                    if command == ['/bin/ps', '-Aww', '-o', 'pid=,ruid=,uid=,ppid=,comm=']:
+                        return SimpleNamespace(stdout=rows, returncode=0)
+                    if command[0] == '/bin/ps':
+                        return SimpleNamespace(stdout=commands[int(command[3])], returncode=0)
+                    self.assertEqual(command, ['/usr/bin/osascript', '-l', 'JavaScript', '-', fixture.BUNDLE])
+                    self.assertEqual(kwargs['input'], fixture.LAUNCH_OBSERVER)
+                    return SimpleNamespace(returncode=exit_code,
+                        stdout=json.dumps({'axTrusted': False, 'processes': [], 'title': 'PRIVATE-TITLE'})
+                               if exit_code == 0 else 'PRIVATE-NATIVE-ERROR')
+                with (patch.object(fixture.os, 'getuid', return_value=501),
+                      patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=501)),
+                      patch.object(fixture.time, 'monotonic', return_value=0),
+                      patch.object(journey, 'run', side_effect=run),
+                      patch.object(fixture, 'native_window_counts', return_value={'windowListAvailable': None}) as native):
+                    snapshot = journey.first_confirmation_snapshot(100)
+                native.assert_called_once_with([101, 102, 103, 104], [102], 100)
+                self.assertEqual(snapshot['observerExitCode'], exit_code)
+                self.assertEqual(snapshot['consoleMatchesCaller'], True)
+                self.assertEqual(snapshot['processes'][0], {'pid': 101, 'role': 'install',
+                    'realUidMatchesCaller': False, 'effectiveUidMatchesCaller': False, 'realUidMatchesConsole': False})
+                self.assertEqual(snapshot['processes'][3]['role'], 'unrecognized')
+                self.assertNotIn('PRIVATE-', json.dumps(snapshot))
+                if exit_code:
+                    self.assertNotIn('observer', snapshot)
+                else:
+                    self.assertIs(snapshot['observer']['axTrusted'], False)
+                self.assertIsNone(snapshot['native']['windowListAvailable'])
+
+    def test_direct_ax_error_is_unknown_count_and_successful_empty_array_is_zero(self):
+        functions = ('CFRelease', 'CFGetTypeID', 'CFArrayGetTypeID', 'CFArrayGetCount',
+            'CFArrayGetValueAtIndex', 'CFDictionaryGetValue', 'CFStringCreateWithCString',
+            'CFNumberGetValue', 'CFBooleanGetValue', 'AXIsProcessTrusted',
+            'AXUIElementCreateApplication', 'AXUIElementSetMessagingTimeout',
+            'AXUIElementCopyAttributeValue', 'CGPreflightScreenCaptureAccess',
+            'CGWindowListCopyWindowInfo')
+        for status in (0, -25211):
+            with self.subTest(status=status):
+                native = SimpleNamespace(**{name: unittest.mock.Mock(return_value=0) for name in functions})
+                native.CFGetTypeID.return_value = 1; native.CFArrayGetTypeID.return_value = 1
+                native.CFStringCreateWithCString.return_value = 200
+                native.AXUIElementCreateApplication.return_value = 100
+                def copy_attribute(app, key, value):
+                    self.assertEqual((app, key), (100, 200))
+                    if status == 0:
+                        value._obj.value = 400
+                    return status
+                native.AXUIElementCopyAttributeValue.side_effect = copy_attribute
+                with (patch.object(fixture.ctypes, 'CDLL', return_value=native),
+                      patch.object(fixture.time, 'monotonic', return_value=0)):
+                    result = fixture.native_window_counts([123], [123], 10)
+                self.assertEqual(result['directAX'][0]['status'], status)
+                self.assertEqual(result['directAX'][0]['windowCount'], 0 if status == 0 else None)
+                self.assertFalse(result['callerAXTrusted'])
+                self.assertFalse(result['permissionRequested'])
+                self.assertFalse(result['screenCapturePreflightAllowed'])
+                self.assertFalse(result['windowListAvailable'])
+                self.assertNotIn('windowCounts', result)
+                native.CFRelease.assert_any_call(100)
+                native.CFRelease.assert_any_call(200)
+
+    def test_direct_ax_timeout_setup_failure_skips_copy_and_releases_handles(self):
+        native = unittest.mock.MagicMock()
+        native.CFStringCreateWithCString.return_value = 200
+        native.AXUIElementCreateApplication.return_value = 100
+        native.AXIsProcessTrusted.return_value = False
+        native.CGPreflightScreenCaptureAccess.return_value = False
+        native.CGWindowListCopyWindowInfo.return_value = 0
+        native.AXUIElementSetMessagingTimeout.return_value = -25200
+        with (patch.object(fixture.ctypes, 'CDLL', return_value=native),
+              patch.object(fixture.time, 'monotonic', return_value=0)):
+            result = fixture.native_window_counts([123], [123], 10)
+        native.AXUIElementSetMessagingTimeout.assert_called_once_with(100, 0.25)
+        native.AXUIElementCopyAttributeValue.assert_not_called()
+        self.assertEqual(result['directAX'], [{'pid': 123, 'status': None,
+            'windowCount': None, 'messagingTimeoutStatus': -25200}])
+        self.assertEqual(native.CFRelease.call_args_list,
+                         [unittest.mock.call(100), unittest.mock.call(200)])
+        self.assertIs(result['permissionRequested'], False)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Requires the native macOS APIs')
+    def test_native_counts_for_own_process_preserve_closed_unknown_or_count_shape(self):
+        pid = os.getpid()
+        result = fixture.native_window_counts([pid], [pid], time.monotonic() + 2)
+        required = {'callerAXTrusted', 'permissionRequested', 'screenCapturePreflightAllowed',
+                    'directAX', 'directAXTruncated', 'windowListAvailable'}
+        self.assertTrue(required <= set(result))
+        self.assertTrue(set(result) <= required | {'deadlineReached', 'windowListTruncated', 'windowCounts'})
+        for key in ('callerAXTrusted', 'screenCapturePreflightAllowed', 'directAXTruncated'):
+            self.assertIs(type(result[key]), bool)
+        self.assertIs(result['permissionRequested'], False)
+        self.assertIs(result['directAXTruncated'], False)
+        for key in ('deadlineReached', 'windowListTruncated'):
+            if key in result:
+                self.assertIs(type(result[key]), bool)
+        self.assertEqual(len(result['directAX']), 1)
+        row = result['directAX'][0]
+        self.assertTrue({'pid', 'status', 'windowCount'} <= set(row))
+        self.assertTrue(set(row) <= {'pid', 'status', 'windowCount', 'deadlineReached',
+                                    'applicationCreated', 'messagingTimeoutStatus'})
+        self.assertEqual(row['pid'], pid)
+        for key in ('status', 'windowCount', 'messagingTimeoutStatus'):
+            if row.get(key) is not None:
+                self.assertIs(type(row[key]), int)
+        for key in ('deadlineReached', 'applicationCreated'):
+            if key in row:
+                self.assertIs(type(row[key]), bool)
+        if row['windowCount'] is not None:
+            self.assertEqual(row['status'], 0)
+            self.assertGreaterEqual(row['windowCount'], 0)
+        if result['windowListAvailable'] is None:
+            self.assertIs(result.get('deadlineReached'), True)
+        else:
+            self.assertIs(type(result['windowListAvailable']), bool)
+        if result['windowListAvailable'] is True:
+            self.assertEqual(len(result['windowCounts']), 1)
+            count = result['windowCounts'][0]
+            self.assertEqual(set(count), {'pid', 'total', 'onScreen'})
+            self.assertEqual(count['pid'], pid)
+            for key in ('total', 'onScreen'):
+                self.assertIs(type(count[key]), int)
+                self.assertGreaterEqual(count[key], 0)
+            self.assertLessEqual(count['onScreen'], count['total'])
+        else:
+            self.assertNotIn('windowCounts', result)
 
 
 class PrivateCleanupTests(unittest.TestCase):

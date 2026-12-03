@@ -43,8 +43,13 @@ on:
         type: string
       desktop_original:
         description: Exact signed app JSON (runId, attempt, artifactId, source, version, build, sha256)
-        required: true
+        required: false
         type: string
+      observe_first_confirmation:
+        description: Observe the original first confirmation only; no key or Continue
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -87,6 +92,7 @@ jobs:
       - name: Check the bounded online package fixture
         run: python3 -B -m unittest discover -s scripts -p 'test_online_installer_native.py'
       - name: Qualify the original installer, installed model and retained signed desktop app
+        if: ${{ !inputs.observe_first_confirmation }}
         env:
           CONSUMER_QUALIFICATION_OPENAI_API_KEY: ${{ secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY }}
         run: |
@@ -97,6 +103,16 @@ jobs:
             --qualification-source "$QUALIFICATION_SOURCE" --state-owner state-owner \
             --expected-version "$EXPECTED_VERSION" --expected-source "$EXPECTED_SOURCE" \
             --desktop-original "$DESKTOP_ORIGINAL" \
+            --target darwin-x86_64 --output "$RUNNER_TEMP/online-installer-native"
+      - name: Observe the original first confirmation without continuing installation
+        if: ${{ inputs.observe_first_confirmation }}
+        run: |
+          python3 -B scripts/qualify_online_installer.py --observe-first-confirmation \
+            --candidate-run "$CANDIDATE_RUN" --candidate-attempt "$CANDIDATE_ATTEMPT" \
+            --artifact "$CANDIDATE_ARTIFACT" --native-source "$NATIVE_SOURCE" \
+            --bootstrap-source "$BOOTSTRAP_SOURCE" --bootstrap-sha256 "$BOOTSTRAP_SHA256" \
+            --qualification-source "$QUALIFICATION_SOURCE" --state-owner state-owner \
+            --expected-version "$EXPECTED_VERSION" --expected-source "$EXPECTED_SOURCE" \
             --target darwin-x86_64 --output "$RUNNER_TEMP/online-installer-native"
       - name: Remove only the exact private connection file
         if: always()

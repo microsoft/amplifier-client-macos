@@ -11,8 +11,12 @@ the result records that removal and guest disposal were not observed.
 The separately selected signed desktop app is only launched and observed in
 the same disposable account. This is not an in-app update, authenticated native
 chat, workspace-layout or Save-panel qualification. No desktop app is rebuilt.
+The opt-in first-confirmation mode has no API credential or desktop acquisition.
+It never continues the Installer and keeps the product/cleanup result failed;
+its one passive observation does not qualify installation or guest disposal.
 """
 import argparse
+import ctypes
 import datetime
 import hashlib
 import json
@@ -47,6 +51,188 @@ function run(args) {
   return JSON.stringify({present:true, windowCount:owned[0].windows().length});
 }
 '''
+
+
+# Retained read-only launch reader from 12c6876; no activation or contents.
+LAUNCH_OBSERVER = r'''
+function run(argv) {
+  const result = {processes:[]};
+  function code(error) {
+    for (const name of ['errorNumber', 'number']) {
+      const value = error[name];
+      if (typeof value === 'number' && Number.isInteger(value) && Math.abs(value) <= 2147483647) return value;
+    }
+    return null;
+  }
+  try { ObjC.import('ApplicationServices'); result.axTrusted = Boolean($.AXIsProcessTrusted()); }
+  catch (error) { result.axTrustError = code(error); }
+  const se = Application('System Events');
+  try { result.uiElementsEnabled = Boolean(se.UIElementsEnabled()); }
+  catch (error) { result.uiElementsError = code(error); }
+  try {
+    const processes = se.applicationProcesses.whose({bundleIdentifier:argv[0]})();
+    result.matchingProcessCount = processes.length;
+    for (const p of processes.slice(0, 8)) {
+      const item = {};
+      try { item.pid = p.unixId(); }
+      catch (error) { item.pidError = code(error); }
+      try { item.windowCount = p.windows().length; }
+      catch (error) { item.windowError = code(error); }
+      result.processes.push(item);
+    }
+  } catch (error) { result.processQueryError = code(error); }
+  return JSON.stringify(result);
+}
+'''
+
+
+def observer_result(value):
+    """Keep only known booleans, numeric statuses and counts from osascript."""
+    require(isinstance(value, dict), 'The launch observer returned no structured result')
+    result = {}
+    for name in ('axTrusted', 'uiElementsEnabled'):
+        if type(value.get(name)) is bool:
+            result[name] = value[name]
+    for name in ('axTrustError', 'uiElementsError', 'processQueryError'):
+        if name in value:
+            result[name] = diagnostic_number(value[name], nullable=True)
+    if 'matchingProcessCount' in value:
+        result['matchingProcessCount'] = diagnostic_number(value['matchingProcessCount'], minimum=0)
+    rows = value.get('processes', [])
+    require(isinstance(rows, list) and len(rows) <= 8, 'The launch observer exceeded its process bound')
+    result['processes'] = []
+    for row in rows:
+        require(isinstance(row, dict), 'The launch observer returned an invalid process')
+        item = {}
+        for name in ('pid', 'windowCount'):
+            if name in row:
+                item[name] = diagnostic_number(row[name], minimum=1 if name == 'pid' else 0)
+        for name in ('pidError', 'windowError'):
+            if name in row:
+                item[name] = diagnostic_number(row[name], nullable=True)
+        result['processes'].append(item)
+    return result
+
+
+def diagnostic_number(value, *, minimum=-2147483648, nullable=False):
+    require((nullable and value is None) or (type(value) is int and minimum <= value <= 2147483647),
+            'The launch observer returned an invalid numeric status')
+    return value
+
+
+def installer_processes(text):
+    """Filter the numeric ps inventory to this exact installed executable."""
+    rows = []
+    for line in text.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) != 5 or parts[4] != str(EXECUTABLE):
+            continue
+        require(all(p.isascii() and p.isdecimal() for p in parts[:4]),
+                'The installer process identity was not numeric')
+        pid, uid, euid, parent = (int(p) for p in parts[:4])
+        rows.append({'pid': pid, 'uid': uid, 'euid': euid, 'parentPID': parent})
+    require(len(rows) <= 8, 'The installer process inventory exceeded its bound')
+    return rows
+
+
+def installer_role(command):
+    prefix = str(EXECUTABLE) + ' '
+    if not command.startswith(prefix):
+        return 'unrecognized'
+    args = command[len(prefix):].strip().split()
+    if args[:1] in (['install'], ['user-install']) and (len(args) == 1 or
+            (len(args) == 3 and args[1] == '--channel' and args[2] in ('recommended', 'preview', 'experimental'))):
+        return args[0]
+    return 'unrecognized'
+
+
+def native_window_counts(pids, user_pids, deadline):
+    """The historical 12c6876 native readers, limited to AXWindows/counts."""
+    pointer = ctypes.c_void_p
+    cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    ax = ctypes.CDLL('/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices')
+    cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+    cf.CFRelease.argtypes = [pointer]; cf.CFRelease.restype = None
+    cf.CFGetTypeID.argtypes = [pointer]; cf.CFGetTypeID.restype = ctypes.c_ulong
+    cf.CFArrayGetTypeID.restype = ctypes.c_ulong
+    cf.CFArrayGetCount.argtypes = [pointer]; cf.CFArrayGetCount.restype = ctypes.c_long
+    cf.CFArrayGetValueAtIndex.argtypes = [pointer, ctypes.c_long]; cf.CFArrayGetValueAtIndex.restype = pointer
+    cf.CFDictionaryGetValue.argtypes = [pointer, pointer]; cf.CFDictionaryGetValue.restype = pointer
+    cf.CFStringCreateWithCString.argtypes = [pointer, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = pointer
+    cf.CFNumberGetValue.argtypes = [pointer, ctypes.c_int, pointer]; cf.CFNumberGetValue.restype = ctypes.c_bool
+    cf.CFBooleanGetValue.argtypes = [pointer]; cf.CFBooleanGetValue.restype = ctypes.c_bool
+    ax.AXIsProcessTrusted.restype = ctypes.c_bool
+    ax.AXUIElementCreateApplication.argtypes = [ctypes.c_int]; ax.AXUIElementCreateApplication.restype = pointer
+    ax.AXUIElementSetMessagingTimeout.argtypes = [pointer, ctypes.c_float]
+    ax.AXUIElementSetMessagingTimeout.restype = ctypes.c_int32
+    ax.AXUIElementCopyAttributeValue.argtypes = [pointer, pointer, ctypes.POINTER(pointer)]
+    ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+    cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+    cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    cg.CGWindowListCopyWindowInfo.restype = pointer
+    result = {'callerAXTrusted': bool(ax.AXIsProcessTrusted()), 'permissionRequested': False,
+              'screenCapturePreflightAllowed': bool(cg.CGPreflightScreenCaptureAccess()),
+              'directAX': [], 'directAXTruncated': len(user_pids) > 2}
+    key = cf.CFStringCreateWithCString(None, b'AXWindows', 0x08000100)
+    require(bool(key), 'The native window-count property is unavailable')
+    try:
+        for pid in user_pids[:2]:
+            row = {'pid': pid, 'status': None, 'windowCount': None}; result['directAX'].append(row)
+            if time.monotonic() + 0.25 >= deadline:
+                row['deadlineReached'] = True
+                continue
+            app = ax.AXUIElementCreateApplication(pid)
+            if not app:
+                row['applicationCreated'] = False
+                continue
+            value = pointer()
+            try:
+                row['messagingTimeoutStatus'] = int(ax.AXUIElementSetMessagingTimeout(app, 0.25))
+                if row['messagingTimeoutStatus'] != 0:
+                    continue
+                row['status'] = int(ax.AXUIElementCopyAttributeValue(app, key, ctypes.byref(value)))
+                if row['status'] == 0 and value and cf.CFGetTypeID(value) == cf.CFArrayGetTypeID():
+                    row['windowCount'] = diagnostic_number(int(cf.CFArrayGetCount(value)), minimum=0)
+            finally:
+                if value: cf.CFRelease(value)
+                cf.CFRelease(app)
+    finally:
+        cf.CFRelease(key)
+    if time.monotonic() >= deadline:
+        result['windowListAvailable'] = None
+        result['deadlineReached'] = True
+        return result
+    windows = cg.CGWindowListCopyWindowInfo(0, 0)
+    result['windowListAvailable'] = bool(windows)
+    if not windows:
+        return result
+    keys = []
+    try:
+        keys = [cf.CFStringCreateWithCString(None, name, 0x08000100)
+                for name in (b'kCGWindowOwnerPID', b'kCGWindowIsOnscreen')]
+        require(all(keys), 'The native window-count properties are unavailable')
+        count = diagnostic_number(int(cf.CFArrayGetCount(windows)), minimum=0)
+        result['windowListTruncated'] = count > 8192
+        counts = {pid: {'pid': pid, 'total': 0, 'onScreen': 0} for pid in pids}
+        for index in range(min(count, 8192)):
+            if time.monotonic() >= deadline:
+                result['windowListTruncated'] = True
+                result['deadlineReached'] = True
+                break
+            window = cf.CFArrayGetValueAtIndex(windows, index)
+            owner = cf.CFDictionaryGetValue(window, keys[0]); number = ctypes.c_longlong()
+            if not owner or not cf.CFNumberGetValue(owner, 4, ctypes.byref(number)) or number.value not in counts:
+                continue
+            counts[number.value]['total'] += 1
+            visible = cf.CFDictionaryGetValue(window, keys[1])
+            counts[number.value]['onScreen'] += int(bool(visible and cf.CFBooleanGetValue(visible)))
+        result['windowCounts'] = list(counts.values())
+    finally:
+        for key in keys:
+            if key: cf.CFRelease(key)
+        cf.CFRelease(windows)
+    return result
 
 
 class Refusal(ValueError):
@@ -190,6 +376,9 @@ class Journey:
             'administratorPasswordUITested': False, 'browserAuthenticated': False,
             'desktopScope': 'Exact signed app execution/window observation only; not an update, native sign-in, chat or Save check',
             'startedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        if getattr(args, 'observe_first_confirmation', False):
+            self.report['observationOnly'] = True
+            self.report['desktopScope'] = 'Not acquired or executed in first-confirmation observation'
 
     def run(self, command, *, input=None, timeout=60, check=True):
         command = [str(x) for x in command]
@@ -273,18 +462,25 @@ class Journey:
             self.desktop.terminate()
             self.desktop.wait(timeout=15)
 
-    def window(self, action='inspect', button='', pid=None, title=''):
+    def window(self, action='inspect', button='', pid=None, title='', deadline=None):
         # Read only the one public native confirmation, never SecurityAgent.
         # Done terminates this process. Bind its executable before the input;
         # querying the exited PID afterward can falsely fail a successful click.
+        def timeout(limit):
+            if deadline is None:
+                return limit
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('The original Installer operation has not reached its expected confirmation')
+            return min(limit, remaining)
         if action == 'click':
             require(type(pid) is int and pid > 0, 'Bind the native process before input')
-            actual = self.run(['/bin/ps', '-p', str(pid), '-o', 'comm=']).stdout.strip()
+            actual = self.run(['/bin/ps', '-p', str(pid), '-o', 'comm='], timeout=timeout(60)).stdout.strip()
             require(actual == str(EXECUTABLE), 'The native confirmation process changed')
         result = json.loads(self.run(['/usr/bin/osascript', '-l', 'JavaScript', '-',
-            BUNDLE, action, button, str(pid or ''), title], input=common.JXA, timeout=20).stdout)
+            BUNDLE, action, button, str(pid or ''), title], input=common.JXA, timeout=timeout(20)).stdout)
         if result.get('pid') and action != 'click':
-            actual = self.run(['/bin/ps', '-p', str(result['pid']), '-o', 'comm=']).stdout.strip()
+            actual = self.run(['/bin/ps', '-p', str(result['pid']), '-o', 'comm='], timeout=timeout(60)).stdout.strip()
             require(actual == str(EXECUTABLE), 'The native confirmation process changed')
         return result
 
@@ -308,6 +504,69 @@ class Journey:
                 return active
             time.sleep(1)
         raise TimeoutError('The original Installer operation has not reached its expected confirmation')
+
+    def first_confirmation_snapshot(self, deadline):
+        """One bounded, passive comparison; no titles, values or permission prompts."""
+        def run(command, **kwargs):
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, 'The first-confirmation observation deadline ended')
+            kwargs['timeout'] = min(kwargs.pop('timeout', 5), remaining)
+            return self.run(command, **kwargs)
+        uid = os.getuid()
+        console_uid = Path('/dev/console').stat().st_uid
+        snapshot = {'consoleMatchesCaller': console_uid == uid, 'processes': []}
+        # Keep completed facts if a later API is unavailable; never invent zero.
+        self.report['firstConfirmationObservation'] = snapshot
+        rows = installer_processes(run(['/bin/ps', '-Aww', '-o', 'pid=,ruid=,uid=,ppid=,comm=']).stdout)
+        for row in rows:
+            command = run(['/bin/ps', '-ww', '-p', str(row['pid']), '-o', 'command='], check=False)
+            row['role'] = installer_role(command.stdout.strip()) if command.returncode == 0 else 'exited'
+            snapshot['processes'].append({'pid': row['pid'], 'role': row['role'],
+                'realUidMatchesCaller': row['uid'] == uid,
+                'effectiveUidMatchesCaller': row['euid'] == uid,
+                'realUidMatchesConsole': row['uid'] == console_uid})
+        observed = run(['/usr/bin/osascript', '-l', 'JavaScript', '-', BUNDLE],
+            input=LAUNCH_OBSERVER, timeout=20, check=False)
+        snapshot['observerExitCode'] = observed.returncode
+        if observed.returncode == 0:
+            snapshot['observer'] = observer_result(json.loads(observed.stdout))
+        snapshot['native'] = native_window_counts([row['pid'] for row in rows],
+            [row['pid'] for row in rows if row['uid'] == row['euid'] == uid and row['role'] == 'user-install'],
+            deadline)
+        return snapshot
+
+    def observe_first_confirmation(self):
+        # Same 90-second first-confirmation bound. One snapshot at confirmation
+        # or at 80 seconds leaves its bounded native reads inside that budget.
+        started = time.monotonic(); deadline = started + 90; captured = False
+        title = 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name
+        self.report['firstConfirmationObserved'] = False
+        def capture():
+            nonlocal captured
+            if captured:
+                return
+            captured = True
+            try:
+                self.report['firstConfirmationObservation'] = self.first_confirmation_snapshot(deadline)
+            except Exception as error:
+                # An unavailable observation must not mask the original wait or
+                # installer failure, nor expose a native error message.
+                self.report['firstConfirmationObservationError'] = {'errorType': type(error).__name__}
+        try:
+            while time.monotonic() < deadline:
+                require(self.installer.poll() is None, 'Installer exited before its native confirmation')
+                view = self.window(button='Continue', title=title, deadline=deadline)
+                if view.get('present') and any(b['name'] == 'Continue' and b['enabled'] for b in view['buttons']):
+                    require(title in view.get('texts', []), 'The native confirmation is for another operation')
+                    self.report['firstConfirmationObserved'] = True
+                    capture()
+                    return
+                if time.monotonic() >= started + 80:
+                    capture()
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+            raise TimeoutError('The original Installer operation has not reached its expected confirmation')
+        finally:
+            capture()
 
     def browser(self, origin):
         status = {'timedOut': False, 'exitCode': None}
@@ -364,6 +623,7 @@ class Journey:
 
     def execute(self, key):
         a = self.args
+        observation = getattr(a, 'observe_first_confirmation', False)
         common.hosted_guard(os.environ, sys.platform, os.getuid(), Path.home(),
                             pwd.getpwuid(os.getuid()).pw_dir, Path('/dev/console').stat().st_uid)
         intel_host(sys.platform, platform.machine(), platform.mac_ver()[0])
@@ -373,9 +633,12 @@ class Journey:
             Path.home() / 'Library/LaunchAgents/com.microsoft.amplifier-unified.plist',
             Path.home() / '.amplifier-unified', Path.home() / '.amplifier']),
             'This runner already contains an installation; keep it unchanged')
-        require(CHROME.is_file(), 'This runner lacks the existing Chrome browser')
+        if not observation:
+            require(CHROME.is_file(), 'This runner lacks the existing Chrome browser')
         common.preflight_state_owner(a.state_owner, a.qualification_source, self.run)
-        require(bool(key), 'The scoped configured API key is missing')
+        require(not key if observation else bool(key),
+                'First-confirmation observation needs no API key' if observation
+                else 'The scoped configured API key is missing')
         self.run(['sudo', '-n', 'true'])
         package_owner = common.module(Path(__file__).with_name('package-online-installer.py'))
         handoff = package_owner.shared_module(a.state_owner, a.qualification_source, 'consumer_release_handoff')
@@ -385,8 +648,9 @@ class Journey:
             workflows=['online-installer-candidate.yml'], name='amplifier-online-installer-macos', destination=folder)
         metadata, package = check_candidate(folder, proof, a)
         self.report.update(original=proof, package=metadata['asset'], nativeSource=a.native_source)
-        self.phase = 'retained-desktop-verification'
-        self.prepare_desktop(handoff)
+        if not observation:
+            self.phase = 'retained-desktop-verification'
+            self.prepare_desktop(handoff)
         self.phase = 'native-package-verification'
         for command in [['pkgutil', '--check-signature', package], ['xcrun', 'stapler', 'validate', package],
                         ['spctl', '--assess', '--type', 'install', '--verbose=2', package]]:
@@ -398,6 +662,9 @@ class Journey:
         self.installer = subprocess.Popen(['sudo', '-n', '/usr/sbin/installer', '-pkg', str(package), '-target', '/'],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.installation_started = True
+        if observation:
+            self.observe_first_confirmation()
+            return
         view = self.wait_button('Continue', title='Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name, seconds=90)
         self.window('click', 'Continue', view['pid'], 'Set up Amplifier for ' + pwd.getpwuid(os.getuid()).pw_name)
         self.phase = 'native-package-ready'
@@ -448,6 +715,16 @@ class Journey:
                    'guestDisposalObservedByThisProcess': False}
         live = self.installer is not None and self.installer.poll() is None
         cleanup['installerStillRunning'] = live
+        if getattr(getattr(self, 'args', None), 'observe_first_confirmation', False):
+            # Never convert a collected observation into installed/cleanup proof.
+            # The original package may still own its first modal confirmation.
+            cleanup['privateConnectionRemoved'] = not self.connection.exists()
+            cleanup['packageProcessesAndFiles'] = 'Hosted job lifecycle; removal unobserved'
+            self.report['cleanup'] = cleanup
+            self.report['ok'] = False
+            self.report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            (self.output / 'result.json').write_text(json.dumps(self.report, indent=2) + '\n')
+            return
         try:
             self.stop_desktop()
             if not live and self.initialized:
@@ -493,12 +770,24 @@ def main():
     for name in ('candidate-run', 'candidate-attempt', 'artifact'):
         parser.add_argument('--' + name, type=int, required=True)
     for name in ('native-source', 'bootstrap-source', 'bootstrap-sha256', 'qualification-source',
-                 'expected-version', 'expected-source', 'target', 'desktop-original'):
+                 'expected-version', 'expected-source', 'target'):
         parser.add_argument('--' + name, required=True)
+    parser.add_argument('--desktop-original')
+    parser.add_argument('--observe-first-confirmation', action='store_true',
+                        help='Read the first confirmation only; no Continue or API credential')
     parser.add_argument('--state-owner', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    key = os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', '')
+    if not args.observe_first_confirmation:
+        desktop_selection(args.desktop_original)
+    # The opt-in workflow step has no secret reference. Refuse accidental key
+    # injection before creating or launching any owned resource.
+    if args.observe_first_confirmation:
+        require(not os.environ.get('CONSUMER_QUALIFICATION_OPENAI_API_KEY'),
+                'First-confirmation observation must not receive an API key')
+        key = ''
+    else:
+        key = os.environ.pop('CONSUMER_QUALIFICATION_OPENAI_API_KEY', '')
     journey = Journey(args)
     try:
         journey.execute(key)
