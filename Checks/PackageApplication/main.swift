@@ -66,6 +66,32 @@ MainActor.assumeIsolated {
             MainActor.assumeIsolated {
                 ticks += 1
                 precondition(application.modalWindow === alert.window)
+                if ticks == 1 {
+                    // Observe AppKit's actual modal configuration before any
+                    // synthetic decision; never emit titles or responder text.
+                    let defaultCell = alert.window.defaultButtonCell
+                    let defaultIndex = defaultCell.flatMap { cell in alert.buttons.firstIndex { $0.cell === cell } }
+                    let responder = alert.window.firstResponder
+                    let responderIndex = alert.buttons.firstIndex { $0 === responder }
+                    let responderKind = responder == nil ? "none" : responder is NSButton ? "button"
+                        : responder is NSTextView ? "text-editor" : responder is NSView ? "view" : "other"
+                    let buttons = alert.buttons.enumerated().map { index, button -> [String: Any] in
+                        let equivalent = button.keyEquivalent
+                        return ["index": index,
+                            "keyEquivalent": equivalent.isEmpty ? "none" : equivalent == "\r" ? "return"
+                                : equivalent == "\u{1b}" ? "escape" : "other",
+                            "modifierMask": button.keyEquivalentModifierMask.rawValue,
+                            "enabled": button.isEnabled]
+                    }
+                    let facts: [String: Any] = ["phase": "first-modal-tick", "applicationActive": application.isActive,
+                        "defaultCell": defaultIndex.map { String($0) } ?? (defaultCell == nil ? "none" : "other"),
+                        "firstResponderKind": responderKind,
+                        "firstResponderRelation": responderIndex.map { "button-\($0)" }
+                            ?? (responder == nil ? "none" : responder === alert.window ? "window" : "other"),
+                        "buttons": buttons]
+                    let record = try! JSONSerialization.data(withJSONObject: facts, options: .sortedKeys)
+                    FileHandle.standardError.write(Data("MODAL_CONFIGURATION: ".utf8) + record + Data("\n".utf8))
+                }
                 if ticks <= 2 {
                     for code in [UInt16(36), 76, 53] {
                         precondition(PackageApplication.decisionEvent(key(code, repeated: true),
