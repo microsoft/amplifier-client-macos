@@ -106,9 +106,6 @@ public enum SoftwareRemoval {
                 previous.bundles.allSatisfy({ var value = stat(); return lstat($0.path, &value) != 0 && errno == ENOENT }) {
                 print(completion(settingsCleared: previous.settingsCleared)); return
             }
-            guard mayBeginAgain(phase: previous.phase) else {
-                throw PackageFailure.refused("The earlier removal is partial or unconfirmed. Its original receipt and remaining files are kept. Opening this package does not repeat it.")
-            }
         }
         let app = try identity(application, identifier: "com.microsoft.amplifier.macos", team: team)
         let installer = try identity(helper, identifier: "com.microsoft.amplifier.online-installer", team: team)
@@ -118,6 +115,9 @@ public enum SoftwareRemoval {
               let source = Bundle.main.object(forInfoDictionaryKey: "AmplifierRemovalSource") as? String,
               source.utf8.count == 40,
               Bundle(url: helper)?.object(forInfoDictionaryKey: "AmplifierRemovalSource") as? String == source else { throw refused }
+        if let previous, !mayBeginAgain(previous: previous, current: [app, installer]) {
+            throw PackageFailure.refused("The earlier removal is partial or unconfirmed for this software. Its original receipt and remaining files are kept. Opening this package does not repeat it. A new removal requires both apps to have been replaced by a matching signed Installer.")
+        }
         try SoftwareUse.requireNoActiveConsumers()
         var saved = Receipt(schemaVersion: 1, kind: "shared-software-removal", id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
                             uid: fence.account.uid, bundles: [app, installer], phase: "confirming", clearNativeSettings: nil,
@@ -133,10 +133,7 @@ public enum SoftwareRemoval {
                 beforeLaunch: {
                     try fence.check()
                     if let previous {
-                        let archive = previous.id + ".json"
-                        let existing: Receipt? = try store.read(archive)
-                        guard existing == nil || existing == previous else { throw refused }
-                        if existing == nil { try store.write(previous, name: archive) }
+                        try store.preserve(previous, from: receiptName, as: previous.id + ".json")
                     }
                     admitted = true; try store.write(saved, name: receiptName)
                 }) { input, output, deadline, _ in
@@ -201,6 +198,20 @@ public enum SoftwareRemoval {
         confirmedWithoutCleanup && !removalAdmitted ? "unchanged" : "unknown"
     }
     static func mayBeginAgain(phase: String) -> Bool { ["cancelled", "unchanged", "removed"].contains(phase) }
+    /// The caller has validated both current signed bundles against the
+    /// extracted remover. A new pair is a new intent, never a retry of the
+    /// earlier unknown operation. Version/CDHash alone proves no replacement.
+    static func mayBeginAgain(previous: Receipt, current: [BundleIdentity]) -> Bool {
+        let paths = [application.path, helper.path]
+        guard previous.schemaVersion == 1, previous.kind == "shared-software-removal",
+              previous.bundles.map(\.path) == paths, current.map(\.path) == paths else { return false }
+        if mayBeginAgain(phase: previous.phase) { return true }
+        guard ["confirming", "confirmed", "cleaning", "removing", "unknown"].contains(previous.phase) else { return false }
+        return zip(previous.bundles, current).allSatisfy { prior, selected in
+            prior.identifier == selected.identifier &&
+                (prior.device != selected.device || prior.inode != selected.inode)
+        }
+    }
     static func userArguments(_ account: IntendedAccount) -> [String] {
         ["asuser", String(account.uid), "/usr/bin/sudo", "-n", "-H", "-u", "#\(account.uid)", "--", "/usr/bin/env", "-i",
          "HOME=\(account.home)", "USER=\(account.name)", "LOGNAME=\(account.name)", "PATH=/usr/bin:/bin:/usr/sbin:/sbin",

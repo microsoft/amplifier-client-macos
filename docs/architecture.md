@@ -139,6 +139,17 @@ cleanup or admitted deletion is observation-only. A completed keep-settings chil
 followed by a known admission refusal records unchanged, permitting a new explicit
 review when the actual blocker ends; the earlier receipt is retained.
 
+After ordinary signed Installer replacement, a fresh removal may target the new
+matching pair only when **both** fixed bundle roots have different device/inode
+identities from the earlier uncertain operation. A version or code-hash change
+alone is insufficient. The existing root receipt owner preserves the old unknown
+receipt's exact private-file bytes before the new confirmation; a preexisting
+archive must match those bytes. It is never marked recovered. Same, partly replaced, missing
+or unproved software remains refused. The new same-account child takes the
+existing state lock, validates current pending work and obtains new consent;
+historical cleanup uncertainty does not replace those current guards or replay
+an earlier cleanup command.
+
 Optional current-account settings cleanup runs as the installed app so Keychain,
 SMAppService and WebKit retain their normal identity. It shares ordinary startup's
 private folder and `client.lock`, including first launch, and checks file identity
