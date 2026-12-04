@@ -18,8 +18,21 @@ on:
         description: Optional published Unified host tag for both complete Mac downloads; blank preserves existing complete-download selections
         default: ''
         type: string
+      paired_installer_run:
+        description: Optional successful original online installer run; offer its already-public complete package without rebuilding
+        default: ''
+        type: string
+      paired_installer_attempt:
+        description: Exact original paired installer attempt
+        default: '1'
+        type: string
+      paired_installer_artifact:
+        description: Exact original paired installer artifact ID; required with paired_installer_run
+        default: ''
+        type: string
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: macos-release
   cancel-in-progress: false
@@ -39,10 +52,23 @@ jobs:
         id: check
         env:
           RELEASE_TAG: ${{ inputs.tag }}
+          PAIRED_RUN: ${{ inputs.paired_installer_run }}
+          PAIRED_ATTEMPT: ${{ inputs.paired_installer_attempt }}
+          PAIRED_ARTIFACT: ${{ inputs.paired_installer_artifact }}
+          FULL_HOST_TAG: ${{ inputs.full_host_tag }}
+          QUALIFY_INITIAL: ${{ inputs.qualify_initial_upgrade }}
         run: |
           python3 - <<'PY'
           import os, re, subprocess, plistlib
           tag = os.environ['RELEASE_TAG']
+          paired = os.environ['PAIRED_RUN']
+          if paired:
+              if (not all(re.fullmatch('[1-9][0-9]*', os.environ[name]) for name in
+                          ('PAIRED_RUN', 'PAIRED_ATTEMPT', 'PAIRED_ARTIFACT'))
+                      or os.environ['FULL_HOST_TAG'] or os.environ['QUALIFY_INITIAL'] == 'true'):
+                  raise SystemExit('Choose one exact original paired installer, without a rebuild or full-channel change.')
+          elif os.environ['PAIRED_ARTIFACT']:
+              raise SystemExit('An installer artifact requires its exact original run.')
           if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
               raise SystemExit('Choose an existing stable version tag.')
           revision = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], text=True).strip()
@@ -60,6 +86,7 @@ jobs:
           FULL_HOST_TAG: ${{ inputs.full_host_tag }}
         run: python3 scripts/select-full-hosts.py --host-tag "$FULL_HOST_TAG" --output full-hosts.json
   build:
+    if: inputs.paired_installer_run == ''
     needs: source
     runs-on: macos-26
     environment: signing
@@ -146,9 +173,85 @@ jobs:
             upgrade-qualification/feed/appcast.xml
             upgrade-qualification/QUALIFICATION.json
           if-no-files-found: error
+  paired-offer:
+    if: inputs.paired_installer_run != ''
+    needs: source
+    runs-on: macos-26
+    environment: signing
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Accepted publisher tooling is separate from the package's tagged source.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check publisher and preserve existing full channels
+        env:
+          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
+        run: |
+          python3 -B -m unittest discover -s scripts -p 'test_public_release.py'
+          python3 -B -m unittest discover -s scripts -p 'test_full_updates.py'
+          python3 - <<'PY'
+          import json, os
+          if json.loads(os.environ['FULL_HOSTS']):
+              raise SystemExit('An informational paired offer cannot remove existing complete-download channels.')
+          PY
+      - name: Bind the successful original installer before acquisition
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_RUN: ${{ inputs.paired_installer_run }}
+          ORIGINAL_ATTEMPT: ${{ inputs.paired_installer_attempt }}
+          ORIGINAL_ARTIFACT: ${{ inputs.paired_installer_artifact }}
+          NATIVE_SOURCE: ${{ needs.source.outputs.revision }}
+        run: |
+          python3 scripts/publish-public.py check-paired-original \
+            --run "$ORIGINAL_RUN" --attempt "$ORIGINAL_ATTEMPT" --artifact "$ORIGINAL_ARTIFACT" \
+            --revision "$NATIVE_SOURCE" --output original-producer.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.paired_installer_run }}
+          artifact-ids: ${{ inputs.paired_installer_artifact }}
+          merge-multiple: true
+          path: paired-original
+      - name: Verify original package and its public-byte binding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_SOURCE: ${{ needs.source.outputs.revision }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 scripts/publish-public.py prepare-paired --original paired-original \
+            --producer original-producer.json --revision "$NATIVE_SOURCE" --tag "$RELEASE_TAG" --output dist
+          pkgutil --check-signature paired-original/online-installer/Amplifier-Installer.pkg
+          xcrun stapler validate paired-original/online-installer/Amplifier-Installer.pkg
+          spctl --assess --type install --verbose=2 paired-original/online-installer/Amplifier-Installer.pkg
+      - name: Resolve the pinned Sparkle signing tool without building the app
+        run: swift package resolve
+      - name: Sign and verify the complete-installer offer
+        env:
+          AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
+          AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
+          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
+        run: bash scripts/generate-appcast.sh --paired-installer-offer dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Amplifier-macOS-signed
+          path: |
+            dist/appcast.xml
+            dist/BUILD-INFO.json
+            dist/SHA256SUMS
+            dist/ONLINE-INSTALLER.json
+            dist/NOTARY.json
+            dist/selected-original.json
+          if-no-files-found: error
   publish:
-    if: inputs.publish && vars.AMPLIFIER_PUBLIC_RELEASES == 'true'
-    needs: [source, build]
+    if: >-
+      always() && inputs.publish && vars.AMPLIFIER_PUBLIC_RELEASES == 'true' &&
+      needs.source.result == 'success' &&
+      ((inputs.paired_installer_run == '' && needs.build.result == 'success') ||
+       (inputs.paired_installer_run != '' && needs.paired-offer.result == 'success'))
+    needs: [source, build, paired-offer]
     runs-on: ubuntu-latest
     environment: public-release
     timeout-minutes: 10
@@ -157,7 +260,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.source.outputs.revision }}
+          ref: ${{ inputs.paired_installer_run && github.sha || needs.source.outputs.revision }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

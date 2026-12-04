@@ -115,9 +115,55 @@ inspection/cleanup before retrying publication.
 The public feed is:
 `https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml`.
 Archive URLs are version-specific under `/releases/download/vX.Y.Z/`.
-Sparkle verifies signed feeds and archives before extraction; users choose when
-to install. The public key is checked against the signing seed before generation.
-Unconfigured development builds never claim an automatic update channel exists.
+For archive updates, Sparkle verifies signed feeds and archives before extraction;
+users choose when to install. The paired-installer offer below authenticates the
+feed but leaves the package download and installation to the ordinary browser
+and Apple Installer. The public key is checked against the signing seed before
+generation. Unconfigured development builds never claim an automatic update
+channel exists.
+
+### Paired-installer update offer
+
+When a native change requires both `Amplifier.app` and its installed Installer
+helper, an app-only ZIP is not a complete update. The existing **Signed release**
+workflow accepts the optional `paired_installer_run`, `paired_installer_attempt`
+and `paired_installer_artifact` inputs together. They identify one original
+signed online-package artifact from the same native source and version/build.
+Verify its producer, receipts, package digest and exact already-public,
+version-specific HTTPS package URL before generating the offer. Reuse the
+original app and helper; this path neither rebuilds them nor prepares another
+Unified runtime. Native tags and published package assets remain immutable.
+
+For native `0.1.19`, the offer names build `20` and minimum macOS `26.0`. Its
+`appcast.xml` item has a `<link>` to that exact public complete PKG URL and no
+`<enclosure>`. Sign the entire XML with the existing pinned Sparkle `sign_update`
+tool and existing update key, then verify it with the same tool. Keep
+`SURequireSignedFeed` enabled. Sparkle verifies the feed content before parsing
+its items and rejects informational items when feed verification fails; this
+does not depend on an enclosure signature.
+
+The installed app's ordinary **Check for Updates…** presents **Learn More…**.
+Choosing it opens the package URL through the normal URL handler and dismisses
+the update notice. It does not start installation, terminate or relaunch the app,
+or report that installation succeeded. The person opens the downloaded package;
+Apple Installer and Gatekeeper, the package's existing `must-close` declaration,
+same-account checks and explicit plan/trust confirmations govern that separate
+journey. Do not describe the linked PKG as downloaded or verified by Sparkle.
+
+The pinned Sparkle `2.10.0` source
+[`eef1a539`](https://github.com/sparkle-project/Sparkle/blob/eef1a539a373c1f1a320624b1130fc5de7b2e100/Sparkle/SPUInstallationType.h#L12)
+supports `application` and `package`, but not the removed `interactive-package`.
+Its `package` mode runs `/usr/sbin/installer`, not Apple Installer's application;
+do not substitute it for this explicit handoff. The
+[compatibility record](compatibility.md#paired-installer-update-offer-candidate)
+links the exact signature and informational-action implementation.
+
+Retain and revalidate any existing complete-download channels under the rules
+below. The paired offer must not drop a full feed, downgrade its selected host,
+or relabel a client-only archive as a complete package. Keep source/publication
+checks, anonymous signed-feed readback, installed `0.1.17` Check/dismiss/link
+acceptance, and the original `0.1.19` Installer evidence separate. Installed-offer
+acceptance is currently pending; earlier package success does not establish it.
 
 ## Complete downloads and update continuity
 
