@@ -89,7 +89,7 @@ final class SoftwareUseTests: XCTestCase {
 
     func testUnavailableOrMalformedObservationIsNeverAbsence() throws {
         try SoftwareUse.requireNoActiveConsumers { _ in 0 }
-        for status in [EACCES, EPERM, ESRCH, EAGAIN, ETIMEDOUT, EOVERFLOW] {
+        for status in [EACCES, EPERM, ENOENT, ESRCH, EAGAIN, ETIMEDOUT, EOVERFLOW] {
             XCTAssertThrowsError(try SoftwareUse.requireNoActiveConsumers { _ in status })
         }
         XCTAssertThrowsError(try SoftwareUse.requireNoActiveConsumers { value in value.pid = 42; return 0 })
@@ -100,6 +100,67 @@ final class SoftwareUseTests: XCTestCase {
                 return EBUSY
             })
         }
+    }
+
+    func testScanDiagnosticNamesAreClosedAndUnknownValuesStayOther() {
+        let sites: [(amplifier_software_site, String)] = [
+            (AMPLIFIER_SCAN_NONE, "none"), (AMPLIFIER_SCAN_INPUT, "input"),
+            (AMPLIFIER_SCAN_PROCESS_LIST, "process-list"), (AMPLIFIER_SCAN_LIST_BOUND, "process-list-bound"),
+            (AMPLIFIER_SCAN_ALLOCATION, "allocation"), (AMPLIFIER_SCAN_DEADLINE, "deadline"),
+            (AMPLIFIER_SCAN_BSD_BEFORE, "bsd-before"), (AMPLIFIER_SCAN_FIRST_PATH, "first-path"),
+            (AMPLIFIER_SCAN_BSD_AFTER_FIRST, "bsd-after-first-path"),
+            (AMPLIFIER_SCAN_IDENTITY_AFTER_FIRST, "identity-after-first-path"),
+            (AMPLIFIER_SCAN_SECOND_PATH, "second-path"), (AMPLIFIER_SCAN_PATH_CONSISTENCY, "path-consistency"),
+            (AMPLIFIER_SCAN_BSD_FINAL, "bsd-final"), (AMPLIFIER_SCAN_IDENTITY_FINAL, "identity-final"),
+            (AMPLIFIER_SCAN_BOOTSTRAP_ARGUMENTS, "bootstrap-arguments"),
+            (AMPLIFIER_SCAN_ARGUMENT_BOUND, "argument-bound"), (AMPLIFIER_SCAN_ARGUMENT_SHAPE, "argument-shape"),
+            (AMPLIFIER_SCAN_IDENTITY_RECHECK, "identity-recheck"), (AMPLIFIER_SCAN_CONSUMER, "consumer")
+        ]
+        for (site, name) in sites {
+            XCTAssertEqual(String(cString: amplifier_software_site_name(Int32(site.rawValue))), name)
+        }
+        let errors: [(Int32, String)] = [
+            (0, "none"), (EACCES, "EACCES"), (EAGAIN, "EAGAIN"), (EBUSY, "EBUSY"),
+            (EINVAL, "EINVAL"), (EIO, "EIO"), (ENOENT, "ENOENT"), (ENOMEM, "ENOMEM"),
+            (ENOTSUP, "ENOTSUP"), (EOVERFLOW, "EOVERFLOW"), (EPERM, "EPERM"),
+            (ESRCH, "ESRCH"), (ETIMEDOUT, "ETIMEDOUT")
+        ]
+        for (error, name) in errors {
+            XCTAssertEqual(String(cString: amplifier_software_errno_name(error)), name)
+        }
+        let rechecks: [(amplifier_software_recheck, String)] = [
+            (AMPLIFIER_RECHECK_NONE, "none"), (AMPLIFIER_RECHECK_SAME_LIVE, "same-live"),
+            (AMPLIFIER_RECHECK_GONE, "gone"), (AMPLIFIER_RECHECK_CHANGED, "changed"),
+            (AMPLIFIER_RECHECK_REFUSED, "read-refused")
+        ]
+        for (recheck, name) in rechecks {
+            XCTAssertEqual(String(cString: amplifier_software_recheck_name(Int32(recheck.rawValue))), name)
+        }
+        for unknown in [Int32.min, -1, Int32.max] {
+            XCTAssertEqual(String(cString: amplifier_software_site_name(unknown)), "other")
+            XCTAssertEqual(String(cString: amplifier_software_errno_name(unknown)), "other")
+            XCTAssertEqual(String(cString: amplifier_software_recheck_name(unknown)), "other")
+        }
+    }
+
+    func testInvalidIdentityInputPreservesResultAndRecordsOnlyFixedRefusal() {
+        var result = amplifier_software_use()
+        result.pid = 42; result.uid = 501; result.use = 3
+        result.start_seconds = 123; result.start_microseconds = 456
+        result.refusal.origin.site = Int32.max
+        result.refusal.final_read.error = Int32.max
+        result.refusal.final_identity = Int32.max
+        // Invalid input returns before any kernel read; diagnostics must not
+        // erase the caller's original identity fields or retain stale facts.
+        XCTAssertEqual(amplifier_process_identity(0, nil, 0, &result), EINVAL)
+        XCTAssertEqual(result.pid, 42); XCTAssertEqual(result.uid, 501); XCTAssertEqual(result.use, 3)
+        XCTAssertEqual(result.start_seconds, 123); XCTAssertEqual(result.start_microseconds, 456)
+        XCTAssertEqual(result.refusal.origin.site, Int32(AMPLIFIER_SCAN_INPUT.rawValue))
+        XCTAssertEqual(result.refusal.origin.error, EINVAL)
+        XCTAssertEqual([result.refusal.origin.path_recheck, result.refusal.origin.path_recheck_error,
+            result.refusal.final_read.site, result.refusal.final_read.error,
+            result.refusal.final_read.path_recheck, result.refusal.final_read.path_recheck_error,
+            result.refusal.final_identity], [Int32](repeating: 0, count: 7))
     }
 
     func testActualKernelIdentityNamesOnlyCurrentProcessAndPathBoundary() throws {
@@ -121,6 +182,14 @@ final class SoftwareUseTests: XCTestCase {
         XCTAssertEqual(amplifier_process_software_use(getpid(), actual + "-other",
             "/nonexistent-installer", "/nonexistent-bootstrap", &unrelated), 0)
         XCTAssertEqual(unrelated.use, 0)
+        for observation in [identity, matching, unrelated] {
+            let facts = observation.refusal
+            XCTAssertEqual([facts.origin.site, facts.origin.error,
+                facts.origin.path_recheck, facts.origin.path_recheck_error,
+                facts.final_read.site, facts.final_read.error,
+                facts.final_read.path_recheck, facts.final_read.path_recheck_error,
+                facts.final_identity], [Int32](repeating: 0, count: 9))
+        }
     }
 
     func testCurrentDevelopmentProcessDoesNotClaimInstalledAdmission() throws {

@@ -12,6 +12,35 @@ int amplifier_run_helper(const char *executable, char *const argv[], char *const
                          const char *directory, const char *log, const char *pid_file,
                          double timeout, amplifier_helper_result *result);
 
+/* Fixed, per-call refusal facts. They carry no process identity or raw text. */
+enum amplifier_software_site {
+    AMPLIFIER_SCAN_NONE, AMPLIFIER_SCAN_INPUT, AMPLIFIER_SCAN_PROCESS_LIST,
+    AMPLIFIER_SCAN_LIST_BOUND, AMPLIFIER_SCAN_ALLOCATION, AMPLIFIER_SCAN_DEADLINE,
+    AMPLIFIER_SCAN_BSD_BEFORE, AMPLIFIER_SCAN_FIRST_PATH, AMPLIFIER_SCAN_BSD_AFTER_FIRST,
+    AMPLIFIER_SCAN_IDENTITY_AFTER_FIRST, AMPLIFIER_SCAN_SECOND_PATH,
+    AMPLIFIER_SCAN_PATH_CONSISTENCY, AMPLIFIER_SCAN_BSD_FINAL, AMPLIFIER_SCAN_IDENTITY_FINAL,
+    AMPLIFIER_SCAN_BOOTSTRAP_ARGUMENTS, AMPLIFIER_SCAN_ARGUMENT_BOUND,
+    AMPLIFIER_SCAN_ARGUMENT_SHAPE, AMPLIFIER_SCAN_IDENTITY_RECHECK, AMPLIFIER_SCAN_CONSUMER
+};
+enum amplifier_software_recheck {
+    AMPLIFIER_RECHECK_NONE, AMPLIFIER_RECHECK_SAME_LIVE, AMPLIFIER_RECHECK_GONE,
+    AMPLIFIER_RECHECK_CHANGED, AMPLIFIER_RECHECK_REFUSED
+};
+typedef struct {
+    /* Error is an allowlisted errno, 0 for none or -1 for other. */
+    int32_t site, error;
+    /* Only an already-performed BSD identity read after a path refusal. */
+    int32_t path_recheck, path_recheck_error;
+} amplifier_software_read_refusal;
+typedef struct {
+    /* Observation only: neither fact changes the operation's returned errno. */
+    amplifier_software_read_refusal origin, final_read;
+    int32_t final_identity;
+} amplifier_software_scan_refusal;
+const char *amplifier_software_site_name(int32_t site);
+const char *amplifier_software_errno_name(int32_t error);
+const char *amplifier_software_recheck_name(int32_t recheck);
+
 /* Read-only live identity. A PID is never permission to signal a process. */
 typedef struct {
     int32_t pid;
@@ -20,6 +49,7 @@ typedef struct {
     uint64_t start_microseconds;
     /* 0: unrelated, 1: app bundle, 2: Installer bundle, 3: bootstrap child. */
     int32_t use;
+    amplifier_software_scan_refusal refusal;
 } amplifier_software_use;
 /* Returns errno; ESRCH means the original process has exited. */
 int amplifier_process_identity(int32_t pid, char *path, uint32_t capacity,

@@ -1,5 +1,60 @@
 #include "HostProcess.h"
 #include <errno.h>
+
+const char *amplifier_software_site_name(int32_t site) {
+    switch (site) {
+    case AMPLIFIER_SCAN_NONE: return "none";
+    case AMPLIFIER_SCAN_INPUT: return "input";
+    case AMPLIFIER_SCAN_PROCESS_LIST: return "process-list";
+    case AMPLIFIER_SCAN_LIST_BOUND: return "process-list-bound";
+    case AMPLIFIER_SCAN_ALLOCATION: return "allocation";
+    case AMPLIFIER_SCAN_DEADLINE: return "deadline";
+    case AMPLIFIER_SCAN_BSD_BEFORE: return "bsd-before";
+    case AMPLIFIER_SCAN_FIRST_PATH: return "first-path";
+    case AMPLIFIER_SCAN_BSD_AFTER_FIRST: return "bsd-after-first-path";
+    case AMPLIFIER_SCAN_IDENTITY_AFTER_FIRST: return "identity-after-first-path";
+    case AMPLIFIER_SCAN_SECOND_PATH: return "second-path";
+    case AMPLIFIER_SCAN_PATH_CONSISTENCY: return "path-consistency";
+    case AMPLIFIER_SCAN_BSD_FINAL: return "bsd-final";
+    case AMPLIFIER_SCAN_IDENTITY_FINAL: return "identity-final";
+    case AMPLIFIER_SCAN_BOOTSTRAP_ARGUMENTS: return "bootstrap-arguments";
+    case AMPLIFIER_SCAN_ARGUMENT_BOUND: return "argument-bound";
+    case AMPLIFIER_SCAN_ARGUMENT_SHAPE: return "argument-shape";
+    case AMPLIFIER_SCAN_IDENTITY_RECHECK: return "identity-recheck";
+    case AMPLIFIER_SCAN_CONSUMER: return "consumer";
+    default: return "other";
+    }
+}
+
+const char *amplifier_software_errno_name(int32_t error) {
+    switch (error) {
+    case 0: return "none";
+    case EACCES: return "EACCES";
+    case EAGAIN: return "EAGAIN";
+    case EBUSY: return "EBUSY";
+    case EINVAL: return "EINVAL";
+    case EIO: return "EIO";
+    case ENOENT: return "ENOENT";
+    case ENOMEM: return "ENOMEM";
+    case ENOTSUP: return "ENOTSUP";
+    case EOVERFLOW: return "EOVERFLOW";
+    case EPERM: return "EPERM";
+    case ESRCH: return "ESRCH";
+    case ETIMEDOUT: return "ETIMEDOUT";
+    default: return "other";
+    }
+}
+
+const char *amplifier_software_recheck_name(int32_t recheck) {
+    switch (recheck) {
+    case AMPLIFIER_RECHECK_NONE: return "none";
+    case AMPLIFIER_RECHECK_SAME_LIVE: return "same-live";
+    case AMPLIFIER_RECHECK_GONE: return "gone";
+    case AMPLIFIER_RECHECK_CHANGED: return "changed";
+    case AMPLIFIER_RECHECK_REFUSED: return "read-refused";
+    default: return "other";
+    }
+}
 #ifdef __APPLE__
 #include <fcntl.h>
 #include <libproc.h>
@@ -102,6 +157,24 @@ int amplifier_run_helper(const char *executable, char *const argv[], char *const
 #define AMPLIFIER_PROCESS_LIMIT 65536
 #define AMPLIFIER_ARG_LIMIT (1024 * 1024)
 
+static int diagnostic_errno(int error) {
+    return strcmp(amplifier_software_errno_name(error), "other") ? error : -1;
+}
+
+static int refusal(amplifier_software_use *result, int site, int error) {
+    if (result) {
+        memset(&result->refusal, 0, sizeof(result->refusal));
+        result->refusal.origin.site = site;
+        result->refusal.origin.error = diagnostic_errno(error);
+    }
+    return error;
+}
+
+static int recheck_outcome(int status, int same) {
+    return status == ESRCH ? AMPLIFIER_RECHECK_GONE : status ? AMPLIFIER_RECHECK_REFUSED :
+        same ? AMPLIFIER_RECHECK_SAME_LIVE : AMPLIFIER_RECHECK_CHANGED;
+}
+
 static int process_info(pid_t pid, struct proc_bsdinfo *info) {
     errno = 0;
     int count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, sizeof(*info));
@@ -116,11 +189,12 @@ static int same_process(const struct proc_bsdinfo *a, const struct proc_bsdinfo 
 
 int amplifier_process_identity(int32_t pid, char *path, uint32_t capacity,
                                amplifier_software_use *result) {
-    if (!result || !path || pid <= 0 || capacity < PROC_PIDPATHINFO_MAXSIZE) return EINVAL;
+    if (!result || !path || pid <= 0 || capacity < PROC_PIDPATHINFO_MAXSIZE)
+        return refusal(result, AMPLIFIER_SCAN_INPUT, EINVAL);
     memset(result, 0, sizeof(*result)); path[0] = 0;
     struct proc_bsdinfo before, after;
     int error = process_info(pid, &before);
-    if (error) return error;
+    if (error) return refusal(result, AMPLIFIER_SCAN_BSD_BEFORE, error);
     char first[PROC_PIDPATHINFO_MAXSIZE], second[PROC_PIDPATHINFO_MAXSIZE];
     memset(first, 0, sizeof(first)); memset(second, 0, sizeof(second));
     errno = 0;
@@ -128,22 +202,29 @@ int amplifier_process_identity(int32_t pid, char *path, uint32_t capacity,
     if (bytes <= 0) {
         error = errno ? errno : EIO;
         int observed = process_info(pid, &after);
+        refusal(result, AMPLIFIER_SCAN_FIRST_PATH, error);
+        result->refusal.origin.path_recheck = recheck_outcome(observed, !observed && same_process(&before, &after));
+        result->refusal.origin.path_recheck_error = diagnostic_errno(observed);
         return observed == ESRCH ? ESRCH : error;
     }
     error = process_info(pid, &after);
-    if (error) return error;
-    if (!same_process(&before, &after)) return EAGAIN;
+    if (error) return refusal(result, AMPLIFIER_SCAN_BSD_AFTER_FIRST, error);
+    if (!same_process(&before, &after)) return refusal(result, AMPLIFIER_SCAN_IDENTITY_AFTER_FIRST, EAGAIN);
     errno = 0;
     if (proc_pidpath(pid, second, sizeof(second)) <= 0) {
         error = errno ? errno : EIO;
         int observed = process_info(pid, &after);
+        refusal(result, AMPLIFIER_SCAN_SECOND_PATH, error);
+        result->refusal.origin.path_recheck = recheck_outcome(observed, !observed && same_process(&before, &after));
+        result->refusal.origin.path_recheck_error = diagnostic_errno(observed);
         return observed == ESRCH ? ESRCH : error;
     }
     if (strcmp(first, second) != 0 || first[0] != '/' ||
-        strnlen(first, sizeof(first)) >= sizeof(first) - 1) return EAGAIN;
+        strnlen(first, sizeof(first)) >= sizeof(first) - 1)
+        return refusal(result, AMPLIFIER_SCAN_PATH_CONSISTENCY, EAGAIN);
     error = process_info(pid, &after);
-    if (error) return error;
-    if (!same_process(&before, &after)) return EAGAIN;
+    if (error) return refusal(result, AMPLIFIER_SCAN_BSD_FINAL, error);
+    if (!same_process(&before, &after)) return refusal(result, AMPLIFIER_SCAN_IDENTITY_FINAL, EAGAIN);
     memcpy(path, first, strlen(first) + 1);
     result->pid = pid; result->uid = before.pbi_uid;
     result->start_seconds = before.pbi_start_tvsec;
@@ -169,27 +250,31 @@ static int python_interpreter(const char *path) {
         strcmp(name, "Python") == 0;
 }
 
-static int bootstrap_argument(pid_t pid, const char *bootstrap, int *matches) {
+static int bootstrap_argument(pid_t pid, const char *bootstrap, int *matches,
+                              amplifier_software_use *result) {
     *matches = 0;
     int query[3] = { CTL_KERN, KERN_PROCARGS2, pid };
     size_t capacity = AMPLIFIER_ARG_LIMIT;
     char *bytes = malloc(capacity);
-    if (!bytes) return ENOMEM;
+    if (!bytes) return refusal(result, AMPLIFIER_SCAN_ALLOCATION, ENOMEM);
     errno = 0;
     if (sysctl(query, 3, bytes, &capacity, NULL, 0) != 0) {
-        int error = errno ? errno : EIO; free(bytes); return error;
+        int error = errno ? errno : EIO; free(bytes);
+        return refusal(result, AMPLIFIER_SCAN_BOOTSTRAP_ARGUMENTS, error);
     }
-    if (capacity <= sizeof(int) || capacity >= AMPLIFIER_ARG_LIMIT) { free(bytes); return EOVERFLOW; }
+    if (capacity <= sizeof(int) || capacity >= AMPLIFIER_ARG_LIMIT) {
+        free(bytes); return refusal(result, AMPLIFIER_SCAN_ARGUMENT_BOUND, EOVERFLOW);
+    }
     int argc = 0; memcpy(&argc, bytes, sizeof(argc));
-    if (argc < 1 || argc > 4096) { free(bytes); return EINVAL; }
+    if (argc < 1 || argc > 4096) { free(bytes); return refusal(result, AMPLIFIER_SCAN_ARGUMENT_SHAPE, EINVAL); }
     char *cursor = bytes + sizeof(argc), *end = bytes + capacity;
     char *terminator = memchr(cursor, 0, (size_t)(end - cursor));
-    if (!terminator) { free(bytes); return EINVAL; }
+    if (!terminator) { free(bytes); return refusal(result, AMPLIFIER_SCAN_ARGUMENT_SHAPE, EINVAL); }
     cursor = terminator + 1; /* Kernel executable path precedes argv. */
     while (cursor < end && *cursor == 0) cursor++;
     for (int index = 0; index < argc; index++) {
         if (cursor >= end || !(terminator = memchr(cursor, 0, (size_t)(end - cursor)))) {
-            free(bytes); return EINVAL;
+            free(bytes); return refusal(result, AMPLIFIER_SCAN_ARGUMENT_SHAPE, EINVAL);
         }
         if (strcmp(cursor, bootstrap) == 0) *matches = 1;
         cursor = terminator + 1;
@@ -202,20 +287,38 @@ int amplifier_process_software_use(int32_t pid, const char *app_bundle,
                                    const char *installer_bundle, const char *bootstrap,
                                    amplifier_software_use *result) {
     if (!result || !app_bundle || !installer_bundle || !bootstrap ||
-        app_bundle[0] != '/' || installer_bundle[0] != '/' || bootstrap[0] != '/') return EINVAL;
+        app_bundle[0] != '/' || installer_bundle[0] != '/' || bootstrap[0] != '/')
+        return refusal(result, AMPLIFIER_SCAN_INPUT, EINVAL);
     char path[PROC_PIDPATHINFO_MAXSIZE], after_path[PROC_PIDPATHINFO_MAXSIZE];
     int error = amplifier_process_identity(pid, path, sizeof(path), result);
     if (error) return error;
     int use = within(path, app_bundle) ? 1 : (within(path, installer_bundle) ? 2 : 0);
     if (!use && python_interpreter(path)) {
         int matches = 0;
-        error = bootstrap_argument(pid, bootstrap, &matches);
+        error = bootstrap_argument(pid, bootstrap, &matches, result);
         if (!error && matches) use = 3;
     }
     amplifier_software_use after;
     int observed = amplifier_process_identity(pid, after_path, sizeof(after_path), &after);
-    if (observed) return observed;
-    if (!same_identity(result, &after) || strcmp(path, after_path) != 0) return EAGAIN;
+    int same = !observed && same_identity(result, &after) && strcmp(path, after_path) == 0;
+    if (error) {
+        /* Retain the original argument refusal even when this existing final
+         * identity read succeeds or determines a different returned status. */
+        result->refusal.final_read = after.refusal.origin;
+        result->refusal.final_identity = recheck_outcome(observed, same);
+    }
+    if (observed) {
+        if (!error) {
+            result->refusal = after.refusal;
+            result->refusal.final_identity = recheck_outcome(observed, 0);
+        }
+        return observed;
+    }
+    if (!same) {
+        if (!error) refusal(result, AMPLIFIER_SCAN_IDENTITY_RECHECK, EAGAIN);
+        result->refusal.final_identity = AMPLIFIER_RECHECK_CHANGED;
+        return EAGAIN;
+    }
     if (error) return error;
     result->use = use;
     return 0;
@@ -225,27 +328,31 @@ int amplifier_shared_software_use(amplifier_software_use *result) {
     if (!result) return EINVAL;
     memset(result, 0, sizeof(*result));
     pid_t *pids = calloc(AMPLIFIER_PROCESS_LIMIT, sizeof(*pids));
-    if (!pids) return ENOMEM;
+    if (!pids) return refusal(result, AMPLIFIER_SCAN_ALLOCATION, ENOMEM);
     int capacity = AMPLIFIER_PROCESS_LIMIT * (int)sizeof(*pids);
     errno = 0;
     int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, capacity);
     if (bytes <= 0 || bytes >= capacity || bytes % sizeof(*pids) != 0) {
         int error = bytes >= capacity ? EOVERFLOW : (errno ? errno : EIO);
-        free(pids); return error;
+        free(pids);
+        return refusal(result, bytes <= 0 ? AMPLIFIER_SCAN_PROCESS_LIST : AMPLIFIER_SCAN_LIST_BOUND, error);
     }
     double deadline = now() + 5.0;
     int count = bytes / (int)sizeof(*pids), status = 0;
     for (int index = 0; index < count; index++) {
         if (pids[index] <= 0) continue;
-        if (now() > deadline) { status = ETIMEDOUT; break; }
+        if (now() > deadline) { status = refusal(result, AMPLIFIER_SCAN_DEADLINE, ETIMEDOUT); break; }
         amplifier_software_use current;
         status = amplifier_process_software_use(pids[index], "/Applications/Amplifier.app",
             "/Library/Application Support/Amplifier Installer/Amplifier Installer.app",
             "/Library/Application Support/Amplifier Installer/Amplifier Installer.app/Contents/Resources/amplifier-unified-bootstrap.pyz",
             &current);
         if (status == ESRCH) { status = 0; continue; }
-        if (status) break; /* Inaccessible/changed identity is not proof of absence. */
-        if (current.use) { *result = current; status = EBUSY; break; }
+        if (status) {
+            result->refusal = current.refusal;
+            break; /* Inaccessible/changed identity is not proof of absence. */
+        }
+        if (current.use) { *result = current; status = refusal(result, AMPLIFIER_SCAN_CONSUMER, EBUSY); break; }
     }
     free(pids); return status;
 }
