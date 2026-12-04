@@ -480,6 +480,81 @@ MainActor.assumeIsolated {
         timer.invalidate(); progressIsClosed()
     }
 
+    // Exercise only the real app-owned confirmations. These synthetic offers
+    // invoke no software removal, settings cleanup, OS approval or service.
+    let softwareOffer = try! SoftwareRemovalOffer(token: String(repeating: "d", count: 32), uid: 501)
+    for scenario in ["cancel", "checked-cancel", "abort", "keep", "toggle-off", "cleanup-unavailable",
+                     "clear-cancel", "clear-abort", "clear-confirm"] {
+        let canClearNativeSettings = scenario != "cleanup-unavailable"
+        var firstShown = 0, secondShown = 0, timedOut = false
+        let deadline = Date(timeIntervalSinceNow: 5)
+        let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                if Date() >= deadline { timedOut = true; application.abortModal(); return }
+                guard let window = application.modalWindow else { return }
+                let views = descendants(window.contentView!)
+                let buttons = views.compactMap { $0 as? NSButton }
+                let texts = views.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: "\n")
+                let cancel = buttons.first { $0.title == "Cancel" }!
+                precondition(window.defaultButtonCell === cancel.cell && cancel.keyEquivalent == "\r",
+                             "Both shared removal choices must default to Cancel")
+                if window.identifier?.rawValue == "sharedSoftwareRemoval" {
+                    firstShown += 1
+                    precondition(firstShown == 1 && secondShown == 0)
+                    let remove = buttons.first { $0.title == "Remove for All Accounts" }!
+                    let clear = buttons.first { $0.identifier?.rawValue == "sharedSoftwareRemovalSettings" }!
+                    precondition(clear.state == .off && clear.isEnabled == canClearNativeSettings && remove.isEnabled
+                        && remove.keyEquivalent.isEmpty,
+                        "Native settings cleanup must begin unchecked; removal cannot become the default")
+                    precondition(Set(buttons.filter { !$0.isHidden }.map(\.title)) == [
+                        "Cancel", "Remove for All Accounts", "Also clear my native app settings and browser sign-ins"
+                    ], "The displayed decision must not add an undisclosed acknowledgment control")
+                    precondition(texts.contains("for every account") && texts.contains("Shared certificate trust stays")
+                        && texts.contains("does not remove your host or its chats"))
+                    if !canClearNativeSettings {
+                        precondition(texts.contains("Pending or unconfirmed native messages")
+                            && texts.contains("Native settings will stay in this account"))
+                        clear.performClick(nil)
+                        precondition(clear.state == .off && application.modalWindow === window,
+                                     "Unavailable cleanup cannot be selected or block software-only removal")
+                    }
+                    if scenario.hasPrefix("clear-") || scenario == "checked-cancel" || scenario == "toggle-off" {
+                        clear.performClick(nil)
+                        precondition(clear.state == .on && application.modalWindow === window,
+                                     "Checking the optional setting is not confirmation")
+                    }
+                    if scenario == "toggle-off" {
+                        clear.performClick(nil)
+                        precondition(clear.state == .off && application.modalWindow === window)
+                    }
+                    if scenario == "abort" { application.abortModal() }
+                    else if scenario == "cancel" || scenario == "checked-cancel" { cancel.performClick(nil) }
+                    else { remove.performClick(nil) }
+                } else if window.identifier?.rawValue == "sharedSoftwareRemovalSettingsConfirmation" {
+                    secondShown += 1
+                    precondition(firstShown == 1 && secondShown == 1 && scenario.hasPrefix("clear-"))
+                    let clear = buttons.first { $0.title == "Clear My Settings and Remove" }!
+                    precondition(clear.isEnabled && clear.keyEquivalent.isEmpty)
+                    precondition(Set(buttons.filter { !$0.isHidden }.map(\.title)) == ["Cancel", "Clear My Settings and Remove"])
+                    precondition(texts.contains("for this account") && texts.contains("Pending or unconfirmed native messages and drafts prevent this option")
+                        && texts.contains("Accepted native reply records may be cleared")
+                        && texts.contains("host chats, workspaces, downloads, other browsers, remote grants and other accounts stay"))
+                    if scenario == "clear-abort" { application.abortModal() }
+                    else if scenario == "clear-confirm" { clear.performClick(nil) }
+                    else { cancel.performClick(nil) }
+                } else { preconditionFailure("Unexpected modal in the shared software removal check") }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        let answer = PackageApplication.confirmSoftwareRemoval(softwareOffer, canClearNativeSettings: canClearNativeSettings)
+        timer.invalidate()
+        let confirmed = ["keep", "toggle-off", "cleanup-unavailable", "clear-confirm"].contains(scenario)
+        precondition(!timedOut && firstShown == 1 && secondShown == (scenario.hasPrefix("clear-") ? 1 : 0)
+            && application.modalWindow == nil && answer.schemaVersion == 1 && answer.token == softwareOffer.token)
+        precondition(answer.removeForAllAccounts == confirmed && answer.clearNativeSettings == (scenario == "clear-confirm"),
+                     "Only both actual confirmations can authorize native settings cleanup; cancellation carries no consent")
+    }
+
     let unavailablePlan = plan(action: nil, channel: .recommended, version: "1.2.3",
                                installedVersion: nil, token: String(repeating: "d", count: 32))
     do {
@@ -488,5 +563,5 @@ MainActor.assumeIsolated {
     } catch { }
     progressIsClosed()
     precondition(launchNotifications == 1)
-    print("PASS: package launch, native default-button configuration/action and decision handler, canonical action/channel confirmation, offered folder consent, same-operation channel re-plan/cancellation and responsive progress with cleanup; physical Return/Enter delivery and foreground keyboard admission not exercised")
+    print("PASS: package launch, native default-button configuration/action and decision handler, canonical action/channel confirmation, offered folder consent, shared software removal and separate unchecked native settings confirmations, same-operation channel re-plan/cancellation and responsive progress with cleanup; physical Return/Enter delivery and foreground keyboard admission not exercised")
 }

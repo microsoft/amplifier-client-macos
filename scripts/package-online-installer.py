@@ -20,6 +20,8 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 IDENTIFIER = 'com.microsoft.amplifier.online-installer'
+REMOVAL_IDENTIFIER = 'com.microsoft.amplifier.software-uninstaller'
+REMOVAL_ASSET = 'Amplifier-Uninstaller.pkg'
 LOCATION = 'Library/Application Support/Amplifier Installer'
 APP = 'Amplifier Installer.app'
 TARGETS = {'darwin-aarch64', 'darwin-x86_64'}
@@ -147,12 +149,13 @@ def selected_original(path, *, source, checksum):
     return value
 
 
-def stage(root, *, executable, bootstrap, config, version, build):
+def stage(root, *, executable, bootstrap, config, version, build, native_source, removal_resource=False):
     root = Path(root)
     if root.exists():
         raise ValueError('Installer staging already exists; preserve the previous attempt')
-    if not re.fullmatch(r'\d+\.\d+\.\d+', version) or not re.fullmatch(r'\d+', build):
-        raise ValueError('Use the selected native app version and build')
+    if (not re.fullmatch(r'\d+\.\d+\.\d+', version) or not re.fullmatch(r'\d+', build)
+            or not re.fullmatch('[a-f0-9]{40}', native_source)):
+        raise ValueError('Use the selected native app version, build and exact source')
     app = root / LOCATION / APP
     binary = app / 'Contents/MacOS/AmplifierPackageInstaller'
     resources = app / 'Contents/Resources'
@@ -167,7 +170,11 @@ def stage(root, *, executable, bootstrap, config, version, build):
             'CFBundleDisplayName': 'Amplifier Installer', 'CFBundleExecutable': binary.name,
             'CFBundleIconFile': 'Amplifier.icns',
             'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version,
-            'CFBundleVersion': build, 'LSMinimumSystemVersion': plistlib.loads((ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion'], 'NSHighResolutionCapable': True}
+            'CFBundleVersion': build, 'LSMinimumSystemVersion': plistlib.loads((ROOT / 'Info.plist').read_bytes())['LSMinimumSystemVersion'], 'NSHighResolutionCapable': True,
+            'AmplifierSoftwareRemovalAdmission': 'executable-flock-v1',
+            'AmplifierRemovalSource': native_source}
+    if removal_resource:
+        info['AmplifierRemovalPackageResource'] = True
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     for path in root.rglob('*'):
         if path.is_dir():
@@ -204,13 +211,27 @@ exec '/Library/Application Support/Amplifier Installer/Amplifier Installer.app/C
         path = directory / name; path.write_text(text); path.chmod(0o755)
 
 
-def distribution(version):
+def removal_scripts(directory):
+    """Run only the package's signed resource helper, outside deletion targets."""
+    directory = Path(directory); directory.mkdir()
+    postinstall = '''#!/bin/sh
+set -eu
+[ "$3" = / ] || exit 1
+resources="$(/usr/bin/dirname "$0")"
+exec "$resources/Amplifier Installer.app/Contents/MacOS/AmplifierPackageInstaller" remove-software
+'''
+    path = directory / 'postinstall'; path.write_text(postinstall); path.chmod(0o755)
+
+
+def distribution(version, *, removal=False):
     app_info = plistlib.loads((ROOT / 'Info.plist').read_bytes())
     minimum = app_info['LSMinimumSystemVersion']
     if not isinstance(minimum, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', minimum):
         raise ValueError('Use the native app minimum supported macOS version')
     document = ET.Element('installer-gui-script', {'minSpecVersion': '2'})
-    ET.SubElement(document, 'title').text = 'Amplifier'
+    title = 'Remove Amplifier' if removal else 'Amplifier'
+    identifier = REMOVAL_IDENTIFIER if removal else IDENTIFIER
+    ET.SubElement(document, 'title').text = title
     ET.SubElement(document, 'options', {'customize': 'never', 'require-scripts': 'true',
                                        'rootVolumeOnly': 'true', 'hostArchitectures': 'arm64,x86_64'})
     ET.SubElement(document, 'domains', {'enable_anywhere': 'false', 'enable_currentUserHome': 'false',
@@ -221,16 +242,34 @@ def distribution(version):
     ET.SubElement(document, 'welcome', {'file': 'welcome.html', 'mime-type': 'text/html'})
     outline = ET.SubElement(document, 'choices-outline')
     ET.SubElement(outline, 'line', {'choice': 'bootstrap'})
-    choice = ET.SubElement(document, 'choice', {'id': 'bootstrap', 'title': 'Amplifier', 'visible': 'false'})
-    ET.SubElement(choice, 'pkg-ref', {'id': IDENTIFIER})
-    ET.SubElement(document, 'pkg-ref', {'id': IDENTIFIER, 'version': version,
-                                      'onConclusion': 'None'}).text = 'component.pkg'
+    choice = ET.SubElement(document, 'choice', {'id': 'bootstrap', 'title': title, 'visible': 'false'})
+    ET.SubElement(choice, 'pkg-ref', {'id': identifier})
+    ET.SubElement(document, 'pkg-ref', {'id': identifier, 'version': version,
+                                      'onConclusion': 'None'}).text = 'removal-component.pkg' if removal else 'component.pkg'
     # Let Apple Installer own normal app closure before replacement. Otherwise
     # opening the installed path can reuse an older running same-ID companion.
-    closing = ET.SubElement(document, 'pkg-ref', {'id': IDENTIFIER})
-    applications = ET.SubElement(closing, 'must-close')
-    ET.SubElement(applications, 'app', {'id': app_info['CFBundleIdentifier']})
+    if not removal:
+        closing = ET.SubElement(document, 'pkg-ref', {'id': IDENTIFIER})
+        applications = ET.SubElement(closing, 'must-close')
+        ET.SubElement(applications, 'app', {'id': app_info['CFBundleIdentifier']})
     return ET.tostring(document, encoding='utf-8', xml_declaration=True)
+
+
+def notarize(package, notary, profile, run):
+    command = ['xcrun', 'notarytool', 'submit', str(package), '--keychain-profile', profile,
+               '--wait', '--timeout', '20m', '--output-format', 'json']
+    if os.environ.get('AMPLIFIER_SIGNING_KEYCHAIN'):
+        command += ['--keychain', os.environ['AMPLIFIER_SIGNING_KEYCHAIN']]
+    with notary.open('x') as output:
+        status = subprocess.run(command, cwd=ROOT, stdout=output).returncode
+    result = json.loads(notary.read_bytes())
+    if (status or result.get('status') != 'Accepted'
+            or not isinstance(result.get('id'), str) or not 0 < len(result['id']) <= 256):
+        raise ValueError('Apple did not accept this exact package; preserve the submission result')
+    run('xcrun', 'stapler', 'staple', package)
+    run('xcrun', 'stapler', 'validate', package)
+    run('spctl', '--assess', '--type', 'install', '--verbose=2', package)
+    return result
 
 
 def signing(environment):
@@ -300,14 +339,50 @@ def main():
         raise ValueError('The installer and workspace must support both Mac architectures')
     args.output.mkdir(parents=True)
     package = args.output / 'Amplifier-Installer.pkg'
+    removal_package = args.output / REMOVAL_ASSET
     with tempfile.TemporaryDirectory(prefix='amplifier-online-package-') as temporary:
         temporary = Path(temporary)
-        app = stage(temporary / 'root', executable=executable, bootstrap=args.bootstrap, config=config,
-                    version=info['CFBundleShortVersionString'], build=info['CFBundleVersion'])
-        run(sys.executable, ROOT / 'scripts/package-app-icon.py', app, ROOT / 'Assets/Amplifier.icns')
-        for name, notice_source in notices.items():
-            destination = app / 'Contents/Resources/Python Notices' / name
-            destination.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(notice_source, destination)
+        def helper(root, *, removal_resource=False):
+            app = stage(root, executable=executable, bootstrap=args.bootstrap, config=config,
+                        version=info['CFBundleShortVersionString'], build=info['CFBundleVersion'],
+                        native_source=source, removal_resource=removal_resource)
+            run(sys.executable, ROOT / 'scripts/package-app-icon.py', app, ROOT / 'Assets/Amplifier.icns')
+            for name, notice_source in notices.items():
+                destination = app / 'Contents/Resources/Python Notices' / name
+                destination.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(notice_source, destination)
+            return app
+
+        # The no-payload package carries its own helper in script resources. It
+        # runs outside the installed bundles, which are the fixed removal targets.
+        # Compose it first so its helper cannot recursively contain this package.
+        removal_script_dir = temporary / 'removal-scripts'; removal_scripts(removal_script_dir)
+        removal_helper = helper(temporary / 'removal-root', removal_resource=True)
+        resource_helper = removal_script_dir / APP
+        shutil.move(removal_helper, resource_helper)
+        run('codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', application, resource_helper)
+        run('codesign', '--verify', '--deep', '--strict', resource_helper)
+        run('pkgbuild', '--nopayload', '--identifier', REMOVAL_IDENTIFIER,
+            '--version', info['CFBundleShortVersionString'], '--scripts', removal_script_dir,
+            temporary / 'removal-component.pkg')
+        (temporary / 'RemovalDistribution.xml').write_bytes(distribution(info['CFBundleShortVersionString'], removal=True))
+        removal_resources = temporary / 'removal-resources'; removal_resources.mkdir()
+        (removal_resources / 'welcome.html').write_text('<html><head><meta charset="utf-8"></head><body><h1>Remove Amplifier</h1><p>This removes Amplifier and its Installer from this Mac for every account. Other accounts’ chats, settings, credentials, services and running work are kept.</p><p>Removal asks for confirmation and refuses while Amplifier or its Installer is in use. No other account’s apps are closed. Shared certificate trust is kept.</p></body></html>', encoding='utf-8')
+        run('productbuild', '--distribution', temporary / 'RemovalDistribution.xml', '--resources', removal_resources,
+            '--package-path', temporary, '--sign', installer, removal_package)
+        run('pkgutil', '--check-signature', removal_package)
+        removal_notary = notarize(removal_package, args.output / 'NOTARY-UNINSTALLER.json', profile, run)
+        removal_asset = {'name': removal_package.name, 'sha256': digest(removal_package),
+                         'size': removal_package.stat().st_size}
+
+        app = helper(temporary / 'root')
+        resources = app / 'Contents/Resources'
+        shutil.copyfile(removal_package, resources / REMOVAL_ASSET)
+        (resources / 'software-removal-package.json').write_text(json.dumps({
+            'schemaVersion': 1, 'asset': REMOVAL_ASSET, 'sha256': removal_asset['sha256'],
+            'size': removal_asset['size'], 'version': info['CFBundleShortVersionString'],
+            'build': info['CFBundleVersion'], 'nativeSource': source}, indent=2) + '\n')
+        (resources / REMOVAL_ASSET).chmod(0o644)
+        (resources / 'software-removal-package.json').chmod(0o644)
         run('codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', application, app)
         run('codesign', '--verify', '--deep', '--strict', app)
         workspace = temporary / 'root/Applications/Amplifier.app'
@@ -329,19 +404,7 @@ def main():
         run('productbuild', '--distribution', temporary / 'Distribution.xml', '--resources', resources,
             '--package-path', temporary, '--sign', installer, package)
         run('pkgutil', '--check-signature', package)
-    notary = args.output / 'NOTARY.json'
-    command = ['xcrun', 'notarytool', 'submit', str(package), '--keychain-profile', profile,
-               '--wait', '--timeout', '20m', '--output-format', 'json']
-    if os.environ.get('AMPLIFIER_SIGNING_KEYCHAIN'):
-        command += ['--keychain', os.environ['AMPLIFIER_SIGNING_KEYCHAIN']]
-    with notary.open('w') as output:
-        status = subprocess.run(command, cwd=ROOT, stdout=output).returncode
-    result = json.loads(notary.read_bytes())
-    if status or result.get('status') != 'Accepted':
-        raise ValueError('Apple did not accept this exact package; preserve the submission result')
-    run('xcrun', 'stapler', 'staple', package)
-    run('xcrun', 'stapler', 'validate', package)
-    run('spctl', '--assess', '--type', 'install', '--verbose=2', package)
+    result = notarize(package, args.output / 'NOTARY.json', profile, run)
     receipt = {'schemaVersion': 1, 'kind': 'amplifier-online-installer-macos', 'nativeSource': source,
                'bootstrapSource': args.bootstrap_source, 'bootstrapSHA256': args.bootstrap_sha256,
                'pythonLockSHA256': digest(args.unified_checkout / 'packaging/consumer/python/lock.json'),
@@ -350,6 +413,7 @@ def main():
                'version': info['CFBundleShortVersionString'], 'build': info['CFBundleVersion'],
                'asset': {'name': package.name, 'sha256': digest(package), 'size': package.stat().st_size},
                'notaryRequest': result['id'], 'signed': True, 'notarized': True,
+               'removalAsset': removal_asset, 'removalNotaryRequest': removal_notary['id'],
                'nativeInstallerTested': False, 'machineTrustTested': False, 'browserTested': False,
                'publicRelease': False}
     if selected_original_receipt is not None:

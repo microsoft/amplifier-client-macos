@@ -34,7 +34,7 @@ final class RootReceiptStore {
             && info.st_mode & S_IFMT == S_IFREG && info.st_mode & 0o077 == 0
     }
     private func check(_ name: String) throws {
-        guard name.range(of: "^[a-f0-9]{32}\\.json$", options: .regularExpression) != nil else { throw DER.invalid }
+        guard name == "software-removal.json" || name.range(of: "^[a-f0-9]{32}\\.json$", options: .regularExpression) != nil else { throw DER.invalid }
     }
     func read<T: Decodable>(_ name: String) throws -> T? {
         try check(name)

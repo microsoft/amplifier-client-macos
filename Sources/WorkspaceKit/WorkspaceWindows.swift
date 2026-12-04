@@ -8,13 +8,39 @@ import ClientCore
 @MainActor public final class WorkspaceWindows {
     private var windows: [WorkspaceWindow] = []
     private var services: [RegisteredService] = []
+    private var removingSoftware = false
+    private var clearingProfiles = false
+    private let fetchProfileIdentifiers: @MainActor () async -> [UUID]
+    private let removeProfile: @MainActor (UUID) async throws -> Void
+    static let maximumProfilesForRemoval = 1024
+
+    public enum RemovalError: Error, LocalizedError, Equatable {
+        case downloadsInProgress, removalInProgress, tooManyProfiles, profilesRemain
+        public var errorDescription: String? {
+            switch self {
+            case .downloadsInProgress: "Finish the workspace downloads before removing Amplifier."
+            case .removalInProgress: "Browser profile removal is already in progress."
+            case .tooManyProfiles: "There are too many browser profiles to confirm their removal."
+            case .profilesRemain: "Some named browser profiles remain. Their removal is not complete."
+            }
+        }
+    }
     public var manageConnections: (() -> Void)?
-    public init() {}
+    public convenience init() {
+        self.init(fetchProfileIdentifiers: { await WKWebsiteDataStore.allDataStoreIdentifiers },
+                  removeProfile: { try await WKWebsiteDataStore.remove(forIdentifier: $0) })
+    }
+    init(fetchProfileIdentifiers: @escaping @MainActor () async -> [UUID],
+         removeProfile: @escaping @MainActor (UUID) async throws -> Void) {
+        self.fetchProfileIdentifiers = fetchProfileIdentifiers; self.removeProfile = removeProfile
+    }
     public var hasVisibleWindow: Bool { windows.contains { $0.window?.isVisible == true } }
     public func update(_ services: [RegisteredService]) {
+        guard !removingSoftware else { return }
         self.services = services; windows.forEach { $0.update(services) }
     }
     public func open(_ service: RegisteredService, chat: String? = nil, newWindow: Bool = false) {
+        guard !removingSoftware else { return }
         guard let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
         let url = chat.map { destination.chat($0) } ?? destination.url
         if !newWindow, let existing = windows.last(where: { $0.contains(destination, url: chat == nil ? nil : url) }) {
@@ -26,6 +52,7 @@ import ClientCore
     /// Keep existing pages/drafts in place. Reuse only the exact Reset page;
     /// otherwise open a separate window in this registration's normal profile.
     public func openReset(_ service: RegisteredService) {
+        guard !removingSoftware else { return }
         guard let url = try? WorkspaceDestination.resetURL(for: service),
               let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
         if let existing = windows.last(where: { $0.contains(destination, url: url) }) {
@@ -39,23 +66,62 @@ import ClientCore
     }
     public func openBrowser() { front?.openBrowser(nil) }
     public func showComputers() {
+        guard !removingSoftware else { return }
         guard let front else { manageConnections?(); return }
         front.showComputers(anchor: WorkspaceChromeRect(x: 12, y: 0, width: 1, height: 1))
     }
     public func newWindow() {
+        guard !removingSoftware else { return }
         guard let front, let service = services.first(where: { front.destination.matches($0) }) else {
             manageConnections?(); return
         }
         open(service, newWindow: true)
     }
+    /// The caller owns confirmation and unsent-draft preservation. This only
+    /// closes this app's browser windows; it never stops a host or a download.
+    /// Once admitted, no workspace can reopen on this owner, even after an error.
+    public func closeForSoftwareRemoval() throws {
+        guard !windows.contains(where: \.hasActiveDownloads) else { throw RemovalError.downloadsInProgress }
+        guard !removingSoftware else { return }
+        removingSoftware = true
+        let closing = windows
+        windows.removeAll(); services.removeAll()
+        closing.forEach { $0.closeForSoftwareRemoval() }
+    }
+    /// Deletes named WebKit profiles for this app and account, including
+    /// forgotten registrations. Default stores, external browsers, downloaded
+    /// files and host data are outside this operation. Run inside the app's
+    /// original bundle/account namespace, with other app instances excluded.
+    public func clearNamedBrowserProfiles() async throws {
+        guard !clearingProfiles else { throw RemovalError.removalInProgress }
+        try Task.checkCancellation()
+        try closeForSoftwareRemoval()
+        clearingProfiles = true
+        defer { clearingProfiles = false }
+        let identifiers = await fetchProfileIdentifiers()
+        guard identifiers.count <= Self.maximumProfilesForRemoval else { throw RemovalError.tooManyProfiles }
+        for identifier in Set(identifiers).sorted(by: { $0.uuidString < $1.uuidString }) {
+            try Task.checkCancellation()
+            try await removeProfile(identifier)
+        }
+        try Task.checkCancellation()
+        let remaining = await fetchProfileIdentifiers()
+        try Task.checkCancellation()
+        guard remaining.isEmpty else { throw RemovalError.profilesRemain }
+    }
     private func make(_ destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil) -> WorkspaceWindow {
         let controller = WorkspaceWindow(destination: destination, configuration: configuration)
         controller.onClose = { [weak self, weak controller] in
-            guard let controller else { return }; self?.windows.removeAll { $0 === controller }
+            guard let controller, !controller.hasActiveDownloads else { return }
+            self?.windows.removeAll { $0 === controller }
+        }
+        controller.onDownloadsChanged = { [weak self, weak controller] in
+            guard let controller, controller.closed, !controller.hasActiveDownloads else { return }
+            self?.windows.removeAll { $0 === controller }
         }
         controller.onManage = { [weak self] in self?.manageConnections?() }
         controller.onPopup = { [weak self] target, configuration, url in
-            guard let self, self.services.contains(where: { target.matches($0) }), target.contains(url) else { return nil }
+            guard let self, !self.removingSoftware, self.services.contains(where: { target.matches($0) }), target.contains(url) else { return nil }
             let next = self.make(target, configuration: configuration); next.show(); return next.webView
         }
         windows.append(controller); controller.update(services); return controller
@@ -66,7 +132,9 @@ import ClientCore
 /// destination and delegates never change, including callbacks after a switch.
 @MainActor final class WorkspaceWindow: NSWindowController, NSWindowDelegate {
     private var pages: [String: WorkspacePage] = [:]
+    private var retiredDownloadPages: [WorkspacePage] = []
     private var active: WorkspacePage
+    private(set) var closed = false
     var destination: WorkspaceDestination { active.destination }
     var webView: WKWebView { active.webView }
     var retired: Bool { active.retired }
@@ -80,6 +148,7 @@ import ClientCore
     private var webConstraints: [NSLayoutConstraint] = []
     private var webTop: NSLayoutConstraint?
     var onClose: (() -> Void)?
+    var onDownloadsChanged: (() -> Void)?
     var onManage: (() -> Void)?
     var onPopup: ((WorkspaceDestination, WKWebViewConfiguration, URL) -> WKWebView?)?
 
@@ -108,9 +177,23 @@ import ClientCore
         attachPage()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    func show() { showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    var hasActiveDownloads: Bool {
+        pages.values.contains(where: \.hasActiveDownloads) || retiredDownloadPages.contains(where: \.hasActiveDownloads)
+    }
+    func downloadsChanged() {
+        retiredDownloadPages.removeAll { !$0.hasActiveDownloads }
+        onDownloadsChanged?()
+    }
+    func closeForSoftwareRemoval() {
+        onClose = nil; onDownloadsChanged = nil; onManage = nil; onPopup = nil
+        pages.values.forEach { $0.closeForSoftwareRemoval() }
+        retiredDownloadPages.forEach { $0.closeForSoftwareRemoval() }
+        close(); window?.delegate = nil; window?.contentView = nil; window = nil
+        pages.removeAll(); retiredDownloadPages.removeAll()
+    }
+    func show() { closed = false; showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
     func contains(_ target: WorkspaceDestination, url: URL?) -> Bool {
-        guard let page = pages[target.profileKey], !page.retired else { return false }
+        guard !closed, let page = pages[target.profileKey], !page.retired else { return false }
         return url == nil || page.webView.url == url
     }
     func update(_ services: [RegisteredService]) {
@@ -141,6 +224,9 @@ import ClientCore
         previous.chrome.deactivate(); fallbackChrome()
         if let saved = pages[target.profileKey], !saved.retired { active = saved }
         else {
+            if let replaced = pages[target.profileKey], replaced.hasActiveDownloads {
+                retiredDownloadPages.append(replaced)
+            }
             active = WorkspacePage(destination: target); active.owner = self
             pages[target.profileKey] = active; active.webView.load(URLRequest(url: target.url))
         }
@@ -158,7 +244,7 @@ import ClientCore
         dragView.autoresizingMask = [.width, .height]; content.addSubview(dragView)
         content.layoutSubtreeIfNeeded()
     }
-    func accepts(_ page: WorkspacePage) -> Bool { page === active && !page.retired }
+    func accepts(_ page: WorkspacePage) -> Bool { !closed && page === active && !page.retired }
     func refresh() {
         window?.title = "Amplifier — " + displayTitle
         for item in computerMenu.items { item.state = item.representedObject as? String == destination.serviceID ? .on : .off }
@@ -265,7 +351,7 @@ import ClientCore
     func windowDidResize(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowDidEnterFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
-    func windowWillClose(_ notification: Notification) { active.chrome.deactivate(); onClose?() }
+    func windowWillClose(_ notification: Notification) { closed = true; active.chrome.deactivate(); onClose?() }
 }
 
 @MainActor final class WorkspacePage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
@@ -276,11 +362,23 @@ import ClientCore
     private(set) var retired = false
     private(set) var status = ""
     private var downloads: [WKDownload] = []
+    private var pendingDownloads = 0
     // A retry may replace its preceding download error, never a later page or
     // download outcome. These witnesses live only with the current WebKit page.
     private var downloadFailure: UUID?
     private var replacedDownloadFailures: [ObjectIdentifier: UUID] = [:]
     var activeWindow: NSWindow? { owner?.accepts(self) == true ? owner?.window : nil }
+    var hasActiveDownloads: Bool { !downloads.isEmpty || pendingDownloads != 0 }
+    func expectDownload() { pendingDownloads += 1 }
+    func closeForSoftwareRemoval() {
+        // The owner checks every page before closing any of them. Do not cancel
+        // downloads here: an admitted transition without its callback is busy.
+        retired = true; owner = nil; chrome.page = nil
+        webView.stopLoading(); webView.navigationDelegate = nil; webView.uiDelegate = nil
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
+        webView.removeFromSuperview()
+        replacedDownloadFailures.removeAll(); downloadFailure = nil
+    }
     init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil) {
         self.destination = destination
         chrome = WorkspaceChrome(origin: destination.url)
@@ -317,7 +415,7 @@ import ClientCore
         switch WorkspaceNavigation.decide(url, destination: destination, userInitiated: action.navigationType == .linkActivated,
                                           download: action.shouldPerformDownload, source: action.sourceFrame.request.url) {
         case .workspace: decisionHandler(.allow)
-        case .download: decisionHandler(.download)
+        case .download: expectDownload(); decisionHandler(.download)
         case .browser:
             if activeWindow != nil { NSWorkspace.shared.open(url) }
             decisionHandler(.cancel)
@@ -331,7 +429,7 @@ import ClientCore
         guard activeWindow != nil, let url = response.response.url, destination.contains(url) else {
             decisionHandler(.cancel); return
         }
-        decisionHandler(.download)
+        expectDownload(); decisionHandler(.download)
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { chrome.invalidate() }
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { if !retired { chrome.didCommit() } }
@@ -392,9 +490,16 @@ import ClientCore
         }
     }
     private func receive(_ download: WKDownload) {
-        guard activeWindow != nil else { download.cancel { _ in }; return }
-        if let downloadFailure { replacedDownloadFailures[ObjectIdentifier(download)] = downloadFailure }
+        if pendingDownloads > 0 { pendingDownloads -= 1 }
         downloads.append(download); download.delegate = self
+        guard activeWindow != nil else {
+            download.cancel { [weak self, weak download] _ in
+                guard let self, let download else { return }
+                self.downloadDidFinish(download)
+            }
+            return
+        }
+        if let downloadFailure { replacedDownloadFailures[ObjectIdentifier(download)] = downloadFailure }
     }
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { receive(download) }
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { receive(download) }
@@ -414,11 +519,13 @@ import ClientCore
         downloads.removeAll { $0 === download }
         if let prior = replacedDownloadFailures.removeValue(forKey: ObjectIdentifier(download)),
            !retired, prior == downloadFailure { message("") }
+        owner?.downloadsChanged()
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         guard downloads.contains(where: { $0 === download }) else { return }
         downloads.removeAll { $0 === download }
         replacedDownloadFailures.removeValue(forKey: ObjectIdentifier(download))
+        owner?.downloadsChanged()
         guard !retired, (error as NSError).code != NSURLErrorCancelled else { return }
         message("The download didn't finish. Try again from the page when you're ready.")
         downloadFailure = UUID()

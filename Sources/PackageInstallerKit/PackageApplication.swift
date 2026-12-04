@@ -21,6 +21,33 @@ import CoreFoundation
         public let computerAccess: Bool?
     }
 
+    public static func confirmSoftwareRemoval(_ offer: SoftwareRemovalOffer, canClearNativeSettings: Bool = true) -> SoftwareRemovalDecision {
+        let alert = NSAlert(); alert.messageText = "Remove Amplifier for all accounts?"
+        alert.informativeText = "Amplifier and its Installer will be removed from this Mac for every account. Other accounts’ data, credentials, services and running work stay. Shared certificate trust stays. This does not remove your host or its chats."
+        alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Remove for All Accounts")
+        alert.window.identifier = NSUserInterfaceItemIdentifier("sharedSoftwareRemoval")
+        let clear = NSButton(checkboxWithTitle: "Also clear my native app settings and browser sign-ins", target: nil, action: nil)
+        clear.state = .off; clear.identifier = NSUserInterfaceItemIdentifier("sharedSoftwareRemovalSettings")
+        clear.isEnabled = canClearNativeSettings
+        if !canClearNativeSettings {
+            alert.informativeText += "\n\nPending or unconfirmed native messages, a draft, an unfinished operation or unreadable native state must be kept. Native settings will stay in this account."
+        }
+        clear.frame = NSRect(x: 0, y: 0, width: 440, height: 24); alert.accessoryView = clear
+        guard present(alert, cancelButton: 0) == .alertSecondButtonReturn else {
+            return SoftwareRemovalDecision(offer: offer, confirmed: false)
+        }
+        if canClearNativeSettings && clear.state == .on {
+            let second = NSAlert(); second.messageText = "Clear this account’s native settings too?"
+            second.informativeText = "Removes saved native connections and credentials, native preferences, login startup and named embedded-browser profiles for this account. Pending or unconfirmed native messages and drafts prevent this option. Accepted native reply records may be cleared; host chats, workspaces, downloads, other browsers, remote grants and other accounts stay."
+            second.addButton(withTitle: "Cancel"); second.addButton(withTitle: "Clear My Settings and Remove")
+            second.window.identifier = NSUserInterfaceItemIdentifier("sharedSoftwareRemovalSettingsConfirmation")
+            guard present(second, cancelButton: 0) == .alertSecondButtonReturn else {
+                return SoftwareRemovalDecision(offer: offer, confirmed: false)
+            }
+        }
+        return SoftwareRemovalDecision(offer: offer, confirmed: true, clearNativeSettings: canClearNativeSettings && clear.state == .on)
+    }
+
     /// Present the installed owner's confirmed result. This returns a choice;
     /// the caller keeps the existing durable handoff and opening authorities.
     public static func finishInstallation(ready: Bool, stopped: Bool,

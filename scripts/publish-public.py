@@ -24,6 +24,8 @@ SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
 PAIRED = 'paired-installer-offer'
 INSTALLER_REPO = 'microsoft/amplifier-unified'
 INSTALLER_NAME = 'Amplifier-Installer.pkg'
+REMOVAL_NAME = 'Amplifier-Uninstaller.pkg'
+REMOVAL_NOTARY = 'NOTARY-UNINSTALLER.json'
 PAIRED_RECEIPTS = ('ONLINE-INSTALLER.json', 'NOTARY.json', 'selected-original.json')
 
 
@@ -72,7 +74,38 @@ def installer_original(run, attempt, artifact, revision):
             'transportSha256': asset['digest'].removeprefix('sha256:')}
 
 
-def paired_records(directory, revision, version, build):
+def paired_artifacts(receipt):
+    return PAIRED_RECEIPTS + ((REMOVAL_NOTARY, REMOVAL_NAME) if 'removalAsset' in receipt else ())
+
+
+def verified_package(path, asset):
+    if (path.is_symlink() or not path.is_file() or path.stat().st_size != asset['size']
+            or digest(path) != asset['sha256']):
+        raise ValueError('The acquired original paired package bytes changed')
+
+
+def removal_records(directory, receipt, *, required=False):
+    """Old originals have no remover; new originals must retain the entire pair."""
+    if not (required or 'removalAsset' in receipt or 'removalNotaryRequest' in receipt
+            or any((directory / name).exists() or (directory / name).is_symlink()
+                   for name in (REMOVAL_NOTARY, REMOVAL_NAME))):
+        return None
+    removal = receipt.get('removalAsset')
+    notary = object_file(directory / REMOVAL_NOTARY)
+    if (not isinstance(removal, dict) or set(removal) != {'name', 'size', 'sha256'}
+            or removal.get('name') != REMOVAL_NAME
+            or type(removal.get('size')) is not int or not 0 < removal['size'] <= 2_000_000_000
+            or not re.fullmatch('[a-f0-9]{64}', str(removal.get('sha256', '')))
+            or notary.get('status') != 'Accepted'
+            or not isinstance(notary.get('id'), str) or not 0 < len(notary['id']) <= 256
+            or notary['id'] != receipt.get('removalNotaryRequest')
+            or notary['id'] == receipt.get('notaryRequest')):
+        raise ValueError('The original Uninstaller and its accepted notarization must be bound together')
+    verified_package(directory / REMOVAL_NAME, removal)
+    return removal
+
+
+def paired_records(directory, revision, version, build, *, require_removal=False):
     """The offer preserves the producer's app/helper and original bootstrap binding."""
     receipt = object_file(directory / 'ONLINE-INSTALLER.json')
     notary = object_file(directory / 'NOTARY.json')
@@ -99,6 +132,7 @@ def paired_records(directory, revision, version, build):
             or not 0 < asset['size'] <= 2_000_000_000
             or not re.fullmatch('[a-f0-9]{64}', str(asset.get('sha256', '')))):
         raise ValueError('The paired installer records do not bind this native release')
+    removal_records(directory, receipt, required=require_removal)
     return receipt, original
 
 
@@ -133,11 +167,17 @@ def prepare_paired(original_directory, output, revision, tag, producer):
         source = original_directory / ('online-installer-evidence' if name == 'selected-original.json' else 'online-installer') / name
         object_file(source)
         shutil.copyfile(source, output / name)
-    receipt, original = paired_records(output, revision, version, build)
+    receipt = object_file(output / 'ONLINE-INSTALLER.json')
+    removal_folder = original_directory / 'online-installer'
+    if removal_records(removal_folder, receipt) is not None:
+        for name in (REMOVAL_NOTARY, REMOVAL_NAME):
+            shutil.copyfile(removal_folder / name, output / name)
+    marker = native.get('AmplifierSoftwareRemovalAdmission')
+    if marker not in (None, 'executable-flock-v1'):
+        raise ValueError('The native removal admission protocol is not supported')
+    receipt, original = paired_records(output, revision, version, build, require_removal=marker is not None)
     package = original_directory / 'online-installer' / INSTALLER_NAME
-    if (package.is_symlink() or not package.is_file() or package.stat().st_size != receipt['asset']['size']
-            or digest(package) != receipt['asset']['sha256']):
-        raise ValueError('The acquired original paired package bytes changed')
+    verified_package(package, receipt['asset'])
     selected = published_installer(receipt, original)
     info = {'product': 'Amplifier for Mac', 'bundleIdentifier': native['CFBundleIdentifier'],
             'version': version, 'build': build, 'sourceRevision': revision,
@@ -145,8 +185,13 @@ def prepare_paired(original_directory, output, revision, tag, producer):
             'updateFeed': FEED, 'distribution': PAIRED, 'fullPackages': [],
             'minimumSystemVersion': native['LSMinimumSystemVersion'],
             'pairedInstaller': selected, 'originalProducer': producer}
+    if 'removalAsset' in receipt:
+        if marker != 'executable-flock-v1':
+            raise ValueError('The removal package requires the matching native admission marker')
+        info['softwareRemoval'] = {'url': ROOT + '/download/' + tag + '/' + REMOVAL_NAME,
+                                   **receipt['removalAsset']}
     (output / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n')
-    (output / 'SHA256SUMS').write_text(''.join(digest(output / name) + '  ' + name + '\n' for name in PAIRED_RECEIPTS))
+    (output / 'SHA256SUMS').write_text(''.join(digest(output / name) + '  ' + name + '\n' for name in paired_artifacts(receipt)))
     return info
 
 
@@ -173,7 +218,7 @@ def informational_feed(directory):
 
 def validate_paired(directory, info, tag, revision):
     build = int(info['build'])
-    receipt, original = paired_records(directory, revision, tag[1:], build)
+    receipt, original = paired_records(directory, revision, tag[1:], build, require_removal='softwareRemoval' in info)
     expected_url = (f'https://github.com/{INSTALLER_REPO}/releases/download/v{original["version"]}/'
                     + INSTALLER_NAME)
     selected = info.get('pairedInstaller', {})
@@ -195,7 +240,11 @@ def validate_paired(directory, info, tag, revision):
                        for key in ('runId', 'attempt', 'artifactId'))
             or not re.fullmatch('[a-f0-9]{64}', str(producer.get('transportSha256', '')))):
         raise ValueError('The paired installer offer does not describe this exact release')
-    expected = {name: digest(directory / name) for name in PAIRED_RECEIPTS}
+    expected_removal = ({'url': ROOT + '/download/' + tag + '/' + REMOVAL_NAME, **receipt['removalAsset']}
+                        if 'removalAsset' in receipt else None)
+    if info.get('softwareRemoval') != expected_removal or ('softwareRemoval' in info and expected_removal is None):
+        raise ValueError('The removal download must bind the exact original package and native release')
+    expected = {name: digest(directory / name) for name in paired_artifacts(receipt)}
     rows = [line.split() for line in (directory / 'SHA256SUMS').read_text().splitlines()]
     if len(rows) != len(expected) or any(len(row) != 2 for row in rows) or dict((row[1], row[0]) for row in rows) != expected:
         raise ValueError('Paired installer record checksum mismatch')
@@ -313,7 +362,7 @@ def main():
         receipt, original = paired_records(directory, os.environ['SOURCE_REVISION'], tag[1:], build)
         if published_installer(receipt, original) != info['pairedInstaller']:
             raise ValueError('The public paired installer changed before feed publication')
-        artifacts = (*PAIRED_RECEIPTS, 'SHA256SUMS', 'BUILD-INFO.json', 'appcast.xml')
+        artifacts = (*paired_artifacts(receipt), 'SHA256SUMS', 'BUILD-INFO.json', 'appcast.xml')
     else:
         artifacts = (ARCHIVE, DISK_IMAGE, 'SHA256SUMS', 'BUILD-INFO.json', 'appcast.xml')
     assets = [str(directory / name) for name in artifacts]

@@ -623,6 +623,11 @@ def check_candidate(folder, proof, args):
             and receipt.get('asset') == {'name': package.name, 'size': package.stat().st_size,
                                           'sha256': common.sha(package)},
             'The original signed package bytes changed')
+    # Historical originals have no software-removal package. A newer paired
+    # original must retain its own exact bytes and accepted notary record; this
+    # binding is not installed removal qualification.
+    publisher = common.module(Path(__file__).with_name('publish-public.py'))
+    publisher.removal_records(folder / 'online-installer', receipt)
     return receipt, package
 
 

@@ -226,6 +226,11 @@ jobs:
           pkgutil --check-signature paired-original/online-installer/Amplifier-Installer.pkg
           xcrun stapler validate paired-original/online-installer/Amplifier-Installer.pkg
           spctl --assess --type install --verbose=2 paired-original/online-installer/Amplifier-Installer.pkg
+          if [ -f dist/Amplifier-Uninstaller.pkg ]; then
+            pkgutil --check-signature dist/Amplifier-Uninstaller.pkg
+            xcrun stapler validate dist/Amplifier-Uninstaller.pkg
+            spctl --assess --type install --verbose=2 dist/Amplifier-Uninstaller.pkg
+          fi
       - name: Resolve the pinned Sparkle signing tool without building the app
         run: swift package resolve
       - name: Sign and verify the complete-installer offer
@@ -243,6 +248,8 @@ jobs:
             dist/SHA256SUMS
             dist/ONLINE-INSTALLER.json
             dist/NOTARY.json
+            dist/Amplifier-Uninstaller.pkg
+            dist/NOTARY-UNINSTALLER.json
             dist/selected-original.json
           if-no-files-found: error
   publish:

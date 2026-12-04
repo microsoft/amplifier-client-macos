@@ -141,6 +141,24 @@ class OriginalPackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fixture.check_candidate(self.root, self.proof, self.args)
 
+    def test_new_removal_pair_retains_both_original_package_and_notary_binding(self):
+        folder = self.root / 'online-installer'
+        package = folder / 'Amplifier-Uninstaller.pkg'; package.write_bytes(b'original removal fixture')
+        self.receipt['removalAsset'] = {'name': package.name, 'size': package.stat().st_size,
+                                         'sha256': fixture.common.sha(package)}
+        self.receipt['removalNotaryRequest'] = 'original-removal-notary'
+        notary = folder / 'NOTARY-UNINSTALLER.json'
+        notary.write_text(json.dumps({'status': 'Accepted', 'id': 'original-removal-notary'}))
+        self.write()
+        self.assertEqual(fixture.check_candidate(self.root, self.proof, self.args)[1], self.package)
+        package.write_bytes(b'changed removal fixture')
+        with self.assertRaises(ValueError):
+            fixture.check_candidate(self.root, self.proof, self.args)
+        package.write_bytes(b'original removal fixture')
+        notary.write_text(json.dumps({'status': 'Accepted', 'id': 'another-removal-notary'}))
+        with self.assertRaises(ValueError):
+            fixture.check_candidate(self.root, self.proof, self.args)
+
 
 class RetainedDesktopTests(unittest.TestCase):
     def setUp(self):

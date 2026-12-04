@@ -101,6 +101,61 @@ package's canonical default; no hostname alias or directory scan selects an owne
 
 ## Current client
 
+### Shared software removal
+
+The separate **Remove Amplifier from This Mac…** entry opens the exact
+`Amplifier-Uninstaller.pkg` embedded in the installed helper. The helper's code
+signature covers a manifest binding package bytes, native source, version and
+build. Both fixed installed bundles must match the signing team and build and
+carry `AmplifierSoftwareRemovalAdmission = executable-flock-v1`. Older unmarked
+bundles require a matching signed Installer update before this path is available.
+
+The ordinary universal build first signs a fixed-role helper resource and builds
+and notarizes a no-payload removal PKG. It embeds that package and its hash
+manifest before signing the final installed helper and composing the normal
+Installer. The same original artifact retains both packages and their separate
+notarization receipts; native publication offers the remover alongside the
+existing paired-Installer link. There is no recursive package or new downloader.
+The separately downloaded signed remover remains usable to observe the original
+root receipt after the installed bundles are absent; it does not reinstall them.
+
+Apple Installer owns administrator approval. Its extracted signed helper runs
+outside the two deletion targets, confirms the active account, and uses the
+existing private root receipt owner. It records the original operation before
+launching the installed app's closed same-user confirmation role. That child
+finishes and exits before exclusive executable admission. Current app/helper or
+bootstrap activity, changed identities and unsupported access refuse removal;
+no other account or host is stopped. Advisory executable leases fence the marked
+entrypoints, not older code or arbitrary Installer replacement. Live process
+checks and exact identity checks remain necessary at each destructive boundary.
+
+Removal walks only the two signed fixed bundle roots through retained directory
+descriptors, with bounded depth/count, no-follow opens and no symbolic-link
+traversal. Only the fixed `/Applications` ancestor may retain its ordinary
+root-owned, actual `admin`-group write permission; world-write, writable other
+ancestors and writable selected bundles are refused. Other accounts' data, host services, credentials and all certificate
+trust remain. The original root receipt records each removed bundle. Uncertain
+cleanup or admitted deletion is observation-only. A completed keep-settings child
+followed by a known admission refusal records unchanged, permitting a new explicit
+review when the actual blocker ends; the earlier receipt is retained.
+
+Optional current-account settings cleanup runs as the installed app so Keychain,
+SMAppService and WebKit retain their normal identity. It shares ordinary startup's
+private folder and `client.lock`, including first launch, and checks file identity
+and absence witnesses after awaited work. Pending/unconfirmed native replies,
+drafts, pending dismissals and Installer handoffs prevent this option. Accepted
+terminal native reply records may be cleared under that explicit consent; host
+history is never deleted. Only the native Keychain service, native preference
+domain, known native records, login item and this app's named WebKit profiles are
+cleared. The native data folder/lock, other browsers, downloads, remote grants and
+unknown files remain. WebKit enumeration includes forgotten named profiles,
+releases retained pages, refuses active downloads and requires empty readback;
+it makes no claim about default, external or former-bundle stores.
+
+The initiating app exits without the ordinary Quit action's host stop. This
+source and its tests still require native CI, signed packaging and actual
+installed removal/OS-consent qualification.
+
 The Swift package separates the shared client, native app and setup presentation. `ClientCore` owns endpoint validation,
 restricted device pairing, compact host observation, URL routing and durable
 reply intent. `AmplifierApp` owns AppKit, UserNotifications, Keychain, login

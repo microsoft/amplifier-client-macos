@@ -28,14 +28,21 @@ lost result, changed identity, interrupted confirmation, field/exit disagreement
 and pending Computer Setup preservation. They need native execution; no installed
 removal or reinstall acceptance is claimed here.
 
-LC7's full application-removal outcome is not complete. The host's `removed`
-result explicitly keeps the native app/system package. The existing machine
-trust receipt records an owned certificate insertion, not every account's later
-reuse; `SMAppService.mainApp` describes only the invoking app/account. Ordinary
-Apple Installer authorization does not establish exclusive use. A later
-machine-wide owner decision must establish other-account dependencies before
-the existing signed package and exact-certificate owners remove shared assets.
-Until then, this source labels its narrower host scope throughout.
+The host's `removed` result remains per-user and keeps the native app/system
+package. Full shared software removal is a separate administrator choice: its
+confirmation names that Amplifier and Installer become unavailable to every
+account. It preserves other accounts' data, credentials, drafts, services and
+running work. Active native/helper/install operations and changed identities
+refuse removal; no other process is terminated. A signed-out account's possible
+future use is not an exclusive-use requirement. Shared or unproved certificate
+trust stays, and retained TLS is not a prerequisite for software deletion.
+
+The separate native removal slice uses the signed no-payload Apple Installer
+package and existing fixed software, account, process and root-receipt owners.
+Optional current-user native-settings cleanup has its own named consent and
+keep-data default. Partial or unknown results retain their original evidence.
+Source, ordinary native CI, signed packaging and actual installed removal remain
+separate qualification gates; the earlier per-user result does not prove them.
 
 ## Paired-installer update discovery candidate
 
