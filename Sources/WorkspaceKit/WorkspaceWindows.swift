@@ -23,6 +23,17 @@ import ClientCore
         let controller = make(destination)
         controller.webView.load(URLRequest(url: url)); controller.show()
     }
+    /// Keep existing pages/drafts in place. Reuse only the exact Reset page;
+    /// otherwise open a separate window in this registration's normal profile.
+    public func openReset(_ service: RegisteredService) {
+        guard let url = try? WorkspaceDestination.resetURL(for: service),
+              let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
+        if let existing = windows.last(where: { $0.contains(destination, url: url) }) {
+            existing.select(service); existing.show(); return
+        }
+        let controller = make(destination)
+        controller.webView.load(URLRequest(url: url)); controller.show()
+    }
     private var front: WorkspaceWindow? {
         windows.first { $0.window?.isKeyWindow == true } ?? windows.last { $0.window?.isVisible == true }
     }

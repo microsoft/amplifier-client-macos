@@ -224,6 +224,48 @@ MainActor.assumeIsolated {
     @MainActor func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap { descendants($0) }
     }
+    // Drive the production completion alert without a service, credential or
+    // permission effect. Admission/reopen remains in InstalledAppHandoff tests.
+    for (stopped, offered, enabled, response) in [
+        (false, true, true, NSApplication.ModalResponse.alertFirstButtonReturn),
+        (false, true, false, .alertFirstButtonReturn),
+        (true, true, true, .alertSecondButtonReturn),
+        (true, true, false, .alertSecondButtonReturn),
+        (false, false, false, .alertFirstButtonReturn),
+        (true, false, false, .alertSecondButtonReturn),
+        (false, true, true, .abort)
+    ] {
+        var inspected = false
+        let timer = Timer(timeInterval: 0.02, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let window = application.modalWindow,
+                      window.identifier?.rawValue == "packageSetupCompletion" else { return }
+                let views = descendants(window.contentView!)
+                let buttons = views.compactMap { $0 as? NSButton }
+                let open = buttons.first { $0.title == "Open Amplifier" }!
+                let done = buttons.first { $0.title == "Done" }!
+                precondition(window.defaultButtonCell === (stopped ? done.cell : open.cell))
+                let computer = buttons.first { $0.identifier?.rawValue == "packageComputerSetupChoice" }
+                precondition((computer != nil) == offered)
+                if let computer {
+                    precondition(computer.state == .on && computer.isEnabled)
+                    if !enabled { computer.performClick(nil) }
+                    precondition(computer.state == (enabled ? .on : .off))
+                }
+                inspected = true
+                if response == .abort { application.abortModal() }
+                else { (response == .alertFirstButtonReturn ? open : done).performClick(nil) }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        let result = PackageApplication.finishInstallation(ready: !stopped, stopped: stopped,
+                                                          offerComputerSetup: offered)
+        timer.invalidate()
+        precondition(inspected && application.modalWindow == nil)
+        precondition(result.open == (response == .alertFirstButtonReturn))
+        precondition(result.computerAccess == (offered && response != .abort ? enabled : nil),
+                     "Only an actual completion choice can save computer access; repair and interruption supply none")
+    }
     @MainActor func checkPlan(_ window: NSWindow, action: String, version: String,
                               installedVersion: String?, channel: ReleaseChannel,
                               requiresPrivateFolder: Bool = false) -> (NSButton, NSButton, NSPopUpButton) {
@@ -386,6 +428,56 @@ MainActor.assumeIsolated {
                 && folderInvocations.value == 1 && folderDecisions.value == (replan ? 2 : 1))
         } catch { preconditionFailure("Offered folder consent check failed: \(error)") }
         folderTimer.invalidate(); progressIsClosed()
+    }
+
+    let removal = try! RemovalPlan(data: JSONSerialization.data(withJSONObject: [
+        "schemaVersion": 1, "event": "plan", "token": String(repeating: "a", count: 32),
+        "ok": true, "kind": "consumer", "status": "planned", "action": "remove",
+        "root": "/example/install", "home": "/example/data",
+        "plan": ["schemaVersion": 1, "identity": String(repeating: "b", count: 64)],
+        "canRemove": true, "deleteData": false, "canDeleteData": true,
+        "softwarePaths": ["/example/install/bootstrap"], "dataPaths": ["/example/data/sessions.db"],
+        "retainedPaths": ["/example/shared", "/example/workspace"], "scope": "per-user-host",
+        "nativeApplicationRemoved": false, "message": "Remove only this account’s host.",
+        "deleteDataMessage": "Only the listed local app database and session settings are optional. Shared history stays."
+    ]), root: "/example/install", home: "/example/data")
+    for scenario in ["cancel", "keep", "delete-cancel", "delete-confirm", "abort"] {
+        var planShown = 0, confirmationShown = 0
+        let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let window = application.modalWindow else { return }
+                let buttons = descendants(window.contentView!).compactMap { $0 as? NSButton }
+                if window.identifier?.rawValue == "packageRemovalPlan" {
+                    planShown += 1
+                    let cancel = buttons.first { $0.title == "Cancel" }!
+                    let remove = buttons.first { $0.title == "Remove host" }!
+                    let data = buttons.first { $0.identifier?.rawValue == "packageRemovalData" }!
+                    precondition(data.state == .off && window.defaultButtonCell === cancel.cell,
+                                 "Removal must keep data and default to Cancel")
+                    if scenario == "abort" { application.abortModal() }
+                    else if scenario == "cancel" { cancel.performClick(nil) }
+                    else {
+                        if scenario.hasPrefix("delete-") { data.state = .on }
+                        remove.performClick(nil)
+                    }
+                } else if window.identifier?.rawValue == "packageRemovalDataConfirmation" {
+                    confirmationShown += 1
+                    let cancel = buttons.first { $0.title == "Cancel" }!
+                    precondition(window.defaultButtonCell === cancel.cell)
+                    if scenario == "delete-confirm" {
+                        buttons.first { $0.title == "Delete listed records and remove" }!.performClick(nil)
+                    } else { cancel.performClick(nil) }
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        do {
+            let answer = try PackageApplication.performRemoval(account: account) { decide in try decide(removal) }
+            let expected: RemovalPlan.Decision = scenario == "keep" ? .keepData : scenario == "delete-confirm" ? .deleteLocalRecords : .cancel
+            precondition(answer == expected && planShown == 1 && confirmationShown == (scenario.hasPrefix("delete-") ? 1 : 0),
+                         "Only explicit double confirmation can authorize deleting the listed records")
+        } catch { preconditionFailure("Removal presentation failed: \(error)") }
+        timer.invalidate(); progressIsClosed()
     }
 
     let unavailablePlan = plan(action: nil, channel: .recommended, version: "1.2.3",

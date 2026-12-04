@@ -1,5 +1,50 @@
 # Contract and host compatibility record
 
+## Recovery navigation and fresh computer choice candidate (2026-12-04)
+
+The native Reset entry opens only the explicitly managed local installation's
+`/?settings=reset` page through its normal workspace and sign-in. The common
+client owns that closed navigation route; the host owns `maintenance.reset`,
+its preview, operation identity, confirmation and outcome. The restricted Tempo
+grant gains no maintenance authority. Native Keychain, registry, login items
+and OS trust are not cleared by a page load, failed request or unknown result.
+Existing workspace pages and unsent drafts stay open in their original windows.
+
+The fresh completion alert is now checked through the existing native AppKit
+check. Only an explicit Open or Done saves its computer-access checkbox; an
+interrupted modal supplies no choice. Existing `InstalledAppHandoff` admission,
+same-operation passive observation and the canonical Computers owner are
+unchanged. Repair never offers a new access choice.
+
+Reviewed shared direction: lifecycle LC7 at `40046a` and common design/source
+`d067e3a221136e96a70fa194952fbc93b04ec9bf`. The new Reset page navigation must be
+paired with its accepted canonical web selection. Source checks, native CI,
+signed package delivery and actual OS consent remain separate results.
+
+The per-user removal adapter selects the canonical `--remove --confirm-pipe`
+bootstrap and closed `--remove-request` observation wire from Unified
+`fd4f3eebadf2848ea1afb3c24c7ab73b369e2f3f`. It retains the original plan identity
+in the existing private Installer handoff before sending confirmation. A lost
+result, an unknown operation, or reopening after launcher deletion uses only
+external observation; no service start or access request is inferred. A
+deliberate reinstall may retire this marker only from its exact completed Setup
+frame, saved result and process exit, including the operation and retained binding.
+The existing `--operation-request` transport at shared source
+`ea141b9bd4c3e3bec1d65d276bb85298047e5ae4` observes that handle and admits
+Start only after explicit Open. Done leaves an unregistered service unstarted.
+Start admission is durable before sending; a submitted or unknown request is
+only observed on reopening. An older Computer Setup choice remains recorded
+and inert for the replacement operation.
+
+This wire removes **this account's host**, not the shared Mac application.
+Native credentials/preferences, login items, certificate trust and the fixed
+Application/Installer bundles remain. A signed no-payload Apple Installer
+package could provide privilege for shared removal, but existing owners do not
+prove that other accounts no longer depend on these shared resources. No such
+package, account inventory, privilege helper or trust-deletion bypass is added.
+Full Mac uninstall therefore remains a separate unresolved scope, not a claimed
+outcome of this adapter.
+
 ## Paired-installer update offer candidate
 
 The `0.1.19` app and installed Installer helper must arrive together. A signed

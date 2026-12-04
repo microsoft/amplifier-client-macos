@@ -225,6 +225,8 @@ enum Keychain {
         file.addItem(withTitle: "Manage Computers…", action: #selector(showServiceSettings), keyEquivalent: "").target = self
         file.addItem(withTitle: "Use This Mac…", action: #selector(showLocalComputer), keyEquivalent: "").target = self
         file.addItem(withTitle: "Repair This Mac…", action: #selector(repairThisMac), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Reset This Mac…", action: #selector(resetThisMac), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Remove This Account’s Host…", action: #selector(removeThisMacHost), keyEquivalent: "").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = section("Edit")
@@ -889,9 +891,18 @@ enum Keychain {
         if workspaces.hasVisibleWindow { workspaces.openBrowser() }
         else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
     }
-    private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false) {
+    private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false, reset: Bool = false) {
         guard !service.paused else { showServiceSettings(); return }
+        if reset && (try? WorkspaceDestination.resetURL(for: service)) == nil { showServiceSettings(); return }
         guard let local = service.managedLocal else { workspaces.open(service, newWindow: newWindow); return }
+        do {
+            if let pending = try InstalledAppHandoff.pending(), pending.installation == local {
+                if pending.removalPlanIdentity != nil { removeLocalInstallation(local, observeOnly: true); return }
+                if pending.reinstalledBy != nil, pending.reinstallStart != .completed {
+                    openSetupContinuation(pending); return
+                }
+            }
+        } catch { showLocalError(error); return }
         guard !localOperation else { startupWindow?.show(); return }
         localOperation = true
         let progress = WorkspaceStartupWindow(); startupWindow = progress; progress.show()
@@ -899,12 +910,12 @@ enum Keychain {
             defer { localOperation = false; startupWindow = nil; progress.close() }
             do {
                 let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: local.root)) }.value
-                try await finishOpening(service, observed: observed, progress: progress, newWindow: newWindow)
+                try await finishOpening(service, observed: observed, progress: progress, newWindow: newWindow, reset: reset)
             } catch { if progress.finish() { showLocalError(error) } }
         }
     }
     private func finishOpening(_ service: RegisteredService, observed: InstalledHostSnapshot,
-                               progress: WorkspaceStartupWindow, newWindow: Bool = false) async throws {
+                               progress: WorkspaceStartupWindow, newWindow: Bool = false, reset: Bool = false) async throws {
         guard let local = service.managedLocal, observed.installation == local,
               registry.services.contains(service) else { throw CompanionError.changedService }
         if !observed.ready {
@@ -914,8 +925,11 @@ enum Keychain {
         }
         guard !quitting, registryReady, registry.services.contains(service) else { throw CompanionError.changedService }
         if progress.finish() {
-            workspaces.open(service, newWindow: newWindow)
-            await continueComputerSetup(for: service)
+            if reset { workspaces.openReset(service) }
+            else {
+                workspaces.open(service, newWindow: newWindow)
+                await continueComputerSetup(for: service)
+            }
         }
     }
     /// Only an explicit fresh setup choice followed by opening that exact local
@@ -928,7 +942,7 @@ enum Keychain {
         var newChoice = false
         do {
             guard let pending = try InstalledAppHandoff.pending(), pending.installation == local,
-                  pending.computerSetup?.choice == .enabled else { return }
+                  pending.canContinueComputerSetup, pending.computerSetup?.choice == .enabled else { return }
             newChoice = pending.computerSetup?.phase == .pending
             let admitted = try pending.admitComputerSetup()
             sentConnect = admitted.mode == .connect
@@ -967,6 +981,16 @@ enum Keychain {
             pending = value
         } catch { showLocalError(error); return true }
         guard registryReady else { showLocalError(HostSetupError.incomplete("Saved computers could not be read. Your existing connections are kept.")); return true }
+        if pending.removalPlanIdentity != nil {
+            // Background/login entry may keep using remote computers. It never
+            // starts the removed launcher or opens an unsolicited recovery UI.
+            if open { removeLocalInstallation(pending.installation, observeOnly: true) }
+            return open
+        }
+        if pending.reinstalledBy != nil, pending.reinstallStart != .completed {
+            if open { openSetupContinuation(pending) }
+            return open
+        }
         localOperation = true
         let progress = open ? WorkspaceStartupWindow() : nil
         startupWindow = progress; progress?.show()
@@ -1005,6 +1029,74 @@ enum Keychain {
         guard local.count == 1 else { showServiceSettings(); return }
         repairLocalComputer(local[0].id)
     }
+    @objc private func resetThisMac() {
+        let local = registry.services.filter { $0.managedLocal != nil }
+        guard local.count == 1 else { showServiceSettings(); return }
+        resetLocalComputer(local[0].id)
+    }
+    private func resetLocalComputer(_ id: String) {
+        guard registryReady, !quitting,
+              let service = registry.services.first(where: { $0.id == id }),
+              (try? WorkspaceDestination.resetURL(for: service)) != nil else { return }
+        // The authenticated host page owns its preview, confirmations and
+        // outcome. A native page load never clears credentials or grants.
+        openWorkspace(service, reset: true)
+    }
+    @objc private func removeThisMacHost() {
+        let local = registry.services.filter { $0.managedLocal != nil }
+        guard local.count == 1 else { showServiceSettings(); return }
+        removeLocalComputer(local[0].id)
+    }
+    private func removeLocalComputer(_ id: String) {
+        guard registryReady, let service = registry.services.first(where: { $0.id == id }),
+              let local = service.managedLocal else { return }
+        do { try requireIdle(service.address) } catch { showLocalError(error); return }
+        removeLocalInstallation(local, observeOnly: false)
+    }
+    private func removeLocalInstallation(_ local: ManagedLocalInstallation, observeOnly: Bool) {
+        guard registryReady, !quitting, !localOperation else { return }
+        localOperation = true
+        Task {
+            defer { localOperation = false }
+            do {
+                try requireAvailableInstaller()
+                let entry = try await Task.detached { try OnlineBootstrap.removalEntry(for: local, observeOnly: observeOnly) }.value
+                guard registryReady, !quitting else { throw CompanionError.changedService }
+                if observeOnly {
+                    guard let pending = try InstalledAppHandoff.pending(), pending.installation == local,
+                          pending.removalPlanIdentity != nil else { throw CompanionError.changedService }
+                } else {
+                    guard registry.services.contains(where: { $0.managedLocal == local }) else { throw CompanionError.changedService }
+                    try requireIdle(local.origin)
+                }
+                try await launchInstallerEntry(entry)
+            } catch { showLocalError(error) }
+        }
+    }
+    private func openSetupContinuation(_ pending: InstalledAppHandoff) {
+        guard registryReady, !quitting, !localOperation else { return }
+        localOperation = true
+        Task {
+            defer { localOperation = false }
+            do {
+                guard try InstalledAppHandoff.pending() == pending else { throw CompanionError.changedService }
+                let entry = try OnlineBootstrap.continuationEntry(for: pending.installation)
+                try await launchInstallerEntry(entry)
+            } catch { showLocalError(error) }
+        }
+    }
+    private func launchInstallerEntry(_ entry: (application: URL, arguments: [String])) async throws {
+        try requireAvailableInstaller()
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.arguments = entry.arguments; configuration.createsNewApplicationInstance = false
+        let _: NSRunningApplication = try await withCheckedThrowingContinuation { continuation in
+            NSWorkspace.shared.openApplication(at: entry.application, configuration: configuration) { app, error in
+                if let error { continuation.resume(throwing: error) }
+                else if let app { continuation.resume(returning: app) }
+                else { continuation.resume(throwing: OnlineBootstrap.repairUnavailable) }
+            }
+        }
+    }
     private func repairLocalComputer(_ id: String) {
         guard registryReady, !localOperation, !quitting,
               let service = registry.services.first(where: { $0.id == id }), let local = service.managedLocal else { return }
@@ -1017,24 +1109,14 @@ enum Keychain {
                 guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
                     throw CompanionError.changedService
                 }
-                try requireAvailableInstaller()
-                let configuration = NSWorkspace.OpenConfiguration()
-                configuration.arguments = entry.arguments
-                configuration.createsNewApplicationInstance = false
-                let _: NSRunningApplication = try await withCheckedThrowingContinuation { continuation in
-                    NSWorkspace.shared.openApplication(at: entry.application, configuration: configuration) { app, error in
-                        if let error { continuation.resume(throwing: error) }
-                        else if let app { continuation.resume(returning: app) }
-                        else { continuation.resume(throwing: OnlineBootstrap.repairUnavailable) }
-                    }
-                }
+                try await launchInstallerEntry(entry)
             } catch { showLocalError(error) }
         }
     }
     private func requireAvailableInstaller() throws {
         guard NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.amplifier.online-installer")
             .allSatisfy({ $0.isTerminated }) else {
-            throw PackageFailure.refused("Amplifier Setup is already open. Finish that operation before starting another Repair.")
+            throw PackageFailure.refused("Amplifier Installer is already open. Finish that operation before starting another.")
         }
     }
     @objc private func showLocalComputer() {
@@ -1207,7 +1289,7 @@ enum Keychain {
                     var next = self.registry
                     let service = try next.registerWorkspace(address: address, name: name)
                     try self.saveRegistry(next); self.connect(); self.openWorkspace(service)
-                }, useThisMac: { [weak self] in self?.showLocalComputer() }, repairLocal: { [weak self] id in self?.repairLocalComputer(id) }, pair: { address, showCode in
+                }, useThisMac: { [weak self] in self?.showLocalComputer() }, repairLocal: { [weak self] id in self?.repairLocalComputer(id) }, resetLocal: { [weak self] id in self?.resetLocalComputer(id) }, removeLocal: { [weak self] id in self?.removeLocalComputer(id) }, pair: { address, showCode in
                     let endpoint = try Endpoint(address)
                     var random = [UInt8](repeating: 0, count: 32)
                     guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw PairingError.unavailable }

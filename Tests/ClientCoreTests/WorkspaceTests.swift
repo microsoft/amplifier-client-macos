@@ -62,6 +62,28 @@ final class WorkspaceTests: XCTestCase {
         let reloaded = try ServiceRegistry.load(data: JSONEncoder().encode(registry), legacyAddress: nil, legacyPaused: false)
         XCTAssertEqual(reloaded.services, registry.services)
     }
+    func testResetIsExactManagedLocalNavigationAndNeverAHostAction() throws {
+        var registry = ServiceRegistry()
+        let remote = try registry.registerWorkspace(address: "https://remote.example.test", name: "Remote")
+        XCTAssertThrowsError(try WorkspaceDestination.resetURL(for: remote))
+        for origin in ["https://localhost:8941", "https://machine.example.test:19443", "http://127.0.0.1:18463"] {
+            var trial = registry
+            let local = try ManagedLocalInstallation(root: "/example/installed", home: "/example/state", origin: origin)
+            var saved = try trial.adoptInstalled(local)
+            let before = trial
+            let url = try WorkspaceDestination.resetURL(for: saved)
+            let parts = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            XCTAssertTrue(try WorkspaceDestination(service: saved).contains(url))
+            XCTAssertEqual(parts.queryItems, [URLQueryItem(name: "settings", value: "reset")])
+            XCTAssertEqual(parts.path, "/")
+            XCTAssertNil(parts.fragment); XCTAssertNil(parts.user); XCTAssertNil(parts.password)
+            XCTAssertEqual(trial, before)
+            saved.paused = true
+            XCTAssertThrowsError(try WorkspaceDestination.resetURL(for: saved))
+            saved.paused = false; saved.managedLocal = remote.managedLocal
+            XCTAssertThrowsError(try WorkspaceDestination.resetURL(for: saved))
+        }
+    }
     func testUseThisMacKeepsTheSavedInstallationAndUnrelatedAddressSeparate() throws {
         var registry = ServiceRegistry()
         let alias = try registry.registerWorkspace(address: "https://127.0.0.1:8941", name: "This Mac")

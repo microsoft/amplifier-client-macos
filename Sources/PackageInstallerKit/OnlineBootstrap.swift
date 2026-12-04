@@ -183,22 +183,12 @@ public enum OnlineBootstrap {
                                         "--destination", existing.installation.root] }
         return arguments
     }
-    public static func install(resources: URL, channel: ReleaseChannel?, account: IntendedAccount, existing: RepairWitness? = nil,
-        decide: @escaping @Sendable (BootstrapPlan) throws -> BootstrapDecision) throws -> UserInstallReport {
-        guard try PackageAccount.current() == account else { throw DER.invalid }
-        if let existing { try verifyRepair(existing) }
+    static func preparedInterpreter(resources: URL, stage: URL, account: IntendedAccount) throws -> (URL, URL) {
         let configuration = try JSONDecoder().decode(BootstrapConfiguration.self,
             from: Data(contentsOf: resources.appendingPathComponent("bootstrap.json")))
         let selected = try configuration.selectedPython(target: target)
         let bootstrap = resources.appendingPathComponent("amplifier-unified-bootstrap.pyz")
         guard try MachineTrust.digest(Data(contentsOf: bootstrap)) == configuration.bootstrapSHA256 else { throw DER.invalid }
-        let stage = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-            .appendingPathComponent("Amplifier-Online-" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        // Keep uncertain operation material. Delete only after the invoked owner
-        // has ended and returned a parseable canonical result.
-        var confirmed = false
-        defer { if confirmed { try? FileManager.default.removeItem(at: stage) } }
         let archive = stage.appendingPathComponent("python.tar.gz")
         guard try PackageProcess.run("/usr/bin/curl", ["--fail", "--silent", "--show-error", "--location",
             "--proto", "=https", "--proto-redir", "=https", "--max-time", "600", "--max-filesize", String(selected.size),
@@ -219,6 +209,22 @@ public enum OnlineBootstrap {
         let interpreter = stage.appendingPathComponent(selected.executable).resolvingSymlinksInPath()
         guard interpreter.path.hasPrefix(stage.appendingPathComponent("python").path + "/"),
               FileManager.default.isExecutableFile(atPath: interpreter.path), try PackageAccount.current() == account else { throw DER.invalid }
+        return (interpreter, bootstrap)
+    }
+    public static func install(resources: URL, channel: ReleaseChannel?, account: IntendedAccount, existing: RepairWitness? = nil,
+        decide: @escaping @Sendable (BootstrapPlan) throws -> BootstrapDecision) throws -> UserInstallReport {
+        guard try PackageAccount.current() == account else { throw DER.invalid }
+        if let existing { try verifyRepair(existing) }
+        let prior = try InstalledAppHandoff.pending()
+        let priorRemoval = prior?.removalPlanIdentity == nil ? nil : prior
+        let stage = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-Online-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        // Keep uncertain operation material. Delete only after the invoked owner
+        // has ended and returned a parseable canonical result.
+        var confirmed = false
+        defer { if confirmed { try? FileManager.default.removeItem(at: stage) } }
+        let (interpreter, bootstrap) = try preparedInterpreter(resources: resources, stage: stage, account: account)
         let resultFile = stage.appendingPathComponent("result.json")
         let (frame, status) = try PackageProcess.exchange(interpreter.path,
             bootstrapArguments(bootstrap: bootstrap, result: resultFile, channel: channel, existing: existing),
@@ -248,10 +254,19 @@ public enum OnlineBootstrap {
         // Share the native setup decoder's root, home, readiness, operation and
         // network validation. Extra online release fields do not weaken it.
         let installed = try HostSetupResult(data: data, destination: URL(fileURLWithPath: root))
-        let report = try connectionReport(installed, account: account)
+        var report = try connectionReport(installed, account: account)
         if let existing {
             guard report.installation == existing.installation, report.trust == nil else { throw repairUnavailable }
             try verifyRepair(existing)
+        }
+        if let priorRemoval {
+            guard report.installation == priorRemoval.installation, let operation = installed.operation else { throw DER.invalid }
+            guard try PackageAccount.current() == account else { throw DER.invalid }
+            try priorRemoval.retireRemoval(after: operation, completed: installed)
+            // Reinstall deliberately leaves an absent service unregistered.
+            // Open uses its saved canonical operation, never service.start.
+            report.stopped = installed.status == "installed" && installed.service?.requested == false &&
+                installed.service?.ready == false
         }
         confirmed = true
         return report

@@ -237,6 +237,31 @@ in the application or published feed.
 
 ## Recovery and connection controls
 
+**Reset This Mac…** in File and **Reset…** beside the selected local computer's
+Repair control open that installation's signed-in Reset page. The page names
+what it will clear and keeps chats by default; opening it changes nothing.
+Use a separate workspace window so an unfinished draft or reading position is
+not replaced. A paused or remote registration is not a local Reset target.
+Native connection credentials, app preferences, login items and OS trust remain
+outside this host operation and must not be implied cleared.
+
+**Remove This Account's Host…** is a separate local-only File/Computers action.
+It names what the host owner will remove and retain, defaults to Cancel, and
+keeps data unless the person selects and separately confirms the listed local
+records. It explicitly keeps Amplifier in Applications, native connections,
+login startup and Mac certificate trust. Do not call this full uninstall.
+After an uncertain result, an explicit reopen checks the same operation from
+outside the removed runtime; background launch does not display recovery or
+start another host. A deliberate reinstall is a new confirmed Setup operation,
+never an inferred response to missing software or an old error.
+
+At fresh setup completion, **Use this Mac’s browser and apps** starts checked.
+Open or Done saves the person's current choice; only a later deliberate Open
+can continue it through the canonical Computers owner. Done never starts the
+service or requests access. An interrupted completion saves no new consent.
+Reopened submitted requests are observed, never sent again. Repair or an
+existing saved choice never becomes another permission prompt.
+
 The resting status pill is one native regular Liquid Glass surface on macOS 26+,
 with a restrained semantic tint; older systems use native material. Keep its full
 click/drag target and nonactivating behavior. Do not layer another glass control

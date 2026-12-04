@@ -67,7 +67,7 @@ public struct HostPayload: Decodable {
 public struct HostSetupOperation: Codable, Equatable, Sendable {
     public let id: String
     public let root: String
-    public enum Action: String { case activate, observe, rollback, start }
+    public enum Action: String, Sendable { case activate, observe, rollback, start }
     public func request(_ action: Action) throws -> Data {
         guard valid else { throw HostSetupError.invalidPackage }
         return try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "action": action.rawValue,
@@ -84,7 +84,7 @@ private func normalizedSetupPath(_ path: String) -> Bool {
 }
 
 public struct HostSetupDiscovery {
-    public enum Kind: String, Decodable { case fresh, script, consumer, blocked }
+    public enum Kind: String, Decodable, Sendable { case fresh, script, consumer, blocked }
     public let kind: Kind
     public let ok: Bool
     /// Verified installation root, which can differ from the proposed fresh
@@ -165,7 +165,7 @@ public struct HostSetupDiscovery {
     }
 }
 
-public struct HostSetupResult: Decodable {
+public struct HostSetupResult: Decodable, Sendable {
     public let schemaVersion: Int
     public let ok: Bool
     public let kind: HostSetupDiscovery.Kind?
@@ -180,14 +180,14 @@ public struct HostSetupResult: Decodable {
     public let operation: HostSetupOperation?
     public let canActivate: Bool?
     public let canStart: Bool?
-    public struct Service: Decodable {
+    public struct Service: Decodable, Sendable {
         public let requested: Bool?
         public let registered: Bool?
         public let ready: Bool
         public let reason: String?
         public let message: String?
     }
-    public struct Network: Decodable {
+    public struct Network: Decodable, Sendable {
         public let origin: String
         public let mode: String?
         public let caFingerprint: String?

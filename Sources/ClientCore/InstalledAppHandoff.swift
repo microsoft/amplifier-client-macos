@@ -73,12 +73,36 @@ public struct InstalledAppHandoff: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let installation: ManagedLocalInstallation
     public let computerSetup: InstalledComputerSetup?
+    /// An original removal selection, not a second lifecycle journal. Only the
+    /// canonical owner can observe or finish it. Native reopening never repeats.
+    public let removalPlanIdentity: String?
+    /// A deliberate, independently observed replacement install. Older access
+    /// choices stay recorded but cannot issue Connect for this new operation.
+    public let reinstalledBy: HostSetupOperation?
+    public enum StartPhase: String, Codable, Sendable { case pending, submitted, completed }
+    public let reinstallStart: StartPhase?
     public init(_ installation: ManagedLocalInstallation) {
-        schemaVersion = 1; self.installation = installation; computerSetup = nil
+        schemaVersion = 1; self.installation = installation; computerSetup = nil; removalPlanIdentity = nil; reinstalledBy = nil; reinstallStart = nil
     }
     public init(_ installation: ManagedLocalInstallation, computerSetup: InstalledComputerSetup) throws {
         guard computerSetup.valid(for: installation) else { throw Self.unavailable }
+        schemaVersion = 1; self.installation = installation; self.computerSetup = computerSetup; removalPlanIdentity = nil; reinstalledBy = nil; reinstallStart = nil
+    }
+    private init(_ installation: ManagedLocalInstallation, computerSetup: InstalledComputerSetup?, removalPlanIdentity: String?,
+                 reinstalledBy: HostSetupOperation? = nil, reinstallStart: StartPhase? = nil) {
         schemaVersion = 1; self.installation = installation; self.computerSetup = computerSetup
+        self.removalPlanIdentity = removalPlanIdentity
+        self.reinstalledBy = reinstalledBy
+        self.reinstallStart = reinstallStart
+    }
+    public var canContinueComputerSetup: Bool {
+        removalPlanIdentity == nil && (reinstalledBy == nil || reinstalledBy == computerSetup?.operation)
+    }
+    public func removalRequest() throws -> Data {
+        guard let identity = removalPlanIdentity,
+              identity.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil else { throw Self.unavailable }
+        return try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "action": "remove-observe",
+            "root": installation.root, "plan": ["schemaVersion": 1, "identity": identity]], options: [.sortedKeys])
     }
     public static var file: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -111,7 +135,7 @@ public struct InstalledAppHandoff: Codable, Equatable, Sendable {
             throw Self.unavailable
         }
         guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(fields.keys).isSubset(of: ["schemaVersion", "installation", "computerSetup"]),
+              Set(fields.keys).isSubset(of: ["schemaVersion", "installation", "computerSetup", "removalPlanIdentity", "reinstalledBy", "reinstallStart"]),
               let target = fields["installation"] as? [String: Any],
               Set(target.keys) == ["root", "home", "origin"] else { throw Self.unavailable }
         if let setup = fields["computerSetup"] as? [String: Any] {
@@ -122,6 +146,11 @@ public struct InstalledAppHandoff: Codable, Equatable, Sendable {
         let result = try JSONDecoder().decode(Self.self, from: data)
         guard result.schemaVersion == 1,
               result.computerSetup?.valid(for: result.installation) != false else { throw Self.unavailable }
+        if result.removalPlanIdentity != nil { _ = try result.removalRequest() }
+        if let reinstalled = result.reinstalledBy {
+            guard reinstalled.valid, reinstalled.root == result.installation.root, result.reinstallStart != nil,
+                  let fields = fields["reinstalledBy"] as? [String: Any], Set(fields.keys) == ["id", "root"] else { throw Self.unavailable }
+        } else { guard result.reinstallStart == nil else { throw Self.unavailable } }
         return result
     }
     private static func read(_ file: URL, directory: Int32) throws -> Self? {
@@ -183,7 +212,8 @@ public struct InstalledAppHandoff: Codable, Equatable, Sendable {
     }
     public func removeAfterRegistration(at file: URL = Self.file) throws {
         // A successful registry write does not finish computer access setup.
-        guard computerSetup?.choice != .enabled else { return }
+        guard computerSetup?.choice != .enabled, removalPlanIdentity == nil,
+              reinstallStart == nil || reinstallStart == .completed else { return }
         let parent = try Self.directory(file, create: false)
         guard parent >= 0 else { return }
         defer { close(parent) }
@@ -209,7 +239,8 @@ public struct InstalledAppHandoff: Codable, Equatable, Sendable {
         }
         try Self.withLockedCurrent(file, directory: parent) { current, unchanged in
             if current == self { return }
-            guard current.installation == installation, current.computerSetup == nil else { throw Self.unavailable }
+            guard current.installation == installation, current.computerSetup == nil,
+                  current.removalPlanIdentity == nil else { throw Self.unavailable }
             try unchanged()
             try write(to: file, directory: parent, replacing: true)
         }
@@ -219,7 +250,7 @@ public struct InstalledAppHandoff: Codable, Equatable, Sendable {
         guard parent >= 0 else { throw Self.unavailable }
         defer { close(parent) }
         return try Self.withLockedCurrent(file, directory: parent) { current, unchanged in
-            guard current.installation == installation, let intended = computerSetup,
+            guard current.installation == installation, current.canContinueComputerSetup, let intended = computerSetup,
                   let setup = current.computerSetup, setup.choice == .enabled,
                   setup.operation == intended.operation, setup.requestId == intended.requestId else { throw Self.unavailable }
             if setup.phase == .submitted { return (current, .observe) }
@@ -231,7 +262,7 @@ public struct InstalledAppHandoff: Codable, Equatable, Sendable {
         }
     }
     public func removeAfterComputerSetup(_ result: InstalledComputerSetupResult, at file: URL = Self.file) throws {
-        guard let setup = computerSetup, setup.phase == .submitted,
+        guard canContinueComputerSetup, let setup = computerSetup, setup.phase == .submitted,
               result.installation == installation, result.requestId == setup.requestId,
               result.status == .completed, result.ready else { return }
         let parent = try Self.directory(file, create: false)
@@ -242,6 +273,84 @@ public struct InstalledAppHandoff: Codable, Equatable, Sendable {
             guard pending == self else { throw Self.unavailable }
             try unchanged()
             guard unlinkat(parent, file.lastPathComponent, 0) == 0, fsync(parent) == 0 else { throw Self.unavailable }
+        }
+    }
+    /// Retain only the exact observed plan before sending its confirmation.
+    /// Other fresh-setup choices are preserved; they acquire no permission to run.
+    public func saveRemovalSelection(_ identity: String, at file: URL = Self.file) throws -> Self {
+        let next = Self(installation, computerSetup: computerSetup, removalPlanIdentity: identity,
+                        reinstalledBy: reinstalledBy, reinstallStart: reinstallStart)
+        _ = try next.removalRequest()
+        let parent = try Self.directory(file, create: true)
+        defer { close(parent) }
+        guard try Self.read(file, directory: parent) != nil else {
+            try next.write(to: file, directory: parent, replacing: false)
+            return next
+        }
+        return try Self.withLockedCurrent(file, directory: parent) { current, unchanged in
+            guard current.installation == installation,
+                  current.removalPlanIdentity == nil || current.removalPlanIdentity == identity else { throw Self.unavailable }
+            if current.removalPlanIdentity == identity { return current }
+            let saved = Self(installation, computerSetup: current.computerSetup, removalPlanIdentity: identity,
+                             reinstalledBy: current.reinstalledBy, reinstallStart: current.reinstallStart)
+            try unchanged(); try saved.write(to: file, directory: parent, replacing: true)
+            return saved
+        }
+    }
+    /// Only the explicit Installer flow supplies a completed new operation from
+    /// matching frame/file/exit evidence. Health or a missing launcher is not proof.
+    public func retireRemoval(after operation: HostSetupOperation, completed: HostSetupResult,
+                              at file: URL = Self.file) throws {
+        guard removalPlanIdentity != nil, operation.valid, operation.root == installation.root,
+              completed.operation == operation, completed.kind == .consumer, completed.ok,
+              completed.root == installation.root, completed.home == installation.home,
+              completed.network?.origin == installation.origin, completed.canActivate != true,
+              (completed.status == "ready" && completed.service?.ready == true && completed.service?.registered == true) ||
+                (completed.status == "installed" && completed.service?.requested == false && completed.service?.ready == false &&
+                 completed.service?.registered != nil) else {
+            throw Self.unavailable
+        }
+        let parent = try Self.directory(file, create: false)
+        guard parent >= 0 else { throw Self.unavailable }
+        defer { close(parent) }
+        try Self.withLockedCurrent(file, directory: parent) { current, unchanged in
+            guard current == self, current.computerSetup?.operation != operation else { throw Self.unavailable }
+            let next = Self(installation, computerSetup: current.computerSetup, removalPlanIdentity: nil,
+                            reinstalledBy: operation, reinstallStart: completed.ready ? .completed : .pending)
+            try unchanged(); try next.write(to: file, directory: parent, replacing: true)
+        }
+    }
+    public func reinstallRequest(_ action: HostSetupOperation.Action) throws -> Data {
+        guard removalPlanIdentity == nil, let operation = reinstalledBy, operation.valid,
+              action == .observe || (action == .start && reinstallStart == .submitted) else { throw Self.unavailable }
+        return try operation.request(action)
+    }
+    public func admitReinstallStart(at file: URL = Self.file) throws -> Self {
+        let parent = try Self.directory(file, create: false)
+        guard parent >= 0 else { throw Self.unavailable }
+        defer { close(parent) }
+        return try Self.withLockedCurrent(file, directory: parent) { current, unchanged in
+            guard current == self, current.removalPlanIdentity == nil, current.reinstalledBy?.valid == true,
+                  current.reinstallStart == .pending else { throw Self.unavailable }
+            let admitted = Self(installation, computerSetup: computerSetup, removalPlanIdentity: nil,
+                                reinstalledBy: reinstalledBy, reinstallStart: .submitted)
+            try unchanged(); try admitted.write(to: file, directory: parent, replacing: true)
+            return admitted
+        }
+    }
+    public func completeReinstallStart(_ result: HostSetupResult, at file: URL = Self.file) throws {
+        guard removalPlanIdentity == nil, reinstalledBy != nil, result.operation == reinstalledBy,
+              result.ok, result.ready, result.status == "ready", result.root == installation.root,
+              result.home == installation.home, result.network?.origin == installation.origin,
+              result.service?.registered == true else { throw Self.unavailable }
+        let parent = try Self.directory(file, create: false)
+        guard parent >= 0 else { throw Self.unavailable }
+        defer { close(parent) }
+        try Self.withLockedCurrent(file, directory: parent) { current, unchanged in
+            guard current == self else { throw Self.unavailable }
+            let completed = Self(installation, computerSetup: computerSetup, removalPlanIdentity: nil,
+                                 reinstalledBy: reinstalledBy, reinstallStart: .completed)
+            try unchanged(); try completed.write(to: file, directory: parent, replacing: true)
         }
     }
 }

@@ -58,6 +58,7 @@ public enum PackageProcess {
     /// Only closed protocol frames cross these pipes; stderr stays private.
     static func exchange<Value>(_ executable: String, _ arguments: [String], log: URL,
         timeout: TimeInterval = 1800,
+        beforeLaunch: () throws -> Void = {},
         operation: (FileHandle, FileHandle, DispatchTime, () -> Bool) throws -> Value) throws -> (Value, Int32) {
         let descriptor = open(log.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw DER.invalid }
@@ -70,6 +71,9 @@ public enum PackageProcess {
         process.standardInput = input; process.standardOutput = output; process.standardError = diagnostic
         let ended = DispatchSemaphore(value: 0); process.terminationHandler = { _ in ended.signal() }
         guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw DER.invalid }
+        // Finish fallible transport preparation before admitting an effect.
+        // Once admission succeeds, even a run() error keeps that uncertainty.
+        try beforeLaunch()
         try process.run()
         try input.fileHandleForReading.close(); try output.fileHandleForWriting.close()
         defer { try? input.fileHandleForWriting.close(); try? output.fileHandleForReading.close() }

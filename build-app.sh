@@ -6,7 +6,7 @@ swift test
 # Test keyboard routing without reading or changing the system clipboard.
 tempo_check_dir=$(mktemp -d)
 trap 'rm -rf "$tempo_check_dir"' EXIT
-swiftc Sources/PackageInstallerKit/PackagePolicy.swift Sources/PackageInstallerKit/PackageApplication.swift Checks/PackageApplication/main.swift -o "$tempo_check_dir/package-application-check"
+swiftc Sources/PackageInstallerKit/PackagePolicy.swift Sources/PackageInstallerKit/RemovalPlan.swift Sources/PackageInstallerKit/PackageApplication.swift Checks/PackageApplication/main.swift -o "$tempo_check_dir/package-application-check"
 "$tempo_check_dir/package-application-check"
 swiftc Sources/AmplifierApp/LoginItemController.swift Sources/AmplifierApp/LaunchIntent.swift Checks/Login/main.swift -o "$tempo_check_dir/login-check"
 "$tempo_check_dir/login-check"

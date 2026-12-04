@@ -111,6 +111,38 @@ import ClientCore
         controller.select(first)
         XCTAssertEqual(controller.destination.serviceID, second.id)
     }
+    func testResetOpensOnlySelectedLocalProfileWithoutReplacingTheExistingDraftPage() async throws {
+        _ = NSApplication.shared
+        let local = try ManagedLocalInstallation(root: "/example/installed", home: "/example/data",
+                                                origin: "https://workspace.example.test:8941")
+        var registry = ServiceRegistry()
+        let service = try registry.adoptInstalled(local)
+        let remote = try registry.registerWorkspace(address: "https://remote.example.test", name: "Remote")
+        let manager = WorkspaceWindows(); manager.update(registry.services)
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(service)
+        let original = try XCTUnwrap(owned().first)
+        let page = original.webView
+        try await loadDocument(page)
+        _ = try await page.evaluateJavaScript("document.querySelector('textarea').value = 'keep this draft'")
+        manager.openReset(remote)
+        XCTAssertEqual(owned().count, 1, "Local recovery cannot navigate a remote registration")
+        manager.openReset(service)
+        let reset = try XCTUnwrap(owned().first { $0 !== original })
+        XCTAssertEqual(owned().count, 2)
+        XCTAssertEqual(reset.destination.serviceID, service.id)
+        XCTAssertEqual(reset.webView.configuration.websiteDataStore.identifier,
+                       page.configuration.websiteDataStore.identifier)
+        XCTAssertTrue(original.webView === page)
+        let draft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        XCTAssertEqual(draft, "keep this draft")
+        XCTAssertEqual(registry.services.first { $0.id == service.id }, service)
+    }
     func testComputerMenuAnchorUsesWebKitCoordinatesAtNormalAndEnlargedZoom() throws {
         _ = NSApplication.shared
         let (_, target) = try destination()
