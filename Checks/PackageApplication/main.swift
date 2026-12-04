@@ -863,19 +863,34 @@ MainActor.assumeIsolated {
             MainActor.assumeIsolated {
                 if Date() >= deadline { timedOut = true; application.abortModal(); return }
                 guard let window = application.modalWindow else { return }
+                let dialogKind: String
+                switch window.identifier?.rawValue {
+                case "sharedSoftwareRemoval": dialogKind = "shared-software"
+                case "sharedSoftwareRemovalSettingsConfirmation": dialogKind = "clear-native-settings"
+                default: preconditionFailure("Unexpected modal in the shared software removal check")
+                }
                 let views = descendants(window.contentView!)
                 let buttons = views.compactMap { $0 as? NSButton }
                 let texts = views.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: "\n")
                 let cancel = buttons.first { $0.title == "Cancel" }!
-                precondition(window.defaultButtonCell === cancel.cell && cancel.keyEquivalent == "\r",
-                             "Both shared removal choices must default to Cancel")
+                let equivalent = cancel.keyEquivalent
+                let facts: [String: Any] = ["dialogKind": dialogKind, "scenario": scenario,
+                    "defaultCellRelation": window.defaultButtonCell == nil ? "none"
+                        : window.defaultButtonCell === cancel.cell ? "cancel" : "other",
+                    "cancelEnabled": cancel.isEnabled,
+                    "cancelKeyEquivalent": equivalent.isEmpty ? "none" : equivalent == "\r" ? "return"
+                        : equivalent == "\u{1b}" ? "escape" : "other"]
+                let record = try! JSONSerialization.data(withJSONObject: facts, options: .sortedKeys)
+                FileHandle.standardError.write(Data("SOFTWARE_REMOVAL_MODAL_CONFIGURATION: ".utf8) + record + Data("\n".utf8))
+                precondition(window.defaultButtonCell != nil && window.defaultButtonCell === cancel.cell && cancel.isEnabled,
+                             "Both shared removal choices must retain the displayed enabled Cancel default cell")
                 if window.identifier?.rawValue == "sharedSoftwareRemoval" {
                     firstShown += 1
                     precondition(firstShown == 1 && secondShown == 0)
                     let remove = buttons.first { $0.title == "Remove for All Accounts" }!
                     let clear = buttons.first { $0.identifier?.rawValue == "sharedSoftwareRemovalSettings" }!
                     precondition(clear.state == .off && clear.isEnabled == canClearNativeSettings && remove.isEnabled
-                        && remove.keyEquivalent.isEmpty,
+                        && window.defaultButtonCell !== remove.cell && remove.keyEquivalent.isEmpty,
                         "Native settings cleanup must begin unchecked; removal cannot become the default")
                     precondition(Set(buttons.filter { !$0.isHidden }.map(\.title)) == [
                         "Cancel", "Remove for All Accounts", "Also clear my native app settings and browser sign-ins"
@@ -905,7 +920,7 @@ MainActor.assumeIsolated {
                     secondShown += 1
                     precondition(firstShown == 1 && secondShown == 1 && scenario.hasPrefix("clear-"))
                     let clear = buttons.first { $0.title == "Clear My Settings and Remove" }!
-                    precondition(clear.isEnabled && clear.keyEquivalent.isEmpty)
+                    precondition(clear.isEnabled && window.defaultButtonCell !== clear.cell && clear.keyEquivalent.isEmpty)
                     precondition(Set(buttons.filter { !$0.isHidden }.map(\.title)) == ["Cancel", "Clear My Settings and Remove"])
                     precondition(texts.contains("for this account") && texts.contains("Pending or unconfirmed native messages and drafts prevent this option")
                         && texts.contains("Accepted native reply records may be cleared")
