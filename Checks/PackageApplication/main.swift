@@ -279,17 +279,44 @@ private final class InvocationCount: @unchecked Sendable {
                 throw refused("The diagnostic image identity is unavailable")
             }
             let held = try executableInfo()
+            // Keep libc's spelling only for the diagnostic reader. The check's
+            // original URL, child invocation and namespace remain unchanged.
+            guard let resolved = executable.path.withCString({ Darwin.realpath($0, nil) }) else {
+                throw refused("The diagnostic executable path is unavailable")
+            }
+            defer { Darwin.free(resolved) }
+            let resolvedLength = strnlen(resolved, 4097)
+            guard resolvedLength > 0, resolvedLength <= 4096,
+                  let diagnosticExecutable = String(validatingCString: resolved),
+                  diagnosticExecutable.hasPrefix("/"),
+                  diagnosticExecutable.hasSuffix("/package-application-check") else {
+                throw refused("The diagnostic executable path is unavailable")
+            }
+            func verifyDiagnosticExecutable() throws {
+                let current = try executableInfo()
+                var named = stat()
+                guard lstat(diagnosticExecutable, &named) == 0,
+                      current.st_dev == held.st_dev, current.st_ino == held.st_ino,
+                      current.st_uid == held.st_uid, current.st_mode == held.st_mode,
+                      current.st_nlink == held.st_nlink,
+                      named.st_dev == current.st_dev, named.st_ino == current.st_ino,
+                      named.st_uid == current.st_uid, named.st_mode == current.st_mode,
+                      named.st_nlink == current.st_nlink else {
+                    throw refused("The diagnostic executable changed identity")
+                }
+            }
+            try verifyDiagnosticExecutable()
             let diagnosticRoot = try directory(executable.deletingLastPathComponent())
             defer { close(diagnosticRoot) }
             let output = try file("webkit-parent.json", root: diagnosticRoot, create: true)
             defer { close(output) }
             let record: [String: Any] = ["schemaVersion": 1, "pid": process.pid, "uid": process.uid,
                 "startSeconds": process.start_seconds, "startMicroseconds": process.start_microseconds,
-                "boundaryMicroseconds": Int64(boundary), "executable": executable.path,
+                "boundaryMicroseconds": Int64(boundary), "executable": diagnosticExecutable,
                 "device": Int64(held.st_dev), "inode": UInt64(held.st_ino), "uuid": imageUUID.uuidString]
             try write(JSONSerialization.data(withJSONObject: record, options: .sortedKeys),
                       fd: output, name: "webkit-parent.json", root: diagnosticRoot)
-            _ = try executableInfo()
+            try verifyDiagnosticExecutable()
             FileHandle.standardError.write(Data("WEBKIT_CRASH_OWNER status=ready\n".utf8))
         } catch {
             FileHandle.standardError.write(Data("WEBKIT_CRASH_OWNER status=unavailable\n".utf8))
