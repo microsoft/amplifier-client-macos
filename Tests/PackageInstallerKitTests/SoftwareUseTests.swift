@@ -73,6 +73,20 @@ final class SoftwareUseTests: XCTestCase {
         XCTAssertThrowsError(try ExecutableLease(executable: file, exclusive: false, owner: getuid()))
     }
 
+    func testCallerAncestorAliasIsRefusedWhileCanonicalExecutableStillAcquiresLease() throws {
+        let file = try executable(), root = file.deletingLastPathComponent()
+        let alias = root.appendingPathComponent("ancestor-alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+        let selected = alias.appendingPathComponent("program")
+        XCTAssertNotEqual(selected.path, selected.resolvingSymlinksInPath().path)
+        for exclusive in [false, true] {
+            XCTAssertThrowsError(try ExecutableLease(executable: selected, exclusive: exclusive, owner: getuid()))
+        }
+        let canonical = try ExecutableLease(executable: file, exclusive: true, owner: getuid())
+        try canonical.verifyUnchanged()
+        XCTAssertEqual(try Data(contentsOf: file), Data("synthetic executable identity".utf8))
+    }
+
     func testUnavailableOrMalformedObservationIsNeverAbsence() throws {
         try SoftwareUse.requireNoActiveConsumers { _ in 0 }
         for status in [EACCES, EPERM, ESRCH, EAGAIN, ETIMEDOUT, EOVERFLOW] {

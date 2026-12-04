@@ -165,7 +165,12 @@ public final class NativeClientStore {
         var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         let result = bytes.withUnsafeMutableBufferPointer { fcntl(descriptor, F_GETPATH, $0.baseAddress!) }
         guard result == 0, bytes.contains(0) else { throw Refusal.unavailable }
-        return String(cString: bytes)
+        let observed = String(cString: bytes)
+        guard observed.hasPrefix("/") else { throw Refusal.unavailable }
+        // The kernel can spell the same named inode differently from Foundation.
+        // Normalize only that observation; requested paths stay exact/canonical
+        // and all named/opened identity and no-follow checks remain authoritative.
+        return URL(fileURLWithPath: observed).resolvingSymlinksInPath().path
     }
     private static func namedParent(_ parent: URL, descriptor: Int32, identity: Identity) throws {
         var named = stat()

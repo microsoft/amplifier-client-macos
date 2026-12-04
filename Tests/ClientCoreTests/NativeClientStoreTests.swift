@@ -33,7 +33,11 @@ final class NativeClientStoreTests: XCTestCase {
         let pathAvailable = pathResult == 0 && bytes.contains(0) && bytes.first != 0
         let observed = pathAvailable ? String(cString: bytes) : ""
         let resolvedEqual = pathAvailable && URL(fileURLWithPath: observed).resolvingSymlinksInPath().path == parent.resolvingSymlinksInPath().path
-        print("NATIVE_STORE_PATH openOK=\(descriptor >= 0) openErrno=\(openError) fgetpathResult=\(pathResult) fgetpathErrno=\(pathError) identitiesReadable=\(identitiesReadable) deviceEqual=\(identitiesReadable && opened.st_dev == named.st_dev) inodeEqual=\(identitiesReadable && opened.st_ino == named.st_ino) rawEqual=\(pathAvailable && observed == parent.path) resolvedEqual=\(resolvedEqual) inputResolved=\(parent.resolvingSymlinksInPath().path == parent.path)")
+        let fullIdentityEqual = identitiesReadable && opened.st_dev == named.st_dev && opened.st_ino == named.st_ino
+            && opened.st_uid == named.st_uid && opened.st_gid == named.st_gid && opened.st_mode == named.st_mode
+            && opened.st_flags == named.st_flags && opened.st_birthtimespec.tv_sec == named.st_birthtimespec.tv_sec
+            && opened.st_birthtimespec.tv_nsec == named.st_birthtimespec.tv_nsec
+        print("NATIVE_STORE_PATH openOK=\(descriptor >= 0) openErrno=\(openError) fgetpathResult=\(pathResult) fgetpathErrno=\(pathError) identitiesReadable=\(identitiesReadable) deviceEqual=\(identitiesReadable && opened.st_dev == named.st_dev) inodeEqual=\(identitiesReadable && opened.st_ino == named.st_ino) fullIdentityEqual=\(fullIdentityEqual) rawEqual=\(pathAvailable && observed == parent.path) resolvedEqual=\(resolvedEqual) inputResolved=\(parent.resolvingSymlinksInPath().path == parent.path)")
         return parent.appendingPathComponent("Amplifier for Mac", isDirectory: true)
     }
     private func directory(_ folder: URL, mode: mode_t = 0o700) throws {
@@ -233,6 +237,25 @@ final class NativeClientStoreTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: journal, withDestinationURL: targetFile)
         XCTAssertThrowsError(try store.snapshot())
         XCTAssertEqual(try Data(contentsOf: targetFile), Data("saved".utf8))
+    }
+
+    func testCallerParentAndAncestorAliasesAreRefusedWithoutCreatingStateAtTheirTarget() throws {
+        let folder = try fixture(), parent = folder.deletingLastPathComponent()
+        let base = parent.deletingLastPathComponent()
+        let parentAlias = base.appendingPathComponent("support-alias", isDirectory: true)
+        let ancestorAlias = base.appendingPathComponent("ancestor-alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: parentAlias, withDestinationURL: parent)
+        try FileManager.default.createSymbolicLink(at: ancestorAlias, withDestinationURL: base)
+        for alias in [parentAlias.appendingPathComponent("Amplifier for Mac", isDirectory: true),
+                      ancestorAlias.appendingPathComponent("Application Support/Amplifier for Mac", isDirectory: true)] {
+            XCTAssertNotEqual(alias.deletingLastPathComponent().path,
+                              alias.deletingLastPathComponent().resolvingSymlinksInPath().path)
+            XCTAssertThrowsError(try NativeClientStore(folder: alias))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        }
+        let canonical = try NativeClientStore(folder: folder)
+        try canonical.verify()
+        XCTAssertTrue(try canonical.snapshot().files.isEmpty)
     }
 
     func testRecordBoundsTypeAndHardlinkRefuseBeforeReadingOrRemoving() throws {

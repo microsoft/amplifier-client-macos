@@ -89,7 +89,8 @@ public final class ExecutableLease {
 
     init(executable: URL, exclusive: Bool, owner: uid_t) throws {
         guard executable.isFileURL, executable.path.hasPrefix("/"),
-              executable.standardizedFileURL.path == executable.path else { throw SoftwareUse.unavailable }
+              executable.standardizedFileURL.path == executable.path,
+              executable.resolvingSymlinksInPath().path == executable.path else { throw SoftwareUse.unavailable }
         let fd = open(executable.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw SoftwareUse.unavailable }
         var keep = false
@@ -99,7 +100,14 @@ public final class ExecutableLease {
               info.st_uid == owner, info.st_nlink == 1, info.st_mode & 0o022 == 0 else { throw SoftwareUse.unavailable }
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard path.withUnsafeMutableBytes({ fcntl(fd, F_GETPATH, $0.baseAddress!) }) == 0,
-              String(cString: path) == executable.path else { throw SoftwareUse.unavailable }
+              path.contains(0) else { throw SoftwareUse.unavailable }
+        let observed = String(cString: path)
+        // Resolve only the kernel's spelling, never a caller's alias. Exact
+        // named/opened inode, owner, mode and link checks still bind the lease.
+        guard observed.hasPrefix("/"),
+              URL(fileURLWithPath: observed).resolvingSymlinksInPath().path == executable.path else {
+            throw SoftwareUse.unavailable
+        }
         guard flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
             if errno == EWOULDBLOCK || errno == EAGAIN { throw SoftwareUse.busy }
             throw SoftwareUse.unavailable

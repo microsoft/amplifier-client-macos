@@ -621,17 +621,27 @@ import ClientCore
                 (owner: seedOwner == nil, page: seedPage == nil, stores: seedStores.allObjects.isEmpty)
             }
             print("WEBKIT_SEED_RELEASE ownerReleased=\(released.owner) pageReleased=\(released.page) storesReleased=\(released.stores)")
-            guard released.owner && released.page && released.stores else {
+            guard released.owner && released.page else {
                 throw NSError(domain: "SyntheticWebKitFixtureLifetime", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: "The seed owner, page or data store remains alive"])
+                              userInfo: [NSLocalizedDescriptionKey: "The seed owner or page remains alive"])
             }
             // Other tests' or users' stores are never cleanup targets,
             // including the default store.
+            var lifetimeError: NSError?
             let manager = WorkspaceWindows(fetchProfileIdentifiers: {
+                guard lifetimeError == nil else { return [] }
                 let identifiers = await WKWebsiteDataStore.allDataStoreIdentifiers
+                // Observe store release at the existing API boundary, after
+                // enumeration completes and before any deletion is attempted.
+                guard autoreleasepool(invoking: { seedStores.allObjects.isEmpty }) else {
+                    lifetimeError = NSError(domain: "SyntheticWebKitFixtureLifetime", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "The seed data store remains alive after identifier enumeration"])
+                    return []
+                }
                 return identifiers.filter { owned.contains($0) }
             }, removeProfile: { try await WKWebsiteDataStore.remove(forIdentifier: $0) })
             try await manager.clearNamedBrowserProfiles()
+            if let lifetimeError { throw lifetimeError }
             let after = await WKWebsiteDataStore.allDataStoreIdentifiers
             XCTAssertTrue(owned.isDisjoint(with: Set(after)))
         } catch { firstError = error }
