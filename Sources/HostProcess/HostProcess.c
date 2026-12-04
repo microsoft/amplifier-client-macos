@@ -55,6 +55,11 @@ const char *amplifier_software_recheck_name(int32_t recheck) {
     default: return "other";
     }
 }
+
+int amplifier_software_read_status(int32_t error, int32_t identity_status) {
+    if (identity_status == ESRCH) return ESRCH;
+    return error == ESRCH ? EIO : error;
+}
 #ifdef __APPLE__
 #include <fcntl.h>
 #include <libproc.h>
@@ -205,7 +210,7 @@ int amplifier_process_identity(int32_t pid, char *path, uint32_t capacity,
         refusal(result, AMPLIFIER_SCAN_FIRST_PATH, error);
         result->refusal.origin.path_recheck = recheck_outcome(observed, !observed && same_process(&before, &after));
         result->refusal.origin.path_recheck_error = diagnostic_errno(observed);
-        return observed == ESRCH ? ESRCH : error;
+        return amplifier_software_read_status(error, observed);
     }
     error = process_info(pid, &after);
     if (error) return refusal(result, AMPLIFIER_SCAN_BSD_AFTER_FIRST, error);
@@ -217,7 +222,7 @@ int amplifier_process_identity(int32_t pid, char *path, uint32_t capacity,
         refusal(result, AMPLIFIER_SCAN_SECOND_PATH, error);
         result->refusal.origin.path_recheck = recheck_outcome(observed, !observed && same_process(&before, &after));
         result->refusal.origin.path_recheck_error = diagnostic_errno(observed);
-        return observed == ESRCH ? ESRCH : error;
+        return amplifier_software_read_status(error, observed);
     }
     if (strcmp(first, second) != 0 || first[0] != '/' ||
         strnlen(first, sizeof(first)) >= sizeof(first) - 1)
@@ -319,7 +324,7 @@ int amplifier_process_software_use(int32_t pid, const char *app_bundle,
         result->refusal.final_identity = AMPLIFIER_RECHECK_CHANGED;
         return EAGAIN;
     }
-    if (error) return error;
+    if (error) return amplifier_software_read_status(error, 0);
     result->use = use;
     return 0;
 }

@@ -40,6 +40,9 @@ typedef struct {
 const char *amplifier_software_site_name(int32_t site);
 const char *amplifier_software_errno_name(int32_t error);
 const char *amplifier_software_recheck_name(int32_t recheck);
+/* A path/argument ESRCH is not exit proof. Use only an already-read BSD
+ * identity status; callers retain precedence for other final-read failures. */
+int amplifier_software_read_status(int32_t error, int32_t identity_status);
 
 /* Read-only live identity. A PID is never permission to signal a process. */
 typedef struct {

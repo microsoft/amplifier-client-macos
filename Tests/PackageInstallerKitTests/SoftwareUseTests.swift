@@ -89,7 +89,7 @@ final class SoftwareUseTests: XCTestCase {
 
     func testUnavailableOrMalformedObservationIsNeverAbsence() throws {
         try SoftwareUse.requireNoActiveConsumers { _ in 0 }
-        for status in [EACCES, EPERM, ENOENT, ESRCH, EAGAIN, ETIMEDOUT, EOVERFLOW] {
+        for status in [EACCES, EPERM, EIO, ENOENT, ESRCH, EAGAIN, ETIMEDOUT, EOVERFLOW] {
             XCTAssertThrowsError(try SoftwareUse.requireNoActiveConsumers { _ in status })
         }
         XCTAssertThrowsError(try SoftwareUse.requireNoActiveConsumers { value in value.pid = 42; return 0 })
@@ -99,6 +99,22 @@ final class SoftwareUseTests: XCTestCase {
                 value.pid = 42; value.uid = getuid(); value.start_seconds = 1; value.use = use
                 return EBUSY
             })
+        }
+    }
+
+    func testReadFailureMeansGoneOnlyAfterIdentityConfirmsExit() {
+        // A successful BSD read alone does not resolve a failed executable
+        // path. Zero also covers a saved argument error after the caller's
+        // existing final identity read succeeded and matched.
+        let cases: [(Int32, Int32, Int32)] = [
+            (ESRCH, 0, EIO), (ESRCH, EACCES, EIO), (ESRCH, EPERM, EIO), (ESRCH, EAGAIN, EIO),
+            (ESRCH, ESRCH, ESRCH), (ENOENT, ESRCH, ESRCH), (EACCES, ESRCH, ESRCH),
+            (ENOENT, 0, ENOENT), (ENOENT, EACCES, ENOENT), (ENOENT, EAGAIN, ENOENT),
+            (EACCES, 0, EACCES), (EIO, EPERM, EIO), (EINVAL, EAGAIN, EINVAL)
+        ]
+        for (readError, identityStatus, expected) in cases {
+            XCTAssertEqual(amplifier_software_read_status(readError, identityStatus), expected,
+                           "read error \(readError), identity status \(identityStatus)")
         }
     }
 
