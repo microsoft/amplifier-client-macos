@@ -52,9 +52,11 @@ REASONS = {"none", "settings", "request", "identity", "launch", "bounds", "stop"
 FAILURE_PHASES = {"observation", "projection", "settlement"}
 FAILURE_SITES = {
     "driver-body", "projection-body", "settlement-body", "prelaunch",
-    "target-launch", "launch-error", "process-valid", "process-id", "process-info", "process-user",
-    "process-identity", "observation-clock", "observation-state", "observation-event", "observation-wait",
+    "target-launch", "launch-error", "process-valid", "process-id", "process-unique", "process-info", "process-user",
+    "process-identity", "observation-clock", "observation-event", "observation-wait",
     "identity-callback", "anchor-open", "anchor-read", "anchor-decode", "anchor-fields", "anchor-clock",
+    "event-process", "event-type", "event-process-object", "event-process-valid", "event-process-id",
+    "event-process-unique", "event-identity", "event-state", "event-restarted",
     "root-held-stat", "root-named-stat", "root-binding", "executable-held-stat", "executable-named-stat", "executable-binding",
     "private-held-stat", "private-named-stat", "private-binding", "private-read-before", "private-read-bound",
     "private-read-bytes", "private-read-after", "private-read-stability",
@@ -235,6 +237,24 @@ def execute(debugger, api, request, verify_identity, *, monotonic=time.monotonic
     def S(site, operation):
         return trace.call("settlement", site, operation)
     target = process = listener = None
+    def owned_event_state(event, phase):
+        def E(site, operation):
+            return trace.call(phase, site, operation)
+        if not E("event-process", lambda: api.SBProcess.EventIsProcessEvent(event)):
+            return None
+        if not E("event-type", lambda: event.GetType() & api.SBProcess.eBroadcastBitStateChanged):
+            return None
+        owner = E("event-process-object", lambda: api.SBProcess.GetProcessFromEvent(event))
+        trace.guard(phase, "event-process-valid", E("event-process-valid", lambda: owner.IsValid()), "identity")
+        unique = E("process-unique", lambda: process.GetUniqueID())
+        pid = E("process-id", lambda: process.GetProcessID())
+        trace.guard(phase, "event-identity", integer(unique, 1) and integer(pid, 2)
+                    and E("event-process-unique", lambda: owner.GetUniqueID()) == unique
+                    and E("event-process-id", lambda: owner.GetProcessID()) == pid, "identity")
+        state = E("event-state", lambda: api.SBProcess.GetStateFromEvent(event))
+        if E("event-restarted", lambda: api.SBProcess.GetRestartedFromEvent(event)):
+            return None
+        return state
     try:
         environment = request["environment"]
         require(set(environment) == {"HOME", "USER", "LOGNAME", "PATH"}
@@ -285,8 +305,17 @@ def execute(debugger, api, request, verify_identity, *, monotonic=time.monotonic
                     C("process-id", lambda: process.GetProcessID()) > 1
                     and C("process-user", lambda: C("process-info", lambda: process.GetProcessInfo()).GetUserID()) == request["uid"], "identity")
         end = C("observation-clock", monotonic) + 60
-        for waited in range(61):
-            state = C("observation-state", lambda: process.GetState())
+        # Async Launch handles the entry stop internally. Public GetState may
+        # still name that stop until queued events are consumed; it is not a
+        # first-fault witness. Only this launch's state-change events qualify.
+        for _ in range(60):
+            if C("observation-clock", monotonic) >= end:
+                result["status"] = "timeout"
+                break
+            event = C("observation-event", lambda: api.SBEvent())
+            if not C("observation-wait", lambda: listener.WaitForEvent(1, event)):
+                continue
+            state = owned_event_state(event, "observation")
             if state == api.eStateExited:
                 result["status"] = "exited"
                 break
@@ -296,10 +325,6 @@ def execute(debugger, api, request, verify_identity, *, monotonic=time.monotonic
                     "projection-body", lambda: project_frames(process, api, request, diagnostics=trace))
                 result["status"] = "first-stop"
                 break
-            if C("observation-clock", monotonic) >= end or waited == 60:
-                result["status"] = "timeout"
-                break
-            C("observation-wait", lambda: listener.WaitForEvent(1, C("observation-event", lambda: api.SBEvent())))
         else:
             result["status"] = "timeout"
     except Refused as error:
@@ -316,19 +341,27 @@ def execute(debugger, api, request, verify_identity, *, monotonic=time.monotonic
                 if process is None or not S("settle-process-valid", lambda: process.IsValid()):
                     process = S("settle-recover-process", lambda: target.GetProcess())
                 trace.guard("settlement", "settle-process-valid", S("settle-process-valid", lambda: process.IsValid()), "launch")
+                attempted = killed = False
                 if S("settle-state", lambda: process.GetState()) != api.eStateExited:
+                    attempted = True
                     result["inferior"]["termination"] = "requested"
                     killed = S("settle-kill-result", lambda: S("settle-kill", lambda: process.Kill()).Success())
                     end = S("settle-clock", monotonic) + 5
-                    for waited in range(6):
-                        if S("settle-state", lambda: process.GetState()) == api.eStateExited or S("settle-clock", monotonic) >= end or waited == 5:
+                    for _ in range(5):
+                        if S("settle-clock", monotonic) >= end:
                             break
-                        S("settle-wait", lambda: listener.WaitForEvent(1, S("settle-event", lambda: api.SBEvent())))
-                    result["inferior"]["termination"] = (
-                        "confirmed" if killed and S("settle-state", lambda: process.GetState()) == api.eStateExited else "unconfirmed")
+                        event = S("settle-event", lambda: api.SBEvent())
+                        if (S("settle-wait", lambda: listener.WaitForEvent(1, event))
+                                and owned_event_state(event, "settlement") == api.eStateExited):
+                            break
+                # Public state can change as queued events are removed. Derive
+                # the whole receipt from this one final state decision.
                 state = S("settle-state", lambda: process.GetState())
                 result["inferior"]["state"] = S("settle-state-name", lambda: state_name(api, state))
                 result["inferior"]["settled"] = state == api.eStateExited
+                result["inferior"]["termination"] = (
+                    ("confirmed" if killed else "unconfirmed") if attempted and state == api.eStateExited
+                    else ("none" if state == api.eStateExited else "unconfirmed"))
                 if state == api.eStateExited:
                     status = S("settle-exit-status", lambda: process.GetExitStatus())
                     result["inferior"]["exitStatus"] = status if integer(status, -1, 255) else None

@@ -113,11 +113,23 @@ class Thread:
         return self.frames[index] if index < len(self.frames) else Frame()
 
 
+class Event:
+    def __init__(self, process=None, state=None, *, event_type=1, is_process=True,
+                 restarted=False, public_state=None):
+        self.process, self.state = process, state
+        self.event_type, self.is_process = event_type, is_process
+        self.restarted, self.public_state = restarted, public_state
+
+    def GetType(self):
+        return self.event_type
+
+
 class Process:
     def __init__(self, harness):
         self.harness = harness
         self.state = harness.api.eStateStopped
         self.uid, self.pid, self.valid = os.getuid(), 1234, True
+        self.unique_id = 42
         self.exit_status = -1
         self.threads = [Thread(harness.api.eStopReasonException)]
         self.thread_count = None
@@ -131,6 +143,9 @@ class Process:
 
     def GetProcessID(self):
         return self.pid
+
+    def GetUniqueID(self):
+        return self.unique_id
 
     def GetProcessInfo(self):
         return SimpleNamespace(GetUserID=lambda: self.uid)
@@ -228,7 +243,13 @@ class Harness:
         self.api = SimpleNamespace(eStateRunning=1, eStateStopped=2, eStateCrashed=3, eStateExited=4,
                                    eStopReasonException=5, eStopReasonSignal=6, eStopReasonBreakpoint=7,
                                    eLaunchFlagDebug=8, SBCommandReturnObject=Error, SBFileSpec=FileSpec,
-                                   SBError=Error, SBEvent=object)
+                                   SBError=Error, SBEvent=Event)
+        self.api.SBProcess = SimpleNamespace(
+            eBroadcastBitStateChanged=1,
+            EventIsProcessEvent=lambda event: event.is_process,
+            GetProcessFromEvent=lambda event: event.process,
+            GetStateFromEvent=lambda event: event.state,
+            GetRestartedFromEvent=lambda event: event.restarted)
         self.api.SBLaunchInfo = self.make_launch
         self.api.SBListener = self.make_listener
         self.request = {"executable": "/synthetic/package-application-check",
@@ -252,7 +273,8 @@ class Harness:
         self.bad_command, self.bad_setting = None, None
         self.setting_values = None
         self.clock, self.tick = 0, 1
-        self.waits, self.wait_phases, self.events, self.kill_events = [], [], [], []
+        self.waits, self.wait_phases = [], []
+        self.events = self.kill_events = None
         self.listener_names = []
         self.launch_info = None
         self.verify = Mock()
@@ -295,9 +317,19 @@ class Harness:
         self.waits.append(seconds)
         self.wait_phases.append("settlement" if self.process.kill_count else "first-stop")
         self.clock += self.tick
-        events = self.kill_events if self.process.kill_count else self.events
+        selected = "kill_events" if self.process.kill_count else "events"
+        if getattr(self, selected) is None:
+            setattr(self, selected, [self.process.state])
+        events = getattr(self, selected)
         if events:
-            self.process.state = events.pop(0)
+            queued = events.pop(0)
+            if isinstance(queued, int):
+                queued = Event(self.process, queued)
+            event.__dict__.update(queued.__dict__)
+            if queued.public_state is not None:
+                self.process.state = queued.public_state
+            elif queued.process is self.process:
+                self.process.state = queued.state
             return True
         return False
 
@@ -367,6 +399,11 @@ class ResultAssertions:
         self.assertIn(inferior["state"], {"not-launched", "running", "stopped", "crashed", "exited", "unknown"})
         self.assertIn(inferior["termination"], {"none", "requested", "confirmed", "unconfirmed"})
         self.assertIs(type(inferior["settled"]), bool)
+        if inferior["termination"] == "confirmed":
+            self.assertEqual(inferior["state"], "exited")
+            self.assertTrue(inferior["settled"])
+        if inferior["state"] != "exited":
+            self.assertIsNone(inferior["exitStatus"])
         if inferior["exitStatus"] is not None:
             self.assertIs(type(inferior["exitStatus"]), int)
             self.assertGreaterEqual(inferior["exitStatus"], -1)
@@ -473,7 +510,10 @@ class DriverTests(ResultAssertions, unittest.TestCase):
     def test_first_stop_requires_anchor_before_projecting_frames(self):
         h = Harness()
         h.verify.side_effect = DRIVER.Refused("identity")
-        result = self.run_case(h)
+        with patch.object(DRIVER, "project_frames", wraps=DRIVER.project_frames) as projection:
+            result = self.run_case(h)
+        projection.assert_not_called()
+        h.verify.assert_called_once_with(h.process)
         self.assertEqual((result["status"], result["reason"], result["frames"]), ("unavailable", "identity", []))
         self.assertEqual(result["inferior"]["termination"], "confirmed")
 
@@ -572,7 +612,7 @@ class DriverTests(ResultAssertions, unittest.TestCase):
                 self.assertEqual(result["inferior"], {"state": "exited", "exitStatus": 0, "termination": "none", "settled": True})
                 self.assertNotIn("success", result)
                 self.assertEqual(h.process.kill_count, 0)
-                self.assertEqual(len(h.waits), int(not immediate))
+                self.assertEqual(h.wait_phases, ["first-stop"])
                 h.verify.assert_not_called()
 
     def test_running_target_stops_once_and_kill_settlement_is_separate(self):
@@ -594,7 +634,7 @@ class DriverTests(ResultAssertions, unittest.TestCase):
         self.assertEqual(result["status"], "first-stop")
         self.assertEqual(result["inferior"], {"state": "stopped", "exitStatus": None,
                                               "termination": "unconfirmed", "settled": False})
-        self.assertLessEqual(len(h.waits), 5)
+        self.assertLessEqual(h.wait_phases.count("settlement"), 5)
 
     def test_timeout_and_settlement_have_wait_count_bounds_even_without_clock_progress(self):
         for tick in (0, 1):
@@ -630,6 +670,111 @@ class DriverTests(ResultAssertions, unittest.TestCase):
                 self.assertEqual(result["reason"], "identity")
                 self.assertEqual(h.process.kill_count, 1)
                 h.verify.assert_not_called()
+
+
+class EventOrderingTests(ResultAssertions, unittest.TestCase):
+    run_case = DriverTests.run_case
+
+    def test_only_owned_state_events_trigger_anchor_and_projection(self):
+        h = Harness()
+        h.process.GetState = Mock(wraps=h.process.GetState)
+        h.events = [Event(is_process=False), Event(h.process, h.api.eStateStopped, event_type=2),
+                    Event(h.process, h.api.eStateRunning, public_state=h.api.eStateStopped),
+                    Event(h.process, h.api.eStateStopped)]
+        h.verify.side_effect = lambda process: self.assertEqual(
+            (process, len(h.waits), h.process.GetState.call_count), (h.process, 4, 0))
+        with patch.object(DRIVER, "project_frames", wraps=DRIVER.project_frames) as projection:
+            result = self.run_case(h)
+        self.assertEqual(result["status"], "first-stop")
+        self.assertEqual(h.wait_phases.count("first-stop"), 4)
+        h.verify.assert_called_once_with(h.process)
+        projection.assert_called_once()
+        self.assertEqual(result["failures"], [])
+
+    def test_stale_stopped_state_without_events_times_out_without_projection(self):
+        for tick in (0, 1):
+            with self.subTest(clock_tick=tick):
+                h = Harness()
+                h.tick, h.events = tick, []
+                with patch.object(DRIVER, "project_frames", wraps=DRIVER.project_frames) as projection:
+                    result = self.run_case(h)
+                self.assertEqual(result["status"], "timeout")
+                self.assertEqual(h.wait_phases.count("first-stop"), 60)
+                self.assertLessEqual(h.wait_phases.count("settlement"), 5)
+                h.verify.assert_not_called()
+                projection.assert_not_called()
+
+
+    def test_foreign_or_invalid_process_events_are_identity_refusals(self):
+        for phase in ("observation", "settlement"):
+            for mismatch in ("unique", "pid", "zero-unique", "invalid"):
+                with self.subTest(phase=phase, mismatch=mismatch):
+                    h = Harness()
+                    owner = Process(h)
+                    if mismatch == "unique":
+                        owner.unique_id += 1
+                    elif mismatch == "pid":
+                        owner.pid += 1
+                    elif mismatch == "zero-unique":
+                        owner.unique_id = 0
+                        if phase == "observation":
+                            h.process.unique_id = 0
+                    else:
+                        owner.valid = False
+                    event = Event(owner, h.api.eStateStopped if phase == "observation" else h.api.eStateExited)
+                    if phase == "observation":
+                        h.events = [event]
+                    else:
+                        h.kill_events = [event]
+                    result = self.run_case(h)
+                    self.assertEqual(result["status"], "unavailable" if phase == "observation" else "first-stop")
+                    if phase == "observation":
+                        self.assertEqual(result["reason"], "identity")
+                        h.verify.assert_not_called()
+                    else:
+                        self.assertFalse(result["inferior"]["settled"])
+                        self.assertEqual(result["inferior"]["termination"], "unconfirmed")
+                    self.assertEqual(result["failures"][0], {
+                        "phase": phase, "site": "event-process-valid" if mismatch == "invalid" else "event-identity",
+                        "category": "other"})
+
+    def test_restarted_stop_is_skipped_and_matching_process_wrapper_is_accepted(self):
+        h = Harness()
+        owner = Process(h)
+        h.events = [Event(owner, h.api.eStateStopped, restarted=True),
+                    Event(owner, h.api.eStateRunning), Event(owner, h.api.eStateCrashed)]
+        h.verify.side_effect = lambda process: self.assertEqual((process, len(h.waits)), (h.process, 3))
+        result = self.run_case(h)
+        self.assertEqual((result["status"], result["firstStop"]), ("first-stop", "exception"))
+        self.assertEqual(h.wait_phases.count("first-stop"), 3)
+        h.verify.assert_called_once_with(h.process)
+        self.assertEqual(result["failures"], [])
+
+    def test_one_final_state_determines_all_inferior_fields_without_replaying_kill(self):
+        cases = (("stop", "exited", True, True), ("stop", "running", True, True),
+                 ("stop", "unknown", True, True), ("stop", "exited", True, False),
+                 ("exit", "running", True, True), ("exit", "running", False, True),
+                 ("exit", "unknown", False, True), ("exit", "exited", False, True))
+        for observed, final, attempted, kill_success in cases:
+            with self.subTest(observed=observed, final=final, attempted=attempted, kill_success=kill_success):
+                h = Harness()
+                state = {"exited": h.api.eStateExited, "running": h.api.eStateRunning, "unknown": 99}[final]
+                h.events = [Event(h.process, h.api.eStateStopped if observed == "stop" else h.api.eStateExited)]
+                h.kill_events = [Event(h.process, h.api.eStateRunning), Event(h.process, h.api.eStateExited)]
+                h.process.GetState = Mock(side_effect=[h.api.eStateStopped if attempted else h.api.eStateExited,
+                                                       state, AssertionError("Unexpected extra state read")])
+                h.process.kill_success, h.process.exit_status = kill_success, 0
+                result = self.run_case(h)
+                self.assertEqual(result["status"], "first-stop" if observed == "stop" else "exited")
+                termination = "unconfirmed"
+                if final == "exited":
+                    termination = ("confirmed" if kill_success else "unconfirmed") if attempted else "none"
+                self.assertEqual(result["inferior"], {"state": final, "exitStatus": 0 if final == "exited" else None,
+                                                     "settled": final == "exited", "termination": termination})
+                self.assertEqual(h.process.GetState.call_count, 2)
+                self.assertEqual(h.process.kill_count, int(attempted))
+                self.assertEqual(h.wait_phases.count("settlement"), 2 if attempted else 0)
+                self.assertEqual(result["failures"], [])
 
 
 class FailureDiagnosticsTests(ResultAssertions, unittest.TestCase):

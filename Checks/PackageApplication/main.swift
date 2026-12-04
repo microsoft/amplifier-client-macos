@@ -31,11 +31,14 @@ private final class InvocationCount: @unchecked Sendable {
             enum Site: String, Codable {
                 case driverBody = "driver-body", projectionBody = "projection-body", settlementBody = "settlement-body", prelaunch
                 case targetLaunch = "target-launch", launchError = "launch-error", processValid = "process-valid"
-                case processID = "process-id", processInfo = "process-info", processUser = "process-user", processIdentity = "process-identity"
-                case observationClock = "observation-clock", observationState = "observation-state"
+                case processID = "process-id", processUnique = "process-unique", processInfo = "process-info", processUser = "process-user", processIdentity = "process-identity"
+                case observationClock = "observation-clock"
                 case observationEvent = "observation-event", observationWait = "observation-wait", identityCallback = "identity-callback"
                 case anchorOpen = "anchor-open", anchorRead = "anchor-read", anchorDecode = "anchor-decode"
                 case anchorFields = "anchor-fields", anchorClock = "anchor-clock"
+                case eventProcess = "event-process", eventType = "event-type", eventProcessObject = "event-process-object"
+                case eventProcessValid = "event-process-valid", eventProcessID = "event-process-id", eventProcessUnique = "event-process-unique"
+                case eventIdentity = "event-identity", eventState = "event-state", eventRestarted = "event-restarted"
                 case rootHeldStat = "root-held-stat", rootNamedStat = "root-named-stat", rootBinding = "root-binding"
                 case executableHeldStat = "executable-held-stat", executableNamedStat = "executable-named-stat", executableBinding = "executable-binding"
                 case privateHeldStat = "private-held-stat", privateNamedStat = "private-named-stat", privateBinding = "private-binding"
@@ -239,6 +242,8 @@ private final class InvocationCount: @unchecked Sendable {
                   value.failures.count <= 3, Set(value.failures.map { $0.phase }).count == value.failures.count,
                   value.inferior.exitStatus.map({ (-1...255).contains($0) }) ?? true,
                   value.inferior.settled == (value.inferior.state == .exited || value.inferior.state == .notLaunched),
+                  value.inferior.termination != .confirmed || (value.inferior.state == .exited && value.inferior.settled),
+                  value.inferior.exitStatus == nil || value.inferior.state == .exited,
                   value.frames.enumerated().allSatisfy({ index, frame in
                       frame.index == index && (0...1_000_000).contains(frame.line)
                           && (frame.source == .none ? frame.line == 0 : frame.line > 0 && frame.image == .check)
