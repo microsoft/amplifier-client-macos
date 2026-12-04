@@ -1,3 +1,26 @@
+# Amplifier for Mac 0.1.20
+
+Open Reset from the local computer’s settings to start fresh with settings,
+connections and local sign-ins. Review what will change before confirming;
+your chats, files and installed software stay.
+
+Removal now separates this account’s Amplifier host from the shared Mac apps.
+Removing the shared apps makes them unavailable to every account, while keeping
+host services, saved data and certificate trust. Clearing this account’s saved
+native connections and settings is a separate choice.
+
+After removing and reinstalling this account’s host, **Done** leaves it stopped.
+Choose **Open** to start it. Reopening an interrupted operation checks its
+original result without repeating it. If preparation fails before Start is
+sent, you can still choose Open again.
+
+An interrupted setup window no longer saves the Computer Setup checkbox as
+permission. Access to this Mac’s browser and apps still requires your choice
+and normal macOS approval.
+
+Use the matching Amplifier Installer package to update the app and its helper
+together. These lifecycle features require Unified 0.142.0.
+
 # Amplifier for Mac 0.1.19
 
 Fresh setup offers **Use this Mac’s browser and apps**. Leave it checked to
