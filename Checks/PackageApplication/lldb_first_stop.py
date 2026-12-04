@@ -7,6 +7,7 @@ An observed target exit says nothing about brokered WebKit processes.
 import errno
 import json
 import os
+import re
 import stat
 import time
 import uuid
@@ -63,7 +64,7 @@ FAILURE_SITES = {
     "thread-count", "thread-bound", "thread-at", "thread-valid", "thread-stop", "thread-unique",
     "thread-selected", "thread-selected-valid", "thread-selected-stop", "frame-at", "frame-valid",
     "frame-module", "frame-module-valid", "frame-module-file", "frame-module-path", "frame-module-realpath",
-    "frame-module-uuid", "frame-symbol", "frame-line-entry", "frame-line-valid", "frame-line-file", "frame-line-path", "frame-line-number",
+    "frame-module-uuid", "frame-symbol", "frame-static-symbol", "frame-line-entry", "frame-line-valid", "frame-line-file", "frame-line-path", "frame-line-number",
     "frame-pc", "frame-header", "frame-pc-module", "frame-pc-valid", "frame-header-valid", "frame-pc-module-valid",
     "frame-pc-file", "frame-pc-path", "frame-pc-uuid", "frame-pc-address", "frame-header-address",
     "settle-recover-process", "settle-process-valid", "settle-state", "settle-kill", "settle-kill-result",
@@ -150,9 +151,9 @@ def state_name(api, state):
 
 
 def image_location(frame, module, path, trusted, *, diagnostics=None):
-    """A relative image coordinate, never an absolute address or raw symbol."""
+    """Relative output coordinates plus a private PC for static-symbol binding."""
     if not trusted:
-        return None, None
+        return None, None, None
     trace = diagnostics if diagnostics is not None else FailureTrace()
     def P(site, operation):
         return trace.call("projection", site, operation)
@@ -166,15 +167,58 @@ def image_location(frame, module, path, trusted, *, diagnostics=None):
                 and P("frame-pc-module-valid", lambda: pc_module.IsValid())
                 and P("frame-pc-path", lambda: file_path(P("frame-pc-file", lambda: pc_module.GetFileSpec()))) == path
                 and P("frame-pc-uuid", lambda: image_uuid(pc_module.GetUUIDString())) == selected_uuid):
-            return None, None
+            return None, None, None
         address = P("frame-pc-address", lambda: pc.GetFileAddress())
         base = P("frame-header-address", lambda: header.GetFileAddress())
         if not (integer(address) and integer(base) and integer(address - base, 0, 1 << 40)):
-            return None, None
-        return selected_uuid, address - base
+            return None, None, None
+        return selected_uuid, address - base, address
     except Exception as error:
         trace.note("projection", error)
-        return None, None
+        return None, None, None
+
+
+def static_symbol_name(value, *, mangled=False):
+    """Only an identifier from static metadata; discard any type signature."""
+    if type(value) is not str or not 1 <= len(value) <= 512:
+        return None
+    if re.search(r"0[xX][0-9A-Fa-f]|(?<![A-Za-z0-9])[0-9A-Fa-f]{8,}(?![A-Za-z0-9])|(?:^|::)~?operator(?=::|\(|$)", value):
+        return None
+    if mangled:
+        return value if len(value) <= 256 and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", value) else None
+    match = re.fullmatch(
+        r"([A-Za-z_][A-Za-z0-9_]*(?:::[~]?[A-Za-z_][A-Za-z0-9_]*)*)"
+        r"(?:\([A-Za-z0-9_ :~*&<>,()\[\]]*\)(?: const)?)?", value)
+    return match[1] if match is not None and len(match[1]) <= 256 else None
+
+
+def static_symbol(frame, api, path, selected_uuid, pc, *, diagnostics):
+    """An optional code-symbol name bound to the already verified system PC."""
+    if path not in SYSTEM_IMAGES or selected_uuid is None or not integer(pc):
+        return None
+    def read():
+        symbol = frame.GetSymbol()
+        if not symbol.IsValid() or symbol.IsSynthetic() or symbol.GetType() != api.eSymbolTypeCode:
+            return None
+        start, end = symbol.GetStartAddress(), symbol.GetEndAddress()
+        for address in (start, end):
+            if not address.IsValid():
+                return None
+            module = address.GetModule()
+            if (not module.IsValid() or file_path(module.GetFileSpec()) != path
+                    or image_uuid(module.GetUUIDString()) != selected_uuid):
+                return None
+        lower, upper = start.GetFileAddress(), end.GetFileAddress()
+        if not (integer(lower) and integer(upper) and lower <= pc < upper):
+            return None
+        mangled = symbol.GetMangledName()
+        if mangled is not None and mangled != "":
+            return static_symbol_name(mangled, mangled=True)
+        return static_symbol_name(symbol.GetName())
+    try:
+        return diagnostics.call("projection", "frame-static-symbol", read)
+    except Exception:
+        return None
 
 
 def project_frames(process, api, request, *, diagnostics=None):
@@ -211,7 +255,8 @@ def project_frames(process, api, request, *, diagnostics=None):
                     and C("frame-module-valid", lambda: module.IsValid())
                     and C("frame-module-uuid", lambda: image_uuid(module.GetUUIDString())) == request["uuid"])
         image = "check" if is_check else SYSTEM_IMAGES.get(path, "other")
-        selected_uuid, offset = image_location(frame, module, path, image != "other", diagnostics=trace)
+        selected_uuid, offset, pc = image_location(frame, module, path, image != "other", diagnostics=trace)
+        static_name = static_symbol(frame, api, path, selected_uuid, pc, diagnostics=trace) if not is_check else None
         symbol = SYMBOLS.get(C("frame-symbol", lambda: frame.GetFunctionName()), "other")
         line = C("frame-line-entry", lambda: frame.GetLineEntry())
         source_tag, number = "none", 0
@@ -222,12 +267,12 @@ def project_frames(process, api, request, *, diagnostics=None):
                 source_tag, number = "check", candidate
         frames.append({"index": index, "image": image, "symbol": symbol,
                        "source": source_tag, "line": number,
-                       "uuid": selected_uuid, "imageOffset": offset})
+                       "uuid": selected_uuid, "imageOffset": offset, "staticSymbol": static_name})
     return kind, frames
 
 
 def execute(debugger, api, request, verify_identity, *, monotonic=time.monotonic, diagnostics=None):
-    """Return only closed, source-owned facts; never expose LLDB error text."""
+    """Return only bounded, admitted metadata; never expose LLDB error text."""
     result = initial_result()
     trace = diagnostics if diagnostics is not None else FailureTrace()
     result["failures"] = trace.records

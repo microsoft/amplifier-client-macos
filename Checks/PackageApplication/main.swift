@@ -49,7 +49,7 @@ private final class InvocationCount: @unchecked Sendable {
                 case threadSelectedValid = "thread-selected-valid", threadSelectedStop = "thread-selected-stop"
                 case frameAt = "frame-at", frameValid = "frame-valid", frameModule = "frame-module", frameModuleValid = "frame-module-valid"
                 case frameModuleFile = "frame-module-file", frameModulePath = "frame-module-path", frameModuleRealpath = "frame-module-realpath"
-                case frameModuleUUID = "frame-module-uuid", frameSymbol = "frame-symbol", frameLineEntry = "frame-line-entry"
+                case frameModuleUUID = "frame-module-uuid", frameSymbol = "frame-symbol", frameStaticSymbol = "frame-static-symbol", frameLineEntry = "frame-line-entry"
                 case frameLineValid = "frame-line-valid", frameLineFile = "frame-line-file", frameLinePath = "frame-line-path", frameLineNumber = "frame-line-number"
                 case framePC = "frame-pc", frameHeader = "frame-header", framePCModule = "frame-pc-module", framePCValid = "frame-pc-valid"
                 case frameHeaderValid = "frame-header-valid", framePCModuleValid = "frame-pc-module-valid"
@@ -95,7 +95,15 @@ private final class InvocationCount: @unchecked Sendable {
             let line: Int
             let uuid: String?
             let imageOffset: Int64?
-            private enum CodingKeys: String, CodingKey { case index, image, symbol, source, line, uuid, imageOffset }
+            let staticSymbol: String?
+            var staticSymbolIsValid: Bool {
+                guard let name = staticSymbol else { return true }
+                return image != .check && image != .other && uuid != nil && imageOffset != nil
+                    && (1...256).contains(name.utf8.count)
+                    && name.range(of: #"\A(?:[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_][A-Za-z0-9_]*(?:::[~]?[A-Za-z_][A-Za-z0-9_]*)*)\z"#, options: .regularExpression) != nil
+                    && name.range(of: #"0[xX][0-9A-Fa-f]|(?<![A-Za-z0-9])[0-9A-Fa-f]{8,}(?![A-Za-z0-9])|(?:^|::)~?operator(?=::|\(|$)"#, options: .regularExpression) == nil
+            }
+            private enum CodingKeys: String, CodingKey { case index, image, symbol, source, line, uuid, imageOffset, staticSymbol }
             func encode(to encoder: Encoder) throws {
                 var value = encoder.container(keyedBy: CodingKeys.self)
                 try value.encode(index, forKey: .index)
@@ -105,6 +113,7 @@ private final class InvocationCount: @unchecked Sendable {
                 try value.encode(line, forKey: .line)
                 try value.encode(uuid, forKey: .uuid)
                 try value.encode(imageOffset, forKey: .imageOffset)
+                try value.encode(staticSymbol, forKey: .staticSymbol)
             }
         }
         let schemaVersion: Int
@@ -246,13 +255,15 @@ private final class InvocationCount: @unchecked Sendable {
                   value.inferior.exitStatus == nil || value.inferior.state == .exited,
                   value.frames.enumerated().allSatisfy({ index, frame in
                       frame.index == index && (0...1_000_000).contains(frame.line)
+                          && frame.staticSymbolIsValid
                           && (frame.source == .none ? frame.line == 0 : frame.line > 0 && frame.image == .check)
                           && ((frame.uuid == nil && frame.imageOffset == nil)
                               || (frame.image != .other && frame.uuid.map({ UUID(uuidString: $0)?.uuidString == $0 }) == true
                                   && frame.imageOffset.map({ (0...Int64(1 << 40)).contains($0) }) == true))
                   }) else { throw Refusal.unavailable }
             // Only declared typed fields reach the log, never an unknown key,
-            // arbitrary string, path or raw Python/debugger error.
+            // arbitrary string, path or raw Python/debugger error. Static system
+            // symbols are separately constrained identifiers, never arguments.
             output["observation"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
         } catch { output["reason"] = "result-unavailable" }
         emit(output)

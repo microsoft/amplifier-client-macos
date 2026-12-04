@@ -75,10 +75,34 @@ class Module:
         return Address(self, self.header, self.header_valid)
 
 
+class Symbol:
+    def __init__(self, module=None, name="", *, valid=True, synthetic=False, symbol_type=9):
+        self.valid, self.synthetic, self.symbol_type = valid, synthetic, symbol_type
+        self.start, self.end = Address(module, 0x1000), Address(module, 0x1100)
+        self.GetMangledName = Mock(return_value=None)
+        self.GetName = Mock(return_value=name)
+
+    def IsValid(self):
+        return self.valid
+
+    def IsSynthetic(self):
+        return self.synthetic
+
+    def GetType(self):
+        return self.symbol_type
+
+    def GetStartAddress(self):
+        return self.start
+
+    def GetEndAddress(self):
+        return self.end
+
+
 class Frame:
-    def __init__(self, module=None, symbol="PRIVATE_SENTINEL", source="", line=0, pc=None):
+    def __init__(self, module=None, symbol="PRIVATE_SENTINEL", source="", line=0, pc=None, static_symbol=None):
         self.module, self.symbol, self.source, self.line = module, symbol, source, line
         self.pc = pc if pc is not None else Address(module, 0x102A, module is not None)
+        self.static_symbol = static_symbol if static_symbol is not None else Symbol(valid=False)
 
     def IsValid(self):
         return self.module is not None
@@ -88,6 +112,9 @@ class Frame:
 
     def GetFunctionName(self):
         return self.symbol
+
+    def GetSymbol(self):
+        return self.static_symbol
 
     def GetPCAddress(self):
         return self.pc
@@ -242,7 +269,7 @@ class Harness:
     def __init__(self):
         self.api = SimpleNamespace(eStateRunning=1, eStateStopped=2, eStateCrashed=3, eStateExited=4,
                                    eStopReasonException=5, eStopReasonSignal=6, eStopReasonBreakpoint=7,
-                                   eLaunchFlagDebug=8, SBCommandReturnObject=Error, SBFileSpec=FileSpec,
+                                   eLaunchFlagDebug=8, eSymbolTypeCode=9, SBCommandReturnObject=Error, SBFileSpec=FileSpec,
                                    SBError=Error, SBEvent=Event)
         self.api.SBProcess = SimpleNamespace(
             eBroadcastBitStateChanged=1,
@@ -372,7 +399,7 @@ class ResultAssertions:
             self.assertIn(item["category"], {"missingAPI", "type", "OS-missing", "OS-refusal", "other"})
         self.assertLessEqual(len(result["frames"]), 24)
         for frame in result["frames"]:
-            self.assertEqual(set(frame), {"index", "image", "symbol", "source", "line", "uuid", "imageOffset"})
+            self.assertEqual(set(frame), {"index", "image", "symbol", "staticSymbol", "source", "line", "uuid", "imageOffset"})
             self.assertIn(frame["image"], {"check", "other", "webkit", "javascriptcore", "corefoundation",
                                            "appkit", "foundation", "kernel", "pthread", "dispatch", "objc",
                                            "swift-concurrency", "swift-core", "dyld"})
@@ -394,6 +421,13 @@ class ResultAssertions:
             if frame["image"] == "other":
                 self.assertIsNone(frame["uuid"])
                 self.assertIsNone(frame["imageOffset"])
+            if frame["staticSymbol"] is not None:
+                self.assertIs(type(frame["staticSymbol"]), str)
+                self.assertNotIn(frame["image"], {"check", "other"})
+                self.assertIsNotNone(frame["uuid"])
+                self.assertLessEqual(len(frame["staticSymbol"]), 256)
+                self.assertRegex(frame["staticSymbol"],
+                                 r"^(?:[A-Za-z_$][A-Za-z_0-9$]*|[A-Za-z_][A-Za-z_0-9]*(?:::~?[A-Za-z_][A-Za-z_0-9]*)*)$")
         inferior = result["inferior"]
         self.assertEqual(set(inferior), {"state", "exitStatus", "termination", "settled"})
         self.assertIn(inferior["state"], {"not-launched", "running", "stopped", "crashed", "exited", "unknown"})
@@ -529,7 +563,7 @@ class DriverTests(ResultAssertions, unittest.TestCase):
                                        Frame(own, source=source, line=1_000_001),
                                        Frame(wrong_uuid, source=source, line=123)]
         result = self.run_case(h)
-        self.assertEqual(result["frames"][0], {"index": 0, "image": "check", "symbol": "main-run-loop",
+        self.assertEqual(result["frames"][0], {"index": 0, "image": "check", "symbol": "main-run-loop", "staticSymbol": None,
                                                 "source": "check", "line": 123, "uuid": h.request["uuid"], "imageOffset": 42})
         self.assertEqual([item["image"] for item in result["frames"]], ["check", "webkit", "other", "check", "other"])
         self.assertTrue(all(item["source"] == "none" and item["line"] == 0 for item in result["frames"][1:]))
@@ -670,6 +704,175 @@ class DriverTests(ResultAssertions, unittest.TestCase):
                 self.assertEqual(result["reason"], "identity")
                 self.assertEqual(h.process.kill_count, 1)
                 h.verify.assert_not_called()
+
+
+class StaticSymbolTests(ResultAssertions, unittest.TestCase):
+    run_case = DriverTests.run_case
+
+    def system_module(self, h):
+        return Module("/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit", h.request["uuid"])
+
+    def test_name_grammar_discards_only_safe_signatures_and_bounds_both_lengths(self):
+        maximum_name = "safe_" + "n" * 251
+        for value, expected in (("abort", "abort"), ("_dispatch_main", "_dispatch_main"),
+                                ("WTF::RunLoop::main()", "WTF::RunLoop::main"),
+                                ("WTF::Function::call(int, void const*) const", "WTF::Function::call"),
+                                ("Type::~Type()", "Type::~Type"), (maximum_name, maximum_name),
+                                ("Safe(" + "T" * 506 + ")", "Safe")):
+            with self.subTest(value=value):
+                self.assertEqual(DRIVER.static_symbol_name(value), expected)
+        rejected = (None, 7, "", "safe_" + "n" * 252, "Safe(" + "T" * 507 + ")",
+                    "Safe(/synthetic/PRIVATE_SENTINEL)", "Safe(C:\\PRIVATE_SENTINEL)",
+                    "Safe(\n)", "Safe(\t)", "Safe(\0)", 'Safe("PRIVATE_SENTINEL")',
+                    "Safe('PRIVATE_SENTINEL')", "Safe(é)", "Safe(0x1234)", "Safe(0XABCD)",
+                    "Namespace::deadbeef", "Safe(deadbeef)", "Namespace::abcdefABCDEF",
+                    "Vector<int>::run()", "Namespace::operator()()", "operator new(unsigned long)",
+                    "-[Class selector:]", "Safe() PRIVATE_SENTINEL")
+        for value in rejected:
+            with self.subTest(value=value):
+                self.assertIsNone(DRIVER.static_symbol_name(value))
+
+    def test_static_name_is_bound_metadata_not_function_display_text(self):
+        h = Harness()
+        module = self.system_module(h)
+        symbol = Symbol(module, "WTF::RunLoop::main(int)")
+        symbol.start.value, symbol.end.value = 0x102A, 0x102B
+        h.process.threads[0].frames = [Frame(module, symbol="abort", static_symbol=symbol)]
+        result = self.run_case(h)
+        frame = result["frames"][0]
+        self.assertEqual((frame["symbol"], frame["staticSymbol"], frame["uuid"], frame["imageOffset"]),
+                         ("abort", "WTF::RunLoop::main", h.request["uuid"], 42))
+        symbol.GetMangledName.assert_called_once_with()
+        symbol.GetName.assert_called_once_with()
+        self.assertEqual(result["failures"], [])
+
+    def test_verified_mangled_names_take_precedence_without_unsafe_fallback(self):
+        template = "_ZN3WTF6VectorIiE4growEv"
+        closure = "_ZZN7Example3runEvENK3$_0clEv"
+        maximum = "_Z" + "n" * 254
+        cases = ((template, template), (closure, closure), (maximum, maximum),
+                 (False, None), (0, None), (b"", None),
+                 (maximum + "n", None), ("_Z0x1234", None), ("_Z_deadbeef", None),
+                 ("_Zname()", None), ("/synthetic/PRIVATE_SENTINEL", None))
+        for mangled, expected in cases:
+            with self.subTest(mangled=mangled):
+                h = Harness()
+                module = self.system_module(h)
+                symbol = Symbol(module)
+                symbol.GetMangledName.return_value = mangled
+                symbol.GetName.side_effect = AssertionError("Fallback must not be read")
+                h.process.threads[0].frames = [Frame(module, static_symbol=symbol)]
+                result = self.run_case(h)
+                self.assertEqual(result["frames"][0]["staticSymbol"], expected)
+                symbol.GetMangledName.assert_called_once_with()
+                symbol.GetName.assert_not_called()
+                self.assertEqual(result["failures"], [])
+
+    def test_empty_mangled_name_allows_fallback_but_missing_api_stays_null(self):
+        for missing_api in (False, True):
+            with self.subTest(missing_api=missing_api):
+                h = Harness()
+                module = self.system_module(h)
+                symbol = Symbol(module, "WTF::RunLoop::main()")
+                symbol.GetMangledName.return_value = ""
+                if missing_api:
+                    symbol.GetMangledName.side_effect = AttributeError("PRIVATE_SENTINEL")
+                h.process.threads[0].frames = [Frame(module, static_symbol=symbol)]
+                result = self.run_case(h)
+                self.assertEqual(result["frames"][0]["staticSymbol"], None if missing_api else "WTF::RunLoop::main")
+                if missing_api:
+                    symbol.GetName.assert_not_called()
+                    self.assertEqual(result["failures"], [{"phase": "projection", "site": "frame-static-symbol", "category": "missingAPI"}])
+                else:
+                    symbol.GetName.assert_called_once_with()
+                    self.assertEqual(result["failures"], [])
+
+    def test_untrusted_or_unbound_frames_never_read_static_symbols(self):
+        h = Harness()
+        system = self.system_module(h)
+        foreign = Module("/synthetic/PRIVATE_SENTINEL", h.request["uuid"])
+        frames = [Frame(h.module), Frame(foreign), Frame(system, pc=Address(foreign, 0x102A))]
+        for frame in frames:
+            frame.GetSymbol = Mock(side_effect=AssertionError("Static metadata must not be read"))
+        h.process.threads[0].frames = frames
+        result = self.run_case(h)
+        self.assertTrue(all(frame["staticSymbol"] is None for frame in result["frames"]))
+        for frame in frames:
+            frame.GetSymbol.assert_not_called()
+        self.assertEqual(result["failures"], [])
+
+
+    def test_symbol_kind_range_and_module_identity_are_checked_before_name(self):
+        cases = ("invalid", "synthetic", "non-code", "invalid-start", "invalid-end",
+                 "before-start", "at-end", "wrong-start-path", "wrong-end-uuid")
+        for case in cases:
+            with self.subTest(case=case):
+                h = Harness()
+                module = self.system_module(h)
+                symbol = Symbol(module, "PRIVATE_SENTINEL")
+                if case == "invalid":
+                    symbol.valid = False
+                elif case == "synthetic":
+                    symbol.synthetic = True
+                elif case == "non-code":
+                    symbol.symbol_type = 0
+                elif case == "invalid-start":
+                    symbol.start.valid = False
+                elif case == "invalid-end":
+                    symbol.end.valid = False
+                elif case == "before-start":
+                    symbol.start.value = 0x102B
+                elif case == "at-end":
+                    symbol.end.value = 0x102A
+                elif case == "wrong-start-path":
+                    symbol.start.module = Module("/synthetic/PRIVATE_SENTINEL", module.uuid)
+                else:
+                    symbol.end.module = Module(module.path, "22345678-1234-1234-1234-123456789ABC")
+                h.process.threads[0].frames = [Frame(module, static_symbol=symbol)]
+                result = self.run_case(h)
+                self.assertEqual(result["status"], "first-stop")
+                self.assertIsNone(result["frames"][0]["staticSymbol"])
+                symbol.GetMangledName.assert_not_called()
+                symbol.GetName.assert_not_called()
+
+    def test_optional_static_api_failures_use_one_closed_projection_site(self):
+        h = Harness()
+        module = self.system_module(h)
+        missing = Frame(module)
+        missing.GetSymbol = Mock(side_effect=AttributeError("PRIVATE_SENTINEL"))
+        symbol = Symbol(module, "PRIVATE_SENTINEL")
+        symbol.GetEndAddress = Mock(side_effect=TypeError("PRIVATE_SENTINEL"))
+        h.process.threads[0].frames = [missing, Frame(module, static_symbol=symbol)]
+        result = self.run_case(h)
+        self.assertEqual(result["status"], "first-stop")
+        self.assertTrue(all(frame["staticSymbol"] is None for frame in result["frames"]))
+        self.assertEqual(result["failures"], [{"phase": "projection", "site": "frame-static-symbol", "category": "missingAPI"}])
+        symbol.GetName.assert_not_called()
+
+    def test_private_static_name_is_rejected_without_changing_display_category(self):
+        h = Harness()
+        module = self.system_module(h)
+        symbol = Symbol(module, "Safe(/synthetic/PRIVATE_SENTINEL)")
+        h.process.threads[0].frames = [Frame(module, symbol="abort", static_symbol=symbol)]
+        result = self.run_case(h)
+        self.assertEqual((result["frames"][0]["symbol"], result["frames"][0]["staticSymbol"]), ("abort", None))
+        symbol.GetName.assert_called_once_with()
+
+    def test_twenty_four_maximum_safe_names_fit_private_result_bound(self):
+        h = Harness()
+        module = self.system_module(h)
+        name = "safe_" + "n" * 251
+        symbols = [Symbol(module, name) for _ in range(30)]
+        h.process.threads[0].frames = [Frame(module, static_symbol=symbol) for symbol in symbols]
+        result = self.run_case(h)
+        self.assertEqual(len(result["frames"]), 24)
+        self.assertTrue(all(frame["staticSymbol"] == name for frame in result["frames"]))
+        encoded = (json.dumps(result, separators=(",", ":"), allow_nan=False) + "\n").encode()
+        self.assertLessEqual(len(encoded), 16_384)
+        for symbol in symbols[:24]:
+            symbol.GetName.assert_called_once_with()
+        for symbol in symbols[24:]:
+            symbol.GetName.assert_not_called()
 
 
 class EventOrderingTests(ResultAssertions, unittest.TestCase):
