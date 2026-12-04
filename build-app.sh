@@ -302,7 +302,7 @@ def read_at(directory, name, limit, mode=None, *, context):
 def collect(root):
     held = []
     directories = []
-    def directory(name, parent=None, private=False, *, context):
+    def directory(name, parent=None, private=False, *, context, report_container=False):
         fd = io(context + "-open", os.open, name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         held.append((fd, context))
         info = io(context + "-stat", os.fstat, fd)
@@ -310,7 +310,7 @@ def collect(root):
             raise Unavailable(context + "-owner")
         if private and stat.S_IMODE(info.st_mode) != 0o700:
             raise Unavailable(context + "-private-mode")
-        if info.st_mode & 0o022:
+        if info.st_mode & 0o022 and not report_container:
             raise Unavailable(context + "-writable")
         directories.append((fd, parent, name, info, context))
         return fd
@@ -376,8 +376,11 @@ def collect(root):
             raise Unavailable("anchor-boundary-after-collection")
         account = io("home-account", pwd.getpwuid, os.getuid())
         reports = directory(account.pw_dir, context="home")
-        for part, context in (("Library", "library"), ("Logs", "logs"), ("DiagnosticReports", "diagnostic-reports")):
+        for part, context in (("Library", "library"), ("Logs", "logs")):
             reports = directory(part, reports, context=context)
+        # Only the OS report container may be writable. Its held/named identity
+        # and every report's private-file and exact process binding remain strict.
+        reports = directory("DiagnosticReports", reports, context="diagnostic-reports", report_container=True)
         matched = []
         candidates = 0
         with managed_io("report-scan", io("report-scan-open", os.scandir, reports)) as entries:
