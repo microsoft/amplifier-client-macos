@@ -4,40 +4,34 @@ Amplifier brings your host's workspace into Mac windows, with quick chat,
 notifications and **Tempo**, an optional floating companion. Each connected
 computer keeps its own sign-in. Open another window or use your default browser.
 
-**Workspace source is under qualification.** The released preview still opens
-the workspace in a browser. Native workspace checks, integrated local lifecycle,
-and signed delivery are tracked in the [assessment](docs/contract-assessment.md).
+## Get started
 
-## Released companion preview
+[Download Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.45/Amplifier-Installer.pkg).
+This complete, Developer ID signed and Apple notarized package includes native
+app `0.1.19` and its matching Installer helper. It installs **Amplifier.app** in
+**Applications** and sets up, updates or repairs Amplifier on this Mac. An internet
+connection is required; existing chats and settings stay in place.
 
-Download `Amplifier-macOS.dmg` from
-[Releases](https://github.com/microsoft/amplifier-client-macos/releases).
-Official releases are Developer ID signed and Apple notarized. Development
-workflow artifacts are for testing and are not qualified public installers.
+1. Open the package, review its installation plan and follow the macOS approval
+   prompts.
+2. When setup finishes, choose **Open Amplifier** and sign in to the workspace.
+   Open it again from **Applications** or keep it in your Dock. If setup preserves
+   a stopped installation, **Open Amplifier** starts it; **Done** leaves it stopped.
 
-1. Open the disk image and drag **Amplifier.app** to **Applications**.
-2. Open Amplifier. It appears in the menu bar; this preview has no Dock window.
-3. In **Settings → Connection**, enter your host's HTTPS address and choose
-   **Connect in browser**. Sign in, compare the code and approve this Mac.
-   To register another service in builds with multi-service support, choose **Add…**
-   in the same pane and approve it independently. Give services names to distinguish
-   their chats and updates. **Disconnect**, **Resume** and **Forget** apply only to
-   the selected service; other registrations stay active.
-4. Enable notifications if you want them. Choose **Hide Tempo** if you prefer
-   just the menu bar and notifications.
+To connect another computer, choose **File → Manage Computers…** or
+**Settings → Computers**, then **Add…**. Enter its HTTPS address, choose
+**Open Workspace** and sign in. Use **File → New Window** or **Switch Computer…**
+to work with your saved computers. **Make Default** chooses where a new app
+opening starts; managing a different computer does not change that default.
 
-The new native workspace targets macOS 26 and 27, the latest two released major
-versions as verified on December 2, 2026. Published older preview requirements
-remain with their releases. Universal builds contain Apple silicon and Intel
-code; cross-compilation does not establish an Intel runtime check. Hardware and interaction qualification is tracked in
-[release readiness](docs/release-readiness.md).
+Tempo and its notification connection are optional. **Enable Tempo…** uses
+separate browser approval; workspace sign-in does not require it. See
+[connection and privacy](docs/connection-and-privacy.md) for connection controls.
 
-Your host must support browser device approval and the companion API. Obtain
-its address and access from its owner. This released companion preview does not
-install a host. The integrated online-package source includes the workspace app
-and delegates setup, repair and host updates to Unified's installed owner. Older compatible hosts can use a manual access token under disclosure;
-that fallback grants full host authority and should not be shared for setup.
-Browser approval provides restricted chat access. See [connection and privacy](docs/connection-and-privacy.md).
+The current app requires macOS 26 or 27. The package contains Apple silicon and
+Intel builds; Intel remains a preview. See [release readiness](docs/release-readiness.md)
+for the qualification scope. Development workflow artifacts are for testing, not
+public installers.
 
 ## Stay close to your work
 
@@ -46,7 +40,8 @@ Browser approval provides restricted chat access. See [connection and privacy](d
   shared unread state on the next poll.
 - Reply from a native notification or open **New message…** to start or continue
   a chat. Saved or uncertain messages can be inspected and explicitly retried.
-- Show Tempo for movable artwork, compact activity bubbles and quick chat.
+- Tempo starts hidden. Choose **Show Tempo** for movable artwork, compact activity
+  bubbles and quick chat.
   Drag it or the notice stack to reposition it. Double-click the avatar to open
   Amplifier; click a notice to open that chat. Passive interaction preserves the
   current application's keyboard focus.
@@ -58,12 +53,29 @@ Notifications default to pinned chats and chats used from this app. Existing
 activity establishes a quiet baseline on first connection. You can include all
 chats, show ongoing work, or opt into login startup in Settings.
 
-**Check for Updates…** uses the signed public update channel in official builds.
-Automatic checks are optional. In the released companion preview, Quit stops
-only the client. In the integrated app source, closing a window keeps work
-running; Quit asks before stopping an explicitly managed local installation.
+Closing a workspace window keeps work running. **Quit Amplifier** asks before
+stopping a local installation explicitly managed through this app.
 Remote and separately owned hosts continue running. [Uninstall and connection controls](docs/connection-and-privacy.md#disconnect-and-uninstall)
 explain what stays on your Mac and how to revoke host access.
+
+## Updates and repair
+
+Use the complete installer above to update the native app and its Installer helper
+together. For local repair, choose **File → Repair This Mac…** or select the local
+computer in **Settings → Computers → Repair Amplifier…**. Review the plan before
+continuing. Repair preserves chats, settings and a stopped service; opening
+Amplifier afterward is a separate choice.
+
+**Check for Updates…** in the menu bar menu uses the signed native update feed;
+automatic checks are optional. The planned **Learn More…** offer opens the complete
+installer in your browser. You then open the downloaded package in Apple Installer.
+Its [publication and installed-offer checks](docs/contract-assessment.md#paired-installer-update-discovery-candidate)
+are separate from the package already available above. Until those checks are
+complete, use the direct installer for `0.1.19`.
+
+The local Amplifier service keeps its own update channel and automatic-update
+choices. See the [interaction guide](docs/ux-contract.md#connection-approval-and-updates)
+for setup, repair and update behavior.
 
 ## Direction
 
