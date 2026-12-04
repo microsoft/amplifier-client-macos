@@ -23,6 +23,43 @@ private final class InvocationCount: @unchecked Sendable {
         enum Status: String, Codable { case unavailable, firstStop = "first-stop", exited, timeout }
         enum Reason: String, Codable { case none, settings, request, identity, launch, bounds, stop, driver }
         enum Stop: String, Codable { case none, exception, signal, breakpoint, other }
+        struct Failure: Codable {
+            enum Phase: String, Codable, Hashable { case observation, projection, settlement }
+            enum Category: String, Codable {
+                case missingAPI, typeMismatch = "type", osMissing = "OS-missing", osRefusal = "OS-refusal", other
+            }
+            enum Site: String, Codable {
+                case driverBody = "driver-body", projectionBody = "projection-body", settlementBody = "settlement-body", prelaunch
+                case targetLaunch = "target-launch", launchError = "launch-error", processValid = "process-valid"
+                case processID = "process-id", processInfo = "process-info", processUser = "process-user", processIdentity = "process-identity"
+                case observationClock = "observation-clock", observationState = "observation-state"
+                case observationEvent = "observation-event", observationWait = "observation-wait", identityCallback = "identity-callback"
+                case anchorOpen = "anchor-open", anchorRead = "anchor-read", anchorDecode = "anchor-decode"
+                case anchorFields = "anchor-fields", anchorClock = "anchor-clock"
+                case rootHeldStat = "root-held-stat", rootNamedStat = "root-named-stat", rootBinding = "root-binding"
+                case executableHeldStat = "executable-held-stat", executableNamedStat = "executable-named-stat", executableBinding = "executable-binding"
+                case privateHeldStat = "private-held-stat", privateNamedStat = "private-named-stat", privateBinding = "private-binding"
+                case privateReadBefore = "private-read-before", privateReadBound = "private-read-bound", privateReadBytes = "private-read-bytes"
+                case privateReadAfter = "private-read-after", privateReadStability = "private-read-stability"
+                case threadCount = "thread-count", threadBound = "thread-bound", threadAt = "thread-at", threadValid = "thread-valid"
+                case threadStop = "thread-stop", threadUnique = "thread-unique", threadSelected = "thread-selected"
+                case threadSelectedValid = "thread-selected-valid", threadSelectedStop = "thread-selected-stop"
+                case frameAt = "frame-at", frameValid = "frame-valid", frameModule = "frame-module", frameModuleValid = "frame-module-valid"
+                case frameModuleFile = "frame-module-file", frameModulePath = "frame-module-path", frameModuleRealpath = "frame-module-realpath"
+                case frameModuleUUID = "frame-module-uuid", frameSymbol = "frame-symbol", frameLineEntry = "frame-line-entry"
+                case frameLineValid = "frame-line-valid", frameLineFile = "frame-line-file", frameLinePath = "frame-line-path", frameLineNumber = "frame-line-number"
+                case framePC = "frame-pc", frameHeader = "frame-header", framePCModule = "frame-pc-module", framePCValid = "frame-pc-valid"
+                case frameHeaderValid = "frame-header-valid", framePCModuleValid = "frame-pc-module-valid"
+                case framePCFile = "frame-pc-file", framePCPath = "frame-pc-path", framePCUUID = "frame-pc-uuid"
+                case framePCAddress = "frame-pc-address", frameHeaderAddress = "frame-header-address"
+                case settleRecoverProcess = "settle-recover-process", settleProcessValid = "settle-process-valid", settleState = "settle-state"
+                case settleKill = "settle-kill", settleKillResult = "settle-kill-result", settleClock = "settle-clock"
+                case settleEvent = "settle-event", settleWait = "settle-wait", settleStateName = "settle-state-name", settleExitStatus = "settle-exit-status"
+            }
+            let phase: Phase
+            let site: Site
+            let category: Category
+        }
         struct Inferior: Codable {
             enum State: String, Codable { case notLaunched = "not-launched", running, stopped, crashed, exited, unknown }
             enum Termination: String, Codable { case none, requested, confirmed, unconfirmed }
@@ -73,6 +110,7 @@ private final class InvocationCount: @unchecked Sendable {
         let launchCount: Int
         let firstStop: Stop
         let frames: [Frame]
+        let failures: [Failure]
         let inferior: Inferior
     }
     static func enter(driver: String) -> Never {
@@ -198,6 +236,7 @@ private final class InvocationCount: @unchecked Sendable {
                   before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec else { throw Refusal.unavailable }
             let value = try JSONDecoder().decode(Observation.self, from: bytes)
             guard value.schemaVersion == 1, (0...1).contains(value.launchCount), value.frames.count <= 24,
+                  value.failures.count <= 3, Set(value.failures.map { $0.phase }).count == value.failures.count,
                   value.inferior.exitStatus.map({ (-1...255).contains($0) }) ?? true,
                   value.inferior.settled == (value.inferior.state == .exited || value.inferior.state == .notLaunched),
                   value.frames.enumerated().allSatisfy({ index, frame in

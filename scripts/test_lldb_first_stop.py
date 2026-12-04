@@ -1,6 +1,7 @@
 """Portable tests of the diagnostic driver's orchestration, not native LLDB."""
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -255,6 +256,7 @@ class Harness:
         self.listener_names = []
         self.launch_info = None
         self.verify = Mock()
+        self.diagnostics = None
 
     def GetCommandInterpreter(self):
         return SimpleNamespace(HandleCommand=self.command)
@@ -311,13 +313,14 @@ class Harness:
         return self.process
 
     def run(self):
-        return DRIVER.execute(self, self.api, self.request, self.verify, monotonic=lambda: self.clock)
+        return DRIVER.execute(self, self.api, self.request, self.verify,
+                              monotonic=lambda: self.clock, diagnostics=self.diagnostics)
 
 
 class ResultAssertions:
     def assert_result_shape(self, result):
         self.assertEqual(set(result), {
-            "schemaVersion", "status", "reason", "launchCount", "firstStop", "frames", "inferior",
+            "schemaVersion", "status", "reason", "launchCount", "firstStop", "frames", "inferior", "failures",
         })
         self.assertEqual(result["schemaVersion"], 1)
         self.assertIs(type(result["schemaVersion"]), int)
@@ -326,6 +329,15 @@ class ResultAssertions:
         self.assertIn(result["firstStop"], {"none", "exception", "signal", "breakpoint", "other"})
         self.assertIn(result["launchCount"], {0, 1})
         self.assertIs(type(result["launchCount"]), int)
+        failures = result["failures"]
+        self.assertIs(type(failures), list)
+        self.assertLessEqual(len(failures), 3)
+        self.assertEqual(len({item["phase"] for item in failures}), len(failures))
+        for item in failures:
+            self.assertEqual(set(item), {"phase", "site", "category"})
+            self.assertIn(item["phase"], {"observation", "projection", "settlement"})
+            self.assertIn(item["site"], DRIVER.FAILURE_SITES)
+            self.assertIn(item["category"], {"missingAPI", "type", "OS-missing", "OS-refusal", "other"})
         self.assertLessEqual(len(result["frames"]), 24)
         for frame in result["frames"]:
             self.assertEqual(set(frame), {"index", "image", "symbol", "source", "line", "uuid", "imageOffset"})
@@ -620,6 +632,106 @@ class DriverTests(ResultAssertions, unittest.TestCase):
                 h.verify.assert_not_called()
 
 
+class FailureDiagnosticsTests(ResultAssertions, unittest.TestCase):
+    run_case = DriverTests.run_case
+
+    def assert_failures(self, result, *expected):
+        self.assertEqual(result["failures"], [dict(zip(("phase", "site", "category"), item))
+                                              for item in expected])
+
+    def test_categories_are_closed_and_original_error_is_rethrown(self):
+        errors = [(AttributeError("PRIVATE_SENTINEL"), "missingAPI"),
+                  (NotImplementedError("PRIVATE_SENTINEL"), "missingAPI"),
+                  (TypeError("PRIVATE_SENTINEL"), "type"),
+                  *[(OSError(code, "PRIVATE_SENTINEL", "/synthetic/private"), "OS-missing")
+                    for code in (errno.ENOENT, errno.ENOTDIR, errno.ESRCH)],
+                  *[(OSError(code, "PRIVATE_SENTINEL", "/synthetic/private"), "OS-refusal")
+                    for code in (errno.EACCES, errno.EPERM)],
+                  (OSError(errno.EIO, "PRIVATE_SENTINEL", "/synthetic/private"), "other"),
+                  (RuntimeError("PRIVATE_SENTINEL"), "other")]
+        for error, category in errors:
+            with self.subTest(error=type(error).__name__, category=category):
+                trace = DRIVER.FailureTrace()
+                with self.assertRaises(type(error)) as raised:
+                    trace.call("observation", "anchor-open", Mock(side_effect=error))
+                self.assertIs(raised.exception, error)
+                result = {**DRIVER.initial_result(), "failures": trace.records}
+                self.assert_result_shape(result)
+                self.assert_failures(result, ("observation", "anchor-open", category))
+
+    def test_first_failure_per_phase_is_bounded_and_unknown_sites_are_refused(self):
+        trace = DRIVER.FailureTrace()
+        expected = [("observation", "identity-callback", "type"), ("projection", "frame-pc", "type"),
+                    ("settlement", "settle-kill", "type")]
+        for phase, site, _ in expected:
+            trace.note(phase, TypeError("PRIVATE_SENTINEL"), site)
+            trace.note(phase, AttributeError("PRIVATE_SENTINEL"), "driver-body")
+        trace.note("PRIVATE_SENTINEL", RuntimeError(), "frame-pc")
+        trace.note("projection", RuntimeError(), "PRIVATE_SENTINEL")
+        result = {**DRIVER.initial_result(), "failures": trace.records}
+        self.assert_result_shape(result)
+        self.assert_failures(result, *expected)
+        self.assertEqual(DRIVER.FailureTrace().records, [])
+        for phase, site in (("observation", "PRIVATE_SENTINEL"), ("PRIVATE_SENTINEL", "frame-pc")):
+            operation = Mock()
+            with self.assertRaises(DRIVER.Refused):
+                trace.call(phase, site, operation)
+            operation.assert_not_called()
+        self.assert_failures(result, *expected)
+
+    def test_projection_body_error_does_not_reuse_identity_callback_site(self):
+        h = Harness()
+        with patch.object(DRIVER, "project_frames", side_effect=RuntimeError("PRIVATE_SENTINEL")):
+            result = self.run_case(h)
+        h.verify.assert_called_once_with(h.process)
+        self.assertEqual((result["status"], result["reason"], result["frames"]), ("unavailable", "driver", []))
+        self.assertTrue(result["inferior"]["settled"])
+        self.assert_failures(result, ("observation", "projection-body", "other"))
+
+    def test_optional_failures_keep_null_coordinates_and_first_projection_record(self):
+        h = Harness()
+        frames = [Frame(h.module), Frame(h.module)]
+        frames[0].GetPCAddress = Mock(side_effect=AttributeError("PRIVATE_SENTINEL"))
+        frames[1].GetPCAddress = Mock(side_effect=TypeError("PRIVATE_SENTINEL"))
+        h.process.threads[0].frames = frames
+        result = self.run_case(h)
+        self.assertEqual(result["status"], "first-stop")
+        self.assertEqual([(frame["uuid"], frame["imageOffset"]) for frame in result["frames"]],
+                         [(None, None), (None, None)])
+        self.assertTrue(result["inferior"]["settled"])
+        self.assert_failures(result, ("projection", "frame-pc", "missingAPI"))
+
+    def test_optional_fatal_and_settlement_failures_keep_independent_first_sites(self):
+        for method, site in (("GetFunctionName", "frame-symbol"), ("GetLineEntry", "frame-line-entry")):
+            for kill_failure in (False, True):
+                with self.subTest(method=method, kill_failure=kill_failure):
+                    h = Harness()
+                    frame = Frame(h.module)
+                    frame.GetPCAddress = Mock(side_effect=AttributeError("PRIVATE_SENTINEL"))
+                    setattr(frame, method, Mock(side_effect=TypeError("PRIVATE_SENTINEL")))
+                    h.process.threads[0].frames = [frame]
+                    if kill_failure:
+                        h.process.Kill = Mock(side_effect=OSError(errno.EACCES, "PRIVATE_SENTINEL"))
+                    result = self.run_case(h)
+                    self.assertEqual((result["status"], result["reason"], result["frames"]),
+                                     ("unavailable", "driver", []))
+                    expected = [("projection", "frame-pc", "missingAPI"), ("observation", site, "type")]
+                    if kill_failure:
+                        expected.append(("settlement", "settle-kill", "OS-refusal"))
+                        h.process.Kill.assert_called_once_with()
+                    self.assertEqual(result["inferior"]["settled"], not kill_failure)
+                    self.assert_failures(result, *expected)
+
+    def test_settlement_mapping_failure_does_not_erase_first_stop(self):
+        h = Harness()
+        with patch.object(DRIVER, "state_name", side_effect=AttributeError("PRIVATE_SENTINEL")):
+            result = self.run_case(h)
+        self.assertEqual((result["status"], result["firstStop"]), ("first-stop", "exception"))
+        self.assertFalse(result["inferior"]["settled"])
+        self.assertEqual(h.process.kill_count, 1)
+        self.assert_failures(result, ("settlement", "settle-state-name", "missingAPI"))
+
+
 class BindingTests(ResultAssertions, unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="lldb-exchange-test-")
@@ -858,6 +970,96 @@ class BindingTests(ResultAssertions, unittest.TestCase):
         self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
         self.assertEqual(self.result_path.read_bytes(), b"")
         self.assertEqual(h.launch_calls, [])
+
+
+class BindingFailureDiagnosticsTests(ResultAssertions, unittest.TestCase):
+    setUp = BindingTests.setUp
+    write_request = BindingTests.write_request
+    bind = BindingTests.bind
+    run_case = DriverTests.run_case
+    assert_failures = FailureDiagnosticsTests.assert_failures
+
+    def harness(self):
+        h = Harness()
+        h.request = self.request
+        h.target_path = self.request["executable"]
+        h.module = Module(h.target_path, self.request["uuid"])
+        h.diagnostics = DRIVER.FailureTrace()
+        return h
+
+    def write_anchor(self, h):
+        now = time.time_ns() // 1000
+        anchor = {key: self.request[key] for key in ("schemaVersion", "uid", "executable", "device", "inode", "uuid")}
+        anchor.update(pid=h.process.pid, startSeconds=now // 1_000_000 - 1,
+                      startMicroseconds=0, boundaryMicroseconds=now)
+        path = self.root / "webkit-parent.json"
+        path.write_text(json.dumps(anchor))
+        path.chmod(0o600)
+        return path, anchor
+
+    def test_valid_owned_anchor_has_no_failure_records(self):
+        h = self.harness()
+        with self.bind() as bound:
+            self.write_anchor(h)
+            h.verify = Mock(side_effect=lambda process: bound.verify_process(process, diagnostics=h.diagnostics))
+            result = self.run_case(h)
+        self.assertEqual(result["status"], "first-stop")
+        self.assert_failures(result)
+        self.assertIs(result["failures"], h.diagnostics.records)
+
+    def test_shared_trace_keeps_inner_anchor_and_private_read_sites(self):
+        cases = (("missing", "anchor-open", "OS-missing", "driver"),
+                 ("malformed", "anchor-decode", "other", "driver"),
+                 ("mode", "private-binding", "other", "request"),
+                 ("pid", "anchor-fields", "other", "identity"),
+                 ("read", "private-read-bytes", "other", "driver"),
+                 ("clock", "anchor-clock", "missingAPI", "driver"))
+        for case, site, category, reason in cases:
+            with self.subTest(case=case):
+                h = self.harness()
+                anchor_path = self.root / "webkit-parent.json"
+                try:
+                    with self.bind() as bound:
+                        if case != "missing":
+                            _, anchor = self.write_anchor(h)
+                            if case == "malformed":
+                                anchor_path.write_text("PRIVATE_SENTINEL")
+                            elif case == "mode":
+                                anchor_path.chmod(0o644)
+                            elif case == "pid":
+                                anchor["pid"] += 1
+                                anchor_path.write_text(json.dumps(anchor))
+                        injection = contextlib.nullcontext()
+                        if case == "read":
+                            injection = patch.object(DRIVER.os, "pread", side_effect=OSError(errno.EIO, "PRIVATE_SENTINEL"))
+                        elif case == "clock":
+                            injection = patch.object(DRIVER.time, "time_ns", side_effect=AttributeError("PRIVATE_SENTINEL"))
+                        h.verify = Mock(side_effect=lambda process: bound.verify_process(process, diagnostics=h.diagnostics))
+                        with injection:
+                            result = self.run_case(h)
+                    self.assertEqual((result["status"], result["reason"], result["frames"]),
+                                     ("unavailable", reason, []))
+                    self.assertTrue(result["inferior"]["settled"])
+                    self.assert_failures(result, ("observation", site, category))
+                    self.assertIs(result["failures"], h.diagnostics.records)
+                    self.assertNotIn(str(self.root), json.dumps(result))
+                finally:
+                    anchor_path.unlink(missing_ok=True)
+
+    def test_main_serializes_shared_anchor_failure_without_private_output(self):
+        h = self.harness()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict("sys.modules", {"lldb": h.api}):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                DRIVER.main(h, str(self.request_path))
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+        result = json.loads(self.result_path.read_text())
+        self.assert_result_shape(result)
+        self.assert_failures(result, ("observation", "anchor-open", "OS-missing"))
+        self.assertEqual((result["status"], result["reason"]), ("unavailable", "driver"))
+        self.assertTrue(result["inferior"]["settled"])
+        self.assertEqual((len(h.launch_calls), h.process.kill_count), (1, 1))
+        self.assertNotIn(str(self.root), json.dumps(result))
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ The existing native helper owns LLDB's 75-second lifetime. This file never
 continues a stopped inferior, evaluates expressions, or prints debugger data.
 An observed target exit says nothing about brokered WebKit processes.
 """
+import errno
 import json
 import os
 import stat
@@ -48,6 +49,65 @@ SYMBOLS = {
     "__CFRunLoopRun": "run-loop", "-[NSApplication run]": "app-loop",
 }
 REASONS = {"none", "settings", "request", "identity", "launch", "bounds", "stop", "driver"}
+FAILURE_PHASES = {"observation", "projection", "settlement"}
+FAILURE_SITES = {
+    "driver-body", "projection-body", "settlement-body", "prelaunch",
+    "target-launch", "launch-error", "process-valid", "process-id", "process-info", "process-user",
+    "process-identity", "observation-clock", "observation-state", "observation-event", "observation-wait",
+    "identity-callback", "anchor-open", "anchor-read", "anchor-decode", "anchor-fields", "anchor-clock",
+    "root-held-stat", "root-named-stat", "root-binding", "executable-held-stat", "executable-named-stat", "executable-binding",
+    "private-held-stat", "private-named-stat", "private-binding", "private-read-before", "private-read-bound",
+    "private-read-bytes", "private-read-after", "private-read-stability",
+    "thread-count", "thread-bound", "thread-at", "thread-valid", "thread-stop", "thread-unique",
+    "thread-selected", "thread-selected-valid", "thread-selected-stop", "frame-at", "frame-valid",
+    "frame-module", "frame-module-valid", "frame-module-file", "frame-module-path", "frame-module-realpath",
+    "frame-module-uuid", "frame-symbol", "frame-line-entry", "frame-line-valid", "frame-line-file", "frame-line-path", "frame-line-number",
+    "frame-pc", "frame-header", "frame-pc-module", "frame-pc-valid", "frame-header-valid", "frame-pc-module-valid",
+    "frame-pc-file", "frame-pc-path", "frame-pc-uuid", "frame-pc-address", "frame-header-address",
+    "settle-recover-process", "settle-process-valid", "settle-state", "settle-kill", "settle-kill-result",
+    "settle-clock", "settle-event", "settle-wait", "settle-state-name", "settle-exit-status",
+}
+
+
+def exception_category(error):
+    if isinstance(error, (AttributeError, NotImplementedError)):
+        return "missingAPI"
+    if isinstance(error, TypeError):
+        return "type"
+    if isinstance(error, OSError):
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ESRCH):
+            return "OS-missing"
+        if error.errno in (errno.EACCES, errno.EPERM):
+            return "OS-refusal"
+    return "other"
+
+
+class FailureTrace:
+    """First fixed callsite per phase; cleanup cannot replace the first error."""
+    def __init__(self):
+        self.records = []
+        self.current = {}
+
+    def note(self, phase, error, site=None):
+        if phase not in FAILURE_PHASES:
+            return
+        selected = site or self.current.get(phase) or {
+            "observation": "driver-body", "projection": "projection-body", "settlement": "settlement-body"}[phase]
+        if selected not in FAILURE_SITES or any(item["phase"] == phase for item in self.records):
+            return
+        self.records.append({"phase": phase, "site": selected, "category": exception_category(error)})
+
+    def call(self, phase, site, operation):
+        require(phase in FAILURE_PHASES and site in FAILURE_SITES, "driver")
+        self.current[phase] = site
+        try:
+            return operation()
+        except Exception as error:
+            self.note(phase, error, site)
+            raise
+
+    def guard(self, phase, site, value, reason):
+        self.call(phase, site, lambda: require(value, reason))
 
 
 class Refused(Exception):
@@ -66,7 +126,7 @@ def integer(value, low=0, high=(1 << 63) - 1):
 
 def initial_result():
     return {"schemaVersion": 1, "status": "unavailable", "reason": "none",
-            "launchCount": 0, "firstStop": "none", "frames": [],
+            "launchCount": 0, "firstStop": "none", "frames": [], "failures": [],
             "inferior": {"state": "not-launched", "exitStatus": None,
                          "termination": "none", "settled": True}}
 
@@ -87,61 +147,75 @@ def state_name(api, state):
             api.eStateCrashed: "crashed", api.eStateExited: "exited"}.get(state, "unknown")
 
 
-def image_location(frame, module, path, trusted):
+def image_location(frame, module, path, trusted, *, diagnostics=None):
     """A relative image coordinate, never an absolute address or raw symbol."""
     if not trusted:
         return None, None
+    trace = diagnostics if diagnostics is not None else FailureTrace()
+    def P(site, operation):
+        return trace.call("projection", site, operation)
     try:
-        pc = frame.GetPCAddress()
-        header = module.GetObjectFileHeaderAddress()
-        pc_module = pc.GetModule()
-        selected_uuid = image_uuid(module.GetUUIDString())
-        if not (pc.IsValid() and header.IsValid() and pc_module.IsValid()
-                and file_path(pc_module.GetFileSpec()) == path
-                and image_uuid(pc_module.GetUUIDString()) == selected_uuid):
+        pc = P("frame-pc", lambda: frame.GetPCAddress())
+        header = P("frame-header", lambda: module.GetObjectFileHeaderAddress())
+        pc_module = P("frame-pc-module", lambda: pc.GetModule())
+        selected_uuid = P("frame-module-uuid", lambda: image_uuid(module.GetUUIDString()))
+        if not (P("frame-pc-valid", lambda: pc.IsValid())
+                and P("frame-header-valid", lambda: header.IsValid())
+                and P("frame-pc-module-valid", lambda: pc_module.IsValid())
+                and P("frame-pc-path", lambda: file_path(P("frame-pc-file", lambda: pc_module.GetFileSpec()))) == path
+                and P("frame-pc-uuid", lambda: image_uuid(pc_module.GetUUIDString())) == selected_uuid):
             return None, None
-        address, base = pc.GetFileAddress(), header.GetFileAddress()
+        address = P("frame-pc-address", lambda: pc.GetFileAddress())
+        base = P("frame-header-address", lambda: header.GetFileAddress())
         if not (integer(address) and integer(base) and integer(address - base, 0, 1 << 40)):
             return None, None
         return selected_uuid, address - base
-    except Exception:
+    except Exception as error:
+        trace.note("projection", error)
         return None, None
 
 
-def project_frames(process, api, request):
-    count = process.GetNumThreads()
-    require(integer(count, 1, 256), "bounds")
+def project_frames(process, api, request, *, diagnostics=None):
+    trace = diagnostics if diagnostics is not None else FailureTrace()
+    def C(site, operation):
+        return trace.call("observation", site, operation)
+    count = C("thread-count", lambda: process.GetNumThreads())
+    trace.guard("observation", "thread-bound", integer(count, 1, 256), "bounds")
     selected = None
     for index in range(count):
-        thread = process.GetThreadAtIndex(index)
-        require(thread.IsValid(), "stop")
-        reason = thread.GetStopReason()
+        thread = C("thread-at", lambda: process.GetThreadAtIndex(index))
+        trace.guard("observation", "thread-valid", C("thread-valid", lambda: thread.IsValid()), "stop")
+        reason = C("thread-stop", lambda: thread.GetStopReason())
         if reason in (api.eStopReasonException, api.eStopReasonSignal):
             # More than one faulting thread is not an exact first-stop witness.
-            require(selected is None, "stop")
+            trace.guard("observation", "thread-unique", selected is None, "stop")
             selected = thread
     if selected is None:
-        thread = process.GetSelectedThread()
-        reason = thread.GetStopReason() if thread.IsValid() else None
+        thread = C("thread-selected", lambda: process.GetSelectedThread())
+        reason = (C("thread-selected-stop", lambda: thread.GetStopReason())
+                  if C("thread-selected-valid", lambda: thread.IsValid()) else None)
         return ("breakpoint" if reason == api.eStopReasonBreakpoint else "other"), []
-    kind = "exception" if selected.GetStopReason() == api.eStopReasonException else "signal"
+    kind = "exception" if C("thread-selected-stop", lambda: selected.GetStopReason()) == api.eStopReasonException else "signal"
     frames = []
     source = os.path.join(request["workingDirectory"], "Checks", "PackageApplication", "main.swift")
     for index in range(24):
-        frame = selected.GetFrameAtIndex(index)
-        if not frame.IsValid():
+        frame = C("frame-at", lambda: selected.GetFrameAtIndex(index))
+        if not C("frame-valid", lambda: frame.IsValid()):
             break
-        module = frame.GetModule()
-        path = file_path(module.GetFileSpec()) if module.IsValid() else ""
-        is_check = (path and os.path.realpath(path) == request["canonicalExecutable"] and module.IsValid()
-                    and image_uuid(module.GetUUIDString()) == request["uuid"])
+        module = C("frame-module", lambda: frame.GetModule())
+        path = (C("frame-module-path", lambda: file_path(C("frame-module-file", lambda: module.GetFileSpec())))
+                if C("frame-module-valid", lambda: module.IsValid()) else "")
+        is_check = (path and C("frame-module-realpath", lambda: os.path.realpath(path)) == request["canonicalExecutable"]
+                    and C("frame-module-valid", lambda: module.IsValid())
+                    and C("frame-module-uuid", lambda: image_uuid(module.GetUUIDString())) == request["uuid"])
         image = "check" if is_check else SYSTEM_IMAGES.get(path, "other")
-        selected_uuid, offset = image_location(frame, module, path, image != "other")
-        symbol = SYMBOLS.get(frame.GetFunctionName(), "other")
-        line = frame.GetLineEntry()
+        selected_uuid, offset = image_location(frame, module, path, image != "other", diagnostics=trace)
+        symbol = SYMBOLS.get(C("frame-symbol", lambda: frame.GetFunctionName()), "other")
+        line = C("frame-line-entry", lambda: frame.GetLineEntry())
         source_tag, number = "none", 0
-        if is_check and line.IsValid() and file_path(line.GetFileSpec()) == source:
-            candidate = line.GetLine()
+        if (is_check and C("frame-line-valid", lambda: line.IsValid())
+                and C("frame-line-path", lambda: file_path(C("frame-line-file", lambda: line.GetFileSpec()))) == source):
+            candidate = C("frame-line-number", lambda: line.GetLine())
             if integer(candidate, 1, 1_000_000):
                 source_tag, number = "check", candidate
         frames.append({"index": index, "image": image, "symbol": symbol,
@@ -150,9 +224,16 @@ def project_frames(process, api, request):
     return kind, frames
 
 
-def execute(debugger, api, request, verify_identity, *, monotonic=time.monotonic):
+def execute(debugger, api, request, verify_identity, *, monotonic=time.monotonic, diagnostics=None):
     """Return only closed, source-owned facts; never expose LLDB error text."""
     result = initial_result()
+    trace = diagnostics if diagnostics is not None else FailureTrace()
+    result["failures"] = trace.records
+    trace.current["observation"] = "prelaunch"
+    def C(site, operation):
+        return trace.call("observation", site, operation)
+    def S(site, operation):
+        return trace.call("settlement", site, operation)
     target = process = listener = None
     try:
         environment = request["environment"]
@@ -197,56 +278,63 @@ def execute(debugger, api, request, verify_identity, *, monotonic=time.monotonic
         error = api.SBError()
         result["launchCount"] = 1
         result["inferior"].update(state="unknown", settled=False)
-        process = target.Launch(launch, error)
-        require(error.Success() and process.IsValid(), "launch")
-        require(process.GetProcessID() > 1 and process.GetProcessInfo().GetUserID() == request["uid"], "identity")
-        end = monotonic() + 60
+        process = C("target-launch", lambda: target.Launch(launch, error))
+        trace.guard("observation", "launch-error",
+                    C("launch-error", lambda: error.Success()) and C("process-valid", lambda: process.IsValid()), "launch")
+        trace.guard("observation", "process-identity",
+                    C("process-id", lambda: process.GetProcessID()) > 1
+                    and C("process-user", lambda: C("process-info", lambda: process.GetProcessInfo()).GetUserID()) == request["uid"], "identity")
+        end = C("observation-clock", monotonic) + 60
         for waited in range(61):
-            state = process.GetState()
+            state = C("observation-state", lambda: process.GetState())
             if state == api.eStateExited:
                 result["status"] = "exited"
                 break
             if state in (api.eStateStopped, api.eStateCrashed):
-                verify_identity(process)
-                result["firstStop"], result["frames"] = project_frames(process, api, request)
+                C("identity-callback", lambda: verify_identity(process))
+                result["firstStop"], result["frames"] = C(
+                    "projection-body", lambda: project_frames(process, api, request, diagnostics=trace))
                 result["status"] = "first-stop"
                 break
-            if monotonic() >= end or waited == 60:
+            if C("observation-clock", monotonic) >= end or waited == 60:
                 result["status"] = "timeout"
                 break
-            listener.WaitForEvent(1, api.SBEvent())
+            C("observation-wait", lambda: listener.WaitForEvent(1, C("observation-event", lambda: api.SBEvent())))
         else:
             result["status"] = "timeout"
     except Refused as error:
         result["status"], result["reason"] = "unavailable", error.reason
-    except Exception:
+        trace.note("observation", error)
+    except Exception as error:
         result["status"], result["reason"] = "unavailable", "driver"
+        trace.note("observation", error)
     finally:
         # A failed launch may still have created our target. Recover only this
         # SBTarget's own process, never attach, scan, or signal a saved PID.
         if result["launchCount"]:
             try:
-                if process is None or not process.IsValid():
-                    process = target.GetProcess()
-                require(process.IsValid(), "launch")
-                if process.GetState() != api.eStateExited:
+                if process is None or not S("settle-process-valid", lambda: process.IsValid()):
+                    process = S("settle-recover-process", lambda: target.GetProcess())
+                trace.guard("settlement", "settle-process-valid", S("settle-process-valid", lambda: process.IsValid()), "launch")
+                if S("settle-state", lambda: process.GetState()) != api.eStateExited:
                     result["inferior"]["termination"] = "requested"
-                    killed = process.Kill().Success()
-                    end = monotonic() + 5
+                    killed = S("settle-kill-result", lambda: S("settle-kill", lambda: process.Kill()).Success())
+                    end = S("settle-clock", monotonic) + 5
                     for waited in range(6):
-                        if process.GetState() == api.eStateExited or monotonic() >= end or waited == 5:
+                        if S("settle-state", lambda: process.GetState()) == api.eStateExited or S("settle-clock", monotonic) >= end or waited == 5:
                             break
-                        listener.WaitForEvent(1, api.SBEvent())
+                        S("settle-wait", lambda: listener.WaitForEvent(1, S("settle-event", lambda: api.SBEvent())))
                     result["inferior"]["termination"] = (
-                        "confirmed" if killed and process.GetState() == api.eStateExited else "unconfirmed")
-                state = process.GetState()
-                result["inferior"]["state"] = state_name(api, state)
+                        "confirmed" if killed and S("settle-state", lambda: process.GetState()) == api.eStateExited else "unconfirmed")
+                state = S("settle-state", lambda: process.GetState())
+                result["inferior"]["state"] = S("settle-state-name", lambda: state_name(api, state))
                 result["inferior"]["settled"] = state == api.eStateExited
                 if state == api.eStateExited:
-                    status = process.GetExitStatus()
+                    status = S("settle-exit-status", lambda: process.GetExitStatus())
                     result["inferior"]["exitStatus"] = status if integer(status, -1, 255) else None
-            except Exception:
+            except Exception as error:
                 result["inferior"].update(state="unknown", exitStatus=None, termination="unconfirmed", settled=False)
+                trace.note("settlement", error)
     return result
 
 
@@ -331,47 +419,58 @@ class Bindings:
         self.stack.callback(os.close, fd)
         return fd
 
-    def open_private(self, name, write=False):
+    def open_private(self, name, write=False, *, diagnostics=None):
         fd = self.open_fd(name, (os.O_RDWR if write else os.O_RDONLY) | os.O_NOFOLLOW, dir_fd=self.root)
-        self.private_info(fd, name)
+        self.private_info(fd, name, diagnostics=diagnostics)
         return fd
 
-    def private_info(self, fd, name):
-        held = os.fstat(fd)
-        named = os.stat(name, dir_fd=self.root, follow_symlinks=False)
-        require(identity(held) == identity(named) and stat.S_ISREG(held.st_mode)
-                and held.st_uid == os.getuid() and held.st_nlink == 1
-                and stat.S_IMODE(held.st_mode) == 0o600, "request")
+    def private_info(self, fd, name, *, diagnostics=None):
+        trace = diagnostics if diagnostics is not None else FailureTrace()
+        held = trace.call("observation", "private-held-stat", lambda: os.fstat(fd))
+        named = trace.call("observation", "private-named-stat", lambda: os.stat(name, dir_fd=self.root, follow_symlinks=False))
+        trace.call("observation", "private-binding", lambda: require(
+            identity(held) == identity(named) and stat.S_ISREG(held.st_mode)
+            and held.st_uid == os.getuid() and held.st_nlink == 1
+            and stat.S_IMODE(held.st_mode) == 0o600, "request"))
         return held
 
-    def read(self, fd, name):
-        before = self.private_info(fd, name)
-        require(0 <= before.st_size <= 16_384, "bounds")
-        raw = os.pread(fd, 16_385, 0)
-        after = self.private_info(fd, name)
-        require(len(raw) == before.st_size == after.st_size
-                and before.st_mtime_ns == after.st_mtime_ns, "request")
+    def read(self, fd, name, *, diagnostics=None):
+        trace = diagnostics if diagnostics is not None else FailureTrace()
+        def C(site, operation):
+            return trace.call("observation", site, operation)
+        before = C("private-read-before", lambda: self.private_info(fd, name, diagnostics=trace))
+        C("private-read-bound", lambda: require(0 <= before.st_size <= 16_384, "bounds"))
+        raw = C("private-read-bytes", lambda: os.pread(fd, 16_385, 0))
+        after = C("private-read-after", lambda: self.private_info(fd, name, diagnostics=trace))
+        C("private-read-stability", lambda: require(len(raw) == before.st_size == after.st_size
+                                                  and before.st_mtime_ns == after.st_mtime_ns, "request"))
         return raw
 
-    def verify(self):
-        require(directory_identity(os.fstat(self.root)) == self.root_identity
-                == directory_identity(os.stat(self.directory, follow_symlinks=False)), "identity")
-        require(identity(os.fstat(self.executable)) == self.executable_identity
-                == identity(os.stat("package-application-check", dir_fd=self.root, follow_symlinks=False)), "identity")
+    def verify(self, *, diagnostics=None):
+        trace = diagnostics if diagnostics is not None else FailureTrace()
+        def C(site, operation):
+            return trace.call("observation", site, operation)
+        C("root-binding", lambda: require(directory_identity(C("root-held-stat", lambda: os.fstat(self.root))) == self.root_identity
+            == directory_identity(C("root-named-stat", lambda: os.stat(self.directory, follow_symlinks=False))), "identity"))
+        C("executable-binding", lambda: require(identity(C("executable-held-stat", lambda: os.fstat(self.executable))) == self.executable_identity
+            == identity(C("executable-named-stat", lambda: os.stat("package-application-check", dir_fd=self.root, follow_symlinks=False))), "identity"))
 
-    def verify_process(self, process):
-        self.verify()
-        fd = self.open_private("webkit-parent.json")
-        anchor = decode(self.read(fd, "webkit-parent.json"))
+    def verify_process(self, process, *, diagnostics=None):
+        trace = diagnostics if diagnostics is not None else FailureTrace()
+        def C(site, operation):
+            return trace.call("observation", site, operation)
+        self.verify(diagnostics=trace)
+        fd = C("anchor-open", lambda: self.open_private("webkit-parent.json", diagnostics=trace))
+        anchor = C("anchor-decode", lambda: decode(C("anchor-read", lambda: self.read(fd, "webkit-parent.json", diagnostics=trace))))
         r = self.request
-        require(set(anchor) == {"schemaVersion", "pid", "uid", "startSeconds", "startMicroseconds", "boundaryMicroseconds", "executable", "device", "inode", "uuid"}
-                and anchor["schemaVersion"] == 1 and anchor["pid"] == process.GetProcessID()
-                and anchor["uid"] == r["uid"] == process.GetProcessInfo().GetUserID()
+        C("anchor-fields", lambda: require(set(anchor) == {"schemaVersion", "pid", "uid", "startSeconds", "startMicroseconds", "boundaryMicroseconds", "executable", "device", "inode", "uuid"}
+                and anchor["schemaVersion"] == 1 and anchor["pid"] == C("process-id", lambda: process.GetProcessID())
+                and anchor["uid"] == r["uid"] == C("process-user", lambda: C("process-info", lambda: process.GetProcessInfo()).GetUserID())
                 and anchor["executable"] == r["canonicalExecutable"]
                 and all(anchor[key] == r[key] for key in ("device", "inode", "uuid"))
                 and integer(anchor["startSeconds"], 1) and integer(anchor["startMicroseconds"], 0, 999_999)
                 and integer(anchor["boundaryMicroseconds"], 1)
-                and anchor["startSeconds"] * 1_000_000 + anchor["startMicroseconds"] <= anchor["boundaryMicroseconds"] <= time.time_ns() // 1000, "identity")
+                and anchor["startSeconds"] * 1_000_000 + anchor["startMicroseconds"] <= anchor["boundaryMicroseconds"] <= C("anchor-clock", lambda: time.time_ns()) // 1000, "identity"))
 
     def write_result(self, result):
         self.verify()
@@ -387,7 +486,9 @@ def main(debugger, request_path):
     try:
         import lldb
         with Bindings(request_path) as bound:
-            result = execute(debugger, lldb, bound.request, bound.verify_process)
+            trace = FailureTrace()
+            result = execute(debugger, lldb, bound.request,
+                             lambda process: bound.verify_process(process, diagnostics=trace), diagnostics=trace)
             bound.write_result(result)
     except Exception:
         # A missing/invalid private result is itself a fixed supervisor refusal.
