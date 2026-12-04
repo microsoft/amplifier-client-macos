@@ -67,11 +67,12 @@ continuing. Repair preserves chats, settings and a stopped service; opening
 Amplifier afterward is a separate choice.
 
 **Check for Updates…** in the menu bar menu uses the signed native update feed;
-automatic checks are optional. The planned **Learn More…** offer opens the complete
-installer in your browser. You then open the downloaded package in Apple Installer.
-Its [publication and installed-offer checks](docs/contract-assessment.md#paired-installer-update-discovery-candidate)
-are separate from the package already available above. Until those checks are
-complete, use the direct installer for `0.1.19`.
+automatic checks are optional. When a complete-package offer shows **Learn More…**,
+choose it to open the installer download in your browser, then open the downloaded
+package in Apple Installer. The
+[assessment](docs/contract-assessment.md#paired-installer-update-discovery-candidate)
+records source, feed publication and installed-offer evidence separately.
+The direct installer above is always available.
 
 The local Amplifier service keeps its own update channel and automatic-update
 choices. See the [interaction guide](docs/ux-contract.md#connection-approval-and-updates)
