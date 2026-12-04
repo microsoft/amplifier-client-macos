@@ -167,7 +167,8 @@ final class OnlineContinuationTests: XCTestCase {
         let input = InstalledAppHandoff(local)
         try input.save(to: file)
         let removing = try input.saveRemovalSelection(String(repeating: "b", count: 64), at: file)
-        let operation = HostSetupOperation(id: String(repeating: "c", count: 32), root: local.root)
+        let operationData = try JSONSerialization.data(withJSONObject: ["id": String(repeating: "c", count: 32), "root": local.root])
+        let operation = try JSONDecoder().decode(HostSetupOperation.self, from: operationData)
         let installed = try JSONSerialization.data(withJSONObject: [
             "schemaVersion": 1, "ok": true, "kind": "consumer", "status": "installed",
             "operation": ["id": operation.id, "root": operation.root], "root": local.root, "home": local.home,
