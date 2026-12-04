@@ -77,6 +77,22 @@ import ClientCore
         }
         open(service, newWindow: true)
     }
+    /// Hand off to ordinary Installer before closing any workspace. A proven
+    /// false open restores this same owner and its pages, not a new empty owner.
+    /// No host lifecycle or profile deletion is part of this handoff.
+    public func openSoftwareRemover(using open: () -> Bool) throws -> Bool {
+        guard !removingSoftware, !clearingProfiles else { throw RemovalError.removalInProgress }
+        guard !windows.contains(where: \.hasActiveDownloads) else { throw RemovalError.downloadsInProgress }
+        removingSoftware = true
+        let accepted = open()
+        removingSoftware = false
+        guard accepted else { return false }
+        // A native callback could have delivered an already pending download
+        // while Launch Services ran. Keep the app alive in that case; its live
+        // admission blocks removal, and the accepted open is never replayed.
+        try closeForSoftwareRemoval()
+        return true
+    }
     /// The caller owns confirmation and unsent-draft preservation. This only
     /// closes this app's browser windows; it never stops a host or a download.
     /// Once admitted, no workspace can reopen on this owner, even after an error.

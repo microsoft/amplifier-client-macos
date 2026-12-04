@@ -1188,12 +1188,10 @@ enum Keychain {
             try preserveComposerDraft()
             // No download is cancelled and no host receives stop. The later
             // signed same-user child alone presents optional native cleanup.
-            try workspaces.closeForSoftwareRemoval()
-            quitting = true
-            guard NSWorkspace.shared.open(package) else {
-                quitting = false
-                throw PackageFailure.refused("Apple Installer did not open. Your work and saved data are kept. Open Amplifier again to restore its workspace windows.")
+            guard try workspaces.openSoftwareRemover(using: { NSWorkspace.shared.open(package) }) else {
+                throw PackageFailure.refused("Apple Installer did not open. Your workspace windows and work are unchanged. You can continue using Amplifier.")
             }
+            quitting = true
             exitingForSoftwareRemoval = true
             NSApp.terminate(nil)
         } catch { showLocalError(error) }

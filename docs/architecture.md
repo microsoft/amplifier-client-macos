@@ -152,7 +152,12 @@ unknown files remain. WebKit enumeration includes forgotten named profiles,
 releases retained pages, refuses active downloads and requires empty readback;
 it makes no claim about default, external or former-bundle stores.
 
-The initiating app exits without the ordinary Quit action's host stop. This
+The initiating app keeps its existing workspace windows until Launch Services
+accepts the ordinary Installer open. A known rejected open restores that same
+workspace owner; it neither closes windows nor enters Quit or host stop. An
+accepted open is not replayed if a late download prevents closure. After a
+successful handoff the initiating app exits without the ordinary Quit action's
+host stop. This
 source and its tests still require native CI, signed packaging and actual
 installed removal/OS-consent qualification.
 

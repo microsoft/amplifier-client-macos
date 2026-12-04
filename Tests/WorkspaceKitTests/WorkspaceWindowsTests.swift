@@ -249,6 +249,160 @@ import ClientCore
             XCTAssertEqual(controller.webView.frame.maxY, content.bounds.maxY, accuracy: 0.5)
         }
     }
+    func testRefusedSoftwareRemoverOpenKeepsTheSameActiveAndRetiredPagesUsable() throws {
+        _ = NSApplication.shared
+        let (first, _) = try destination()
+        let (second, _) = try destination()
+        var reads = 0, deletes = 0, opens = 0
+        let manager = WorkspaceWindows(fetchProfileIdentifiers: { reads += 1; return [] },
+                                       removeProfile: { _ in deletes += 1 })
+        manager.update([first, second])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(first)
+        let controller = try XCTUnwrap(owned().first)
+        let window = try XCTUnwrap(controller.window)
+        let retired = try XCTUnwrap(controller.webView.navigationDelegate as? WorkspacePage)
+        controller.select(second)
+        let active = try XCTUnwrap(controller.webView.navigationDelegate as? WorkspacePage)
+        manager.update([second])
+        XCTAssertTrue(retired.retired)
+        active.webView.pageZoom = 1.4
+        active.message("Synthetic retained page state")
+        let retiredStatus = retired.status
+
+        let accepted = try manager.openSoftwareRemover {
+            opens += 1
+            XCTAssertTrue(controller.window === window && controller.webView === active.webView)
+            XCTAssertTrue(active.webView.navigationDelegate === active)
+            manager.open(second, newWindow: true); manager.newWindow()
+            XCTAssertEqual(owned().count, 1, "New windows are fenced only while the opener owns this decision")
+            return false
+        }
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(opens, 1)
+        XCTAssertTrue(controller.window === window && controller.webView === active.webView)
+        XCTAssertFalse(controller.closed)
+        XCTAssertTrue(manager.hasVisibleWindow)
+        XCTAssertTrue(active.owner === controller && retired.owner === controller)
+        XCTAssertTrue(active.webView.navigationDelegate === active && active.webView.uiDelegate === active)
+        XCTAssertTrue(retired.webView.navigationDelegate === retired && retired.webView.uiDelegate === retired)
+        XCTAssertTrue(retired.retired)
+        XCTAssertEqual(retired.status, retiredStatus)
+        XCTAssertFalse(active.retired)
+        XCTAssertEqual(active.status, "Synthetic retained page state")
+        XCTAssertEqual(active.webView.pageZoom, 1.4, accuracy: 0.0001)
+        manager.open(second)
+        XCTAssertEqual(owned().count, 1)
+        XCTAssertTrue(controller.webView === active.webView)
+        manager.newWindow()
+        XCTAssertEqual(owned().count, 2, "The same owner can open normal windows after a false result")
+        XCTAssertEqual(opens, 1, "Restoring usability cannot retry the package open")
+        XCTAssertEqual(reads, 0); XCTAssertEqual(deletes, 0)
+    }
+
+    func testDownloadPreflightRefusesSoftwareRemoverBeforeCallingTheOpener() throws {
+        _ = NSApplication.shared
+        let (service, _) = try destination()
+        var opens = 0
+        let manager = WorkspaceWindows(fetchProfileIdentifiers: { XCTFail("No profile enumeration is authorized"); return [] },
+                                       removeProfile: { _ in XCTFail("No profile removal is authorized") })
+        manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(service)
+        let controller = try XCTUnwrap(owned().first)
+        let window = controller.window
+        let page = try XCTUnwrap(controller.webView.navigationDelegate as? WorkspacePage)
+        page.expectDownload()
+        XCTAssertThrowsError(try manager.openSoftwareRemover { opens += 1; return true }) {
+            XCTAssertEqual($0 as? WorkspaceWindows.RemovalError, .downloadsInProgress)
+        }
+        XCTAssertEqual(opens, 0)
+        XCTAssertTrue(controller.window === window && controller.webView === page.webView)
+        XCTAssertTrue(page.hasActiveDownloads && manager.hasVisibleWindow)
+        XCTAssertFalse(page.retired)
+        manager.newWindow()
+        XCTAssertEqual(owned().count, 2, "A preflight refusal must leave the existing owner usable")
+    }
+
+    func testAcceptedSoftwareRemoverOpenClosesAndFencesWithoutDeletingBrowserProfiles() throws {
+        _ = NSApplication.shared
+        let (service, _) = try destination()
+        var reads = 0, deletes = 0, opens = 0
+        let manager = WorkspaceWindows(fetchProfileIdentifiers: { reads += 1; return [] },
+                                       removeProfile: { _ in deletes += 1 })
+        manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(service)
+        let controller = try XCTUnwrap(owned().first)
+        let page = try XCTUnwrap(controller.webView.navigationDelegate as? WorkspacePage)
+        let window = controller.window
+        XCTAssertTrue(try manager.openSoftwareRemover {
+            opens += 1
+            XCTAssertTrue(controller.window === window && page.owner === controller)
+            XCTAssertTrue(page.webView.navigationDelegate === page)
+            XCTAssertTrue(manager.hasVisibleWindow, "The package open must be accepted before any page closes")
+            return true
+        })
+        XCTAssertEqual(opens, 1)
+        XCTAssertNil(controller.window)
+        XCTAssertTrue(controller.closed && page.retired)
+        XCTAssertNil(page.owner)
+        XCTAssertNil(page.webView.navigationDelegate); XCTAssertNil(page.webView.uiDelegate)
+        XCTAssertNil(page.webView.superview)
+        XCTAssertFalse(manager.hasVisibleWindow)
+        manager.update([service]); manager.open(service); manager.newWindow()
+        XCTAssertFalse(manager.hasVisibleWindow)
+        XCTAssertFalse(owned().contains { $0.window?.isVisible == true })
+        XCTAssertEqual(reads, 0); XCTAssertEqual(deletes, 0, "Opening the remover is not optional profile-cleanup consent")
+    }
+
+    func testDownloadAdmittedDuringAcceptedOpenKeepsWindowsAndDoesNotOpenAgain() throws {
+        _ = NSApplication.shared
+        let (service, _) = try destination()
+        var opens = 0
+        let manager = WorkspaceWindows(fetchProfileIdentifiers: { XCTFail("No profile enumeration is authorized"); return [] },
+                                       removeProfile: { _ in XCTFail("No profile removal is authorized") })
+        manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(service)
+        let controller = try XCTUnwrap(owned().first)
+        let window = controller.window
+        let page = try XCTUnwrap(controller.webView.navigationDelegate as? WorkspacePage)
+        XCTAssertThrowsError(try manager.openSoftwareRemover {
+            opens += 1; page.expectDownload(); return true
+        }) {
+            XCTAssertEqual($0 as? WorkspaceWindows.RemovalError, .downloadsInProgress)
+        }
+        XCTAssertEqual(opens, 1)
+        XCTAssertTrue(controller.window === window && controller.webView === page.webView)
+        XCTAssertTrue(page.owner === controller && page.webView.navigationDelegate === page)
+        XCTAssertTrue(page.hasActiveDownloads && manager.hasVisibleWindow)
+        XCTAssertFalse(page.retired)
+        manager.open(service); manager.newWindow()
+        XCTAssertEqual(owned().count, 2)
+        XCTAssertEqual(opens, 1, "An accepted external open is never repeated after the second download check refuses")
+    }
+
     func testNamedProfileRemovalIncludesForgottenIdentifiersAndChecksAgain() async throws {
         let current = UUID(), forgotten = UUID()
         var reads = 0
