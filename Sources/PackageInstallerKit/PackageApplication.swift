@@ -239,9 +239,14 @@ import CoreFoundation
         alert.window.identifier = NSUserInterfaceItemIdentifier("packageRemovalPlan")
         let paths = NSTextView(frame: NSRect(x: 0, y: 0, width: 460, height: 160))
         paths.isEditable = false; paths.isSelectable = true; paths.font = .systemFont(ofSize: 12)
-        paths.string = "Removes:\n" + plan.softwarePaths.joined(separator: "\n") +
-            "\n\nKeeps:\n" + plan.retainedPaths.joined(separator: "\n") +
-            (plan.canDeleteData ? "\n\nOptional local records:\n" + plan.dataPaths.joined(separator: "\n") : "")
+        var pathSections: [String] = [
+            "Removes:\n" + plan.softwarePaths.joined(separator: "\n"),
+            "Keeps:\n" + plan.retainedPaths.joined(separator: "\n")
+        ]
+        if plan.canDeleteData {
+            pathSections.append("Optional local records:\n" + plan.dataPaths.joined(separator: "\n"))
+        }
+        paths.string = pathSections.joined(separator: "\n\n")
         paths.setAccessibilityLabel("Removal paths")
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 160))
         scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder; scroll.documentView = paths
