@@ -77,6 +77,7 @@ else
     # never waits for a report and must not replace the original check status.
     if ! python3 -I -B - "$tempo_check_dir" 2>/dev/null <<'PY'
 import calendar
+from contextlib import contextmanager
 import datetime
 import errno
 import json
@@ -247,9 +248,32 @@ def io(context, operation, *args, **kwargs):
         raise Unavailable(context + "-" + kind) from None
 
 
+def finish_io(context, operation, *args):
+    pending = sys.exc_info()[0] is not None
+    try:
+        return io(context, operation, *args)
+    except Unavailable:
+        if not pending:
+            raise
+        # A cleanup error cannot replace the first diagnostic refusal.
+        return False
+
+
+@contextmanager
+def managed_io(context, resource):
+    entered = io(context + "-enter", resource.__enter__)
+    try:
+        yield entered
+    except BaseException:
+        if not finish_io(context + "-exit", resource.__exit__, *sys.exc_info()):
+            raise
+    else:
+        io(context + "-exit", resource.__exit__, None, None, None)
+
+
 def read_at(directory, name, limit, mode=None, *, context):
     fd = io(context + "-open", os.open, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    with io(context + "-stream", os.fdopen, fd, "rb") as source:
+    with managed_io(context, io(context + "-stream", os.fdopen, fd, "rb")) as source:
         before = io(context + "-before-stat", os.fstat, source.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise Unavailable(context + "-kind")
@@ -280,7 +304,7 @@ def collect(root):
     directories = []
     def directory(name, parent=None, private=False, *, context):
         fd = io(context + "-open", os.open, name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-        held.append(fd)
+        held.append((fd, context))
         info = io(context + "-stat", os.fstat, fd)
         if info.st_uid != os.getuid():
             raise Unavailable(context + "-owner")
@@ -329,7 +353,7 @@ def collect(root):
         if io("anchor-path-resolve", os.path.realpath, executable) != executable:
             raise Unavailable("anchor-path-canonical")
         executable_fd = io("anchor-executable-open", os.open, "package-application-check", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
-        held.append(executable_fd)
+        held.append((executable_fd, "anchor-executable"))
         executable_info = io("anchor-executable-stat", os.fstat, executable_fd)
         if not stat.S_ISREG(executable_info.st_mode):
             raise Unavailable("anchor-executable-kind")
@@ -350,13 +374,19 @@ def collect(root):
             raise Unavailable("anchor-birth-after-boundary")
         if anchor["boundaryMicroseconds"] > now:
             raise Unavailable("anchor-boundary-after-collection")
-        reports = directory(pwd.getpwuid(os.getuid()).pw_dir, context="home")
+        account = io("home-account", pwd.getpwuid, os.getuid())
+        reports = directory(account.pw_dir, context="home")
         for part, context in (("Library", "library"), ("Logs", "logs"), ("DiagnosticReports", "diagnostic-reports")):
             reports = directory(part, reports, context=context)
         matched = []
         candidates = 0
-        with io("report-scan-open", os.scandir, reports) as entries:
-            for count, entry in enumerate(entries, 1):
+        with managed_io("report-scan", io("report-scan-open", os.scandir, reports)) as entries:
+            count = 0
+            while True:
+                entry = io("report-scan-next", next, entries, None)
+                if entry is None:
+                    break
+                count += 1
                 if count > 256:
                     raise Unavailable("bounds")
                 if not (entry.name.startswith("package-application-check") and entry.name.endswith(".ips")):
@@ -381,8 +411,9 @@ def collect(root):
             raise Unavailable("ambiguous" if matched else "no-match")
         return matched[0]
     finally:
-        for fd in reversed(held):
-            os.close(fd)
+        for fd, context in reversed(held):
+            if finish_io("final-" + context + "-close", os.close, fd) is False:
+                break
 
 
 if __name__ == "__main__":
