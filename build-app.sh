@@ -73,6 +73,265 @@ else
     # An unconfirmed child or removal must retain its executable and evidence.
     trap - EXIT
     echo 'Cold WebKit check failed; owned check files retained.' >&2
+    # Inspect only an already-written, exactly bound crash report. Collection
+    # never waits for a report and must not replace the original check status.
+    if ! python3 -I -B - "$tempo_check_dir" 2>/dev/null <<'PY'
+import calendar
+import datetime
+import json
+import os
+import pwd
+import re
+import stat
+import sys
+import time
+
+
+class Unavailable(Exception):
+    pass
+
+
+def integer(value, low=0, high=(1 << 63) - 1):
+    return type(value) is int and low <= value <= high
+
+
+def image_uuid(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value
+    ):
+        raise Unavailable("invalid-report")
+    return value.upper()
+
+
+def timestamp(value):
+    match = re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))? ?(Z|[+-]\d{4})",
+        value if isinstance(value, str) else "",
+    )
+    if not match:
+        raise Unavailable("invalid-report")
+    date, clock, fraction, zone = match.groups()
+    instant = datetime.datetime.strptime(date + " " + clock, "%Y-%m-%d %H:%M:%S")
+    offset = 0
+    if zone != "Z":
+        hours, minutes = int(zone[1:3]), int(zone[3:5])
+        if hours > 23 or minutes > 59:
+            raise Unavailable("invalid-report")
+        offset = (hours * 3600 + minutes * 60) * (1 if zone[0] == "+" else -1)
+    fraction = fraction or ""
+    micros = (calendar.timegm(instant.timetuple()) - offset) * 1_000_000
+    return micros + int(fraction.ljust(6, "0")), 10 ** (6 - len(fraction))
+
+
+def pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise Unavailable("invalid-report")
+        result[key] = value
+    return result
+
+
+def nonfinite(_):
+    raise Unavailable("invalid-report")
+
+
+DECODER = json.JSONDecoder(object_pairs_hook=pairs, parse_constant=nonfinite)
+SYSTEM_IMAGES = {
+    "/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit": "webkit",
+    "/System/Library/Frameworks/WebKit.framework/WebKit": "webkit",
+    "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore": "javascriptcore",
+    "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore": "javascriptcore",
+    "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation": "corefoundation",
+    "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit": "appkit",
+    "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation": "foundation",
+    "/usr/lib/system/libsystem_kernel.dylib": "kernel",
+    "/usr/lib/system/libsystem_pthread.dylib": "pthread",
+    "/usr/lib/system/libdispatch.dylib": "dispatch",
+    "/usr/lib/libobjc.A.dylib": "objc",
+    "/usr/lib/swift/libswift_Concurrency.dylib": "swift-concurrency",
+    "/usr/lib/swift/libswiftCore.dylib": "swift-core",
+    "/usr/lib/dyld": "dyld",
+}
+SYMBOLS = {
+    "WTF::RunLoop::main()": "main-run-loop",
+    "WTFCrash": "assertion", "WTFCrashWithInfo": "assertion",
+    "abort": "abort", "__pthread_kill": "signal", "pthread_kill": "signal",
+    "_dispatch_call_block_and_release": "dispatch",
+    "_dispatch_client_callout": "dispatch", "_dispatch_main_queue_drain": "dispatch",
+    "_dispatch_main_queue_callback_4CF": "dispatch",
+    "CFRunLoopRun": "run-loop", "CFRunLoopRunSpecific": "run-loop",
+    "__CFRunLoopRun": "run-loop", "-[NSApplication run]": "app-loop",
+}
+
+
+def report(raw, anchor, now, normalize):
+    if len(raw) > 2 * 1024 * 1024:
+        raise Unavailable("bounds")
+    text = raw.decode("utf-8").lstrip()
+    header, end = DECODER.raw_decode(text)
+    remainder = text[end:].lstrip()
+    body, end = DECODER.raw_decode(remainder)
+    if remainder[end:].strip() or not isinstance(header, dict) or not isinstance(body, dict):
+        raise Unavailable("invalid-report")
+    if type(header.get("bug_type")) not in (str, int) or header["bug_type"] not in (309, "309"):
+        return None
+    if not integer(body.get("pid"), 1) or not integer(body.get("userID")):
+        raise Unavailable("invalid-report")
+    if (body["pid"], body["userID"]) != (anchor["pid"], anchor["uid"]):
+        return None
+    path = body.get("procPath")
+    if not isinstance(path, str) or not path.startswith("/") or normalize(path) != anchor["executable"]:
+        return None
+    if image_uuid(header.get("slice_uuid")) != anchor["uuid"]:
+        return None
+    launch, quantum = timestamp(body.get("procLaunch"))
+    birth = anchor["startSeconds"] * 1_000_000 + anchor["startMicroseconds"]
+    capture, _ = timestamp(body.get("captureTime"))
+    if launch != (birth // quantum) * quantum or not anchor["boundaryMicroseconds"] <= capture <= now:
+        return None
+    images, threads = body.get("usedImages"), body.get("threads")
+    if not isinstance(images, list) or len(images) > 4096 or not all(isinstance(item, dict) for item in images):
+        raise Unavailable("invalid-report")
+    main = []
+    for index, item in enumerate(images):
+        path = item.get("path")
+        if isinstance(path, str) and path.startswith("/") and os.path.basename(path) == "package-application-check":
+            if normalize(path) == anchor["executable"]:
+                if image_uuid(item.get("uuid")) != anchor["uuid"]:
+                    return None
+                main.append(index)
+    if len(main) != 1:
+        return None
+    fault = body.get("faultingThread")
+    if not isinstance(threads, list) or len(threads) > 256 or not integer(fault, 0, len(threads) - 1):
+        raise Unavailable("invalid-report")
+    thread = threads[fault]
+    if not isinstance(thread, dict) or not isinstance(thread.get("frames"), list):
+        raise Unavailable("invalid-report")
+    frames = []
+    for frame in thread["frames"][:24]:
+        safe = {"image": "other", "symbol": "other"}
+        if isinstance(frame, dict) and integer(frame.get("imageIndex"), 0, len(images) - 1):
+            index = frame["imageIndex"]
+            item = images[index]
+            category = "fixture" if index == main[0] else SYSTEM_IMAGES.get(item.get("path") if isinstance(item.get("path"), str) else "")
+            if category and integer(item.get("size"), 1, (1 << 31) - 1) and integer(frame.get("imageOffset"), 0, item["size"] - 1):
+                safe.update(image=category, uuid=image_uuid(item.get("uuid")), offset=frame["imageOffset"])
+                symbol = frame.get("symbol")
+                safe["symbol"] = SYMBOLS.get(symbol, "other") if isinstance(symbol, str) else "other"
+        frames.append(safe)
+    exception = body.get("exception")
+    exception = exception if isinstance(exception, dict) else {}
+    kind, signal = exception.get("type"), exception.get("signal")
+    return {"schemaVersion": 1, "status": "matched", "frames": frames,
+            "exception": kind if isinstance(kind, str) and kind in {"EXC_BAD_ACCESS", "EXC_CRASH", "EXC_BAD_INSTRUCTION", "EXC_BREAKPOINT", "EXC_RESOURCE", "EXC_GUARD", "EXC_SOFTWARE"} else "other",
+            "signal": signal if isinstance(signal, str) and signal in {"SIGSEGV", "SIGBUS", "SIGABRT", "SIGILL", "SIGTRAP", "SIGKILL", "SIGFPE"} else "other"}
+
+
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_at(directory, name, limit, mode=None):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as source:
+        before = os.fstat(source.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_nlink != 1
+                or before.st_mode & 0o022 or (mode is not None and stat.S_IMODE(before.st_mode) != mode)):
+            raise Unavailable("identity-unavailable")
+        if not 0 < before.st_size <= limit:
+            raise Unavailable("bounds")
+        raw = source.read(limit + 1)
+        after = os.fstat(source.fileno())
+        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if identity(before) != identity(after) or identity(after) != identity(named) or len(raw) != before.st_size:
+            raise Unavailable("identity-unavailable")
+        return raw
+
+
+def collect(root):
+    held = []
+    directories = []
+    def directory(name, parent=None, private=False):
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        held.append(fd)
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or (private and stat.S_IMODE(info.st_mode) != 0o700) or info.st_mode & 0o022:
+            raise Unavailable("identity-unavailable")
+        directories.append((fd, parent, name, info))
+        return fd
+    try:
+        root_fd = directory(root, private=True)
+        anchor = DECODER.decode(read_at(root_fd, "webkit-parent.json", 8192, 0o600).decode("utf-8"))
+        limits = {"schemaVersion": (1, 1), "pid": (1, (1 << 31) - 1),
+                  "uid": (0, (1 << 32) - 1), "device": (-(1 << 31), (1 << 31) - 1),
+                  "inode": (1, (1 << 64) - 1), "startSeconds": (1, (1 << 63) - 1),
+                  "startMicroseconds": (0, 999_999), "boundaryMicroseconds": (1, (1 << 63) - 1)}
+        keys = set(limits) | {"executable", "uuid"}
+        if (not isinstance(anchor, dict) or set(anchor) != keys
+                or not all(integer(anchor[key], *bounds) for key, bounds in limits.items())
+                or anchor["uid"] != os.getuid() or image_uuid(anchor["uuid"]) != anchor["uuid"]):
+            raise Unavailable("anchor-unavailable")
+        executable = anchor["executable"]
+        if (not isinstance(executable, str) or not executable.startswith("/") or len(executable) > 4096
+                or os.path.basename(executable) != "package-application-check" or os.path.realpath(executable) != executable):
+            raise Unavailable("anchor-unavailable")
+        executable_fd = os.open("package-application-check", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+        held.append(executable_fd)
+        executable_info = os.fstat(executable_fd)
+        if (not stat.S_ISREG(executable_info.st_mode) or executable_info.st_uid != os.getuid()
+                or executable_info.st_nlink != 1 or executable_info.st_mode & 0o022
+                or (executable_info.st_dev, executable_info.st_ino) != (anchor["device"], anchor["inode"])
+                or identity(os.stat(executable, follow_symlinks=False)) != identity(executable_info)
+                or identity(os.stat(os.path.dirname(executable), follow_symlinks=False)) != identity(os.fstat(root_fd))):
+            raise Unavailable("anchor-unavailable")
+        now = time.time_ns() // 1000
+        if not anchor["startSeconds"] * 1_000_000 + anchor["startMicroseconds"] <= anchor["boundaryMicroseconds"] <= now:
+            raise Unavailable("anchor-unavailable")
+        reports = directory(pwd.getpwuid(os.getuid()).pw_dir)
+        for part in ("Library", "Logs", "DiagnosticReports"):
+            reports = directory(part, reports)
+        matched = []
+        candidates = 0
+        with os.scandir(reports) as entries:
+            for count, entry in enumerate(entries, 1):
+                if count > 256:
+                    raise Unavailable("bounds")
+                if not (entry.name.startswith("package-application-check") and entry.name.endswith(".ips")):
+                    continue
+                candidates += 1
+                if candidates > 8:
+                    raise Unavailable("bounds")
+                result = report(read_at(reports, entry.name, 2 * 1024 * 1024), anchor, now, os.path.realpath)
+                if result is not None:
+                    matched.append(result)
+        for fd, parent, name, before in directories:
+            if identity(before) != identity(os.fstat(fd)) or identity(before) != identity(os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                raise Unavailable("identity-unavailable")
+        if identity(executable_info) != identity(os.fstat(executable_fd)) or identity(executable_info) != identity(os.stat(executable, follow_symlinks=False)):
+            raise Unavailable("identity-unavailable")
+        if len(matched) != 1:
+            raise Unavailable("ambiguous" if matched else "no-match")
+        return matched[0]
+    finally:
+        for fd in reversed(held):
+            os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        result = collect(sys.argv[1])
+    except Unavailable as error:
+        result = {"schemaVersion": 1, "status": "unavailable", "reason": error.args[0]}
+    except Exception:
+        result = {"schemaVersion": 1, "status": "unavailable", "reason": "collector-error"}
+    print("WEBKIT_CRASH_DIAGNOSTIC: " + json.dumps(result, separators=(",", ":")))
+PY
+    then
+        echo 'WEBKIT_CRASH_DIAGNOSTIC: {"schemaVersion":1,"status":"unavailable","reason":"collector-error"}' || :
+    fi
     exit "$tempo_check_status"
 fi
 # Test keyboard routing without reading or changing the system clipboard.

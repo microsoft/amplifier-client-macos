@@ -2,6 +2,8 @@ import AppKit
 import Darwin
 import WebKit
 import ClientCore
+import HostProcess
+import MachO
 @testable import WorkspaceKit
 
 private enum ProgressCheckFailure: Error { case expected, stalled }
@@ -233,6 +235,65 @@ private final class InvocationCount: @unchecked Sendable {
         service.hostIdentity = "synthetic-host"
         let target = try WorkspaceDestination(service: service)
         let owned = Set([WorkspaceWindow.profileIdentifier(target), UUID()])
+        // Diagnostic ownership only. Failure to retain this record cannot
+        // change the original cold API call or authorize another attempt.
+        do {
+            var processPath = [CChar](repeating: 0, count: 4096)
+            var process = amplifier_software_use()
+            let capacity = UInt32(processPath.count)
+            guard amplifier_process_identity(getpid(), &processPath, capacity, &process) == 0,
+                  process.pid == getpid(), process.uid == account.uid,
+                  process.start_seconds > 0, process.start_microseconds < 1_000_000,
+                  URL(fileURLWithPath: String(cString: processPath)).resolvingSymlinksInPath() == executable,
+                  let header = _dyld_get_image_header(0), let imageName = _dyld_get_image_name(0),
+                  URL(fileURLWithPath: String(cString: imageName)).resolvingSymlinksInPath() == executable,
+                  header.pointee.magic == UInt32(MH_MAGIC_64), header.pointee.filetype == UInt32(MH_EXECUTE),
+                  (1...256).contains(header.pointee.ncmds),
+                  (8...1_048_576).contains(header.pointee.sizeofcmds) else {
+                throw refused("The diagnostic process identity is unavailable")
+            }
+            let commands = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+            let commandBytes = Int(header.pointee.sizeofcmds)
+            var offset = 0, imageUUID: UUID?
+            for _ in 0..<header.pointee.ncmds {
+                guard commandBytes - offset >= MemoryLayout<load_command>.size else {
+                    throw refused("The diagnostic image commands are incomplete")
+                }
+                let pointer = commands.advanced(by: offset)
+                let command = pointer.loadUnaligned(as: load_command.self)
+                let size = Int(command.cmdsize)
+                guard size >= MemoryLayout<load_command>.size, size <= commandBytes - offset, size % 4 == 0 else {
+                    throw refused("The diagnostic image command exceeds its bound")
+                }
+                if command.cmd == UInt32(LC_UUID) {
+                    guard imageUUID == nil, size == MemoryLayout<uuid_command>.size else {
+                        throw refused("The diagnostic image identity is ambiguous")
+                    }
+                    imageUUID = UUID(uuid: pointer.loadUnaligned(as: uuid_command.self).uuid)
+                }
+                offset += size
+            }
+            let boundary = Date().timeIntervalSince1970 * 1_000_000
+            guard offset == commandBytes, let imageUUID, boundary.isFinite,
+                  boundary > 0, boundary < Double(Int64.max) else {
+                throw refused("The diagnostic image identity is unavailable")
+            }
+            let held = try executableInfo()
+            let diagnosticRoot = try directory(executable.deletingLastPathComponent())
+            defer { close(diagnosticRoot) }
+            let output = try file("webkit-parent.json", root: diagnosticRoot, create: true)
+            defer { close(output) }
+            let record: [String: Any] = ["schemaVersion": 1, "pid": process.pid, "uid": process.uid,
+                "startSeconds": process.start_seconds, "startMicroseconds": process.start_microseconds,
+                "boundaryMicroseconds": Int64(boundary), "executable": executable.path,
+                "device": Int64(held.st_dev), "inode": UInt64(held.st_ino), "uuid": imageUUID.uuidString]
+            try write(JSONSerialization.data(withJSONObject: record, options: .sortedKeys),
+                      fd: output, name: "webkit-parent.json", root: diagnosticRoot)
+            _ = try executableInfo()
+            FileHandle.standardError.write(Data("WEBKIT_CRASH_OWNER status=ready\n".utf8))
+        } catch {
+            FileHandle.standardError.write(Data("WEBKIT_CRASH_OWNER status=unavailable\n".utf8))
+        }
         checkpoint("initial-inventory", parent: true)
         let preexisting = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
         guard owned.count == 2, owned.isDisjoint(with: preexisting) else {
