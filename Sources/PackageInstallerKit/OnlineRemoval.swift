@@ -161,20 +161,35 @@ extension OnlineBootstrap {
     }
 
     /// Existing online operation transport, separate from removal-only mode.
-    /// Start requires the already persisted admission for an explicit Open.
+    /// An explicit Open admits Start only after all transport preparation.
     public static func continueInstallation(resources: URL, handoff: InstalledAppHandoff,
         account: IntendedAccount, action: HostSetupOperation.Action) throws -> HostSetupResult {
-        let requestData = try handoff.reinstallRequest(action)
-        guard try PackageAccount.current() == account, try InstalledAppHandoff.pending() == handoff,
-              let operation = handoff.reinstalledBy else { throw BootstrapFrame.invalid }
+        try continueInstallation(handoff: handoff, action: action, at: InstalledAppHandoff.file,
+            checkAccount: { guard try PackageAccount.current() == account else { throw BootstrapFrame.invalid } },
+            prepareInterpreter: { stage in try preparedInterpreter(resources: resources, stage: stage, account: account) })
+    }
+
+    static func continueInstallation(handoff: InstalledAppHandoff, action: HostSetupOperation.Action,
+        at handoffFile: URL, checkAccount: () throws -> Void,
+        prepareInterpreter: (URL) throws -> (URL, URL)) throws -> HostSetupResult {
+        try checkAccount()
+        guard try InstalledAppHandoff.pending(at: handoffFile) == handoff,
+              handoff.removalPlanIdentity == nil, let operation = handoff.reinstalledBy else { throw BootstrapFrame.invalid }
+        let requestData: Data
+        if action == .start {
+            guard handoff.reinstallStart == .pending else { throw BootstrapFrame.invalid }
+            // Encoding a private request does not issue it. Only the callback
+            // immediately before the child launch may admit this exact Start.
+            requestData = try operation.request(.start)
+        } else { requestData = try handoff.reinstallRequest(action) }
         let stage = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-Continue-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false,
                                                attributes: [.posixPermissions: 0o700])
         var settled = false
         defer { if settled { try? FileManager.default.removeItem(at: stage) } }
-        let (interpreter, bootstrap) = try preparedInterpreter(resources: resources, stage: stage, account: account)
-        guard try InstalledAppHandoff.pending() == handoff else { throw BootstrapFrame.invalid }
+        let (interpreter, bootstrap) = try prepareInterpreter(stage)
+        guard try InstalledAppHandoff.pending(at: handoffFile) == handoff else { throw BootstrapFrame.invalid }
         let request = stage.appendingPathComponent("continuation-request.json")
         let descriptor = open(request.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw BootstrapFrame.invalid }
@@ -182,17 +197,22 @@ extension OnlineBootstrap {
         defer { try? output.close() }
         try output.write(contentsOf: requestData); try output.synchronize()
         let file = stage.appendingPathComponent("continuation-result.json")
-        guard try PackageAccount.current() == account else { throw BootstrapFrame.invalid }
+        var current = handoff
         let (frame, status) = try PackageProcess.exchange(interpreter.path,
             ["-B", "-I", bootstrap.path, "--operation-request", request.path, "--json", "--result-file", file.path],
-            log: stage.appendingPathComponent("continuation.log"), timeout: 1800) { _, input, deadline, _ in
+            log: stage.appendingPathComponent("continuation.log"), timeout: 1800, beforeLaunch: {
+                try checkAccount()
+                guard try InstalledAppHandoff.pending(at: handoffFile) == handoff else { throw BootstrapFrame.invalid }
+                if action == .start { current = try handoff.admitReinstallStart(at: handoffFile) }
+            }) { _, input, deadline, _ in
                 try PackageProcess.readLine(input, deadline: deadline)
             }
         let data = try PackageProcess.readOwned(file, limit: 1_048_576)
         _ = try confirmedResult(frame: frame, file: data, status: status)
-        guard try PackageAccount.current() == account else { throw BootstrapFrame.invalid }
+        try checkAccount()
         let result = try HostSetupResult(data: data, destination: URL(fileURLWithPath: operation.root))
         guard result.operation == operation else { throw BootstrapFrame.invalid }
+        if result.ready { try current.completeReinstallStart(result, at: handoffFile) }
         settled = result.ok && ["installed", "ready"].contains(result.status)
         return result
     }

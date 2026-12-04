@@ -139,4 +139,125 @@ final class OnlineRemovalTests: XCTestCase {
             retain: { _ in throw Refused.expected }))
     }
 }
+
+final class OnlineContinuationTests: XCTestCase {
+    private struct Fixture {
+        let root, handoffFile, child, response: URL
+        let pending: InstalledAppHandoff
+        var marker: URL { URL(fileURLWithPath: response.path + ".started") }
+        var childHandoff: URL { URL(fileURLWithPath: response.path + ".handoff") }
+    }
+    private func result(_ fixture: Fixture, ready: Bool) throws -> Data {
+        let local = fixture.pending.installation
+        let operation = try XCTUnwrap(fixture.pending.reinstalledBy)
+        return try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1, "ok": true, "kind": "consumer", "status": ready ? "ready" : "installed",
+            "operation": ["id": operation.id, "root": operation.root], "root": local.root, "home": local.home,
+            "launcher": local.launcher.path, "canActivate": false,
+            "network": ["origin": local.origin, "caFingerprint": Array(repeating: "AA", count: 32).joined(separator: ":")],
+            "service": ["requested": ready, "registered": ready, "ready": ready]
+        ]) + Data([10])
+    }
+    private func fixture() throws -> Fixture {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-continuation-test-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("installed-computer.json")
+        let local = try ManagedLocalInstallation(root: removalRoot, home: removalHome, origin: "https://localhost:8941")
+        let input = InstalledAppHandoff(local)
+        try input.save(to: file)
+        let removing = try input.saveRemovalSelection(String(repeating: "b", count: 64), at: file)
+        let operation = HostSetupOperation(id: String(repeating: "c", count: 32), root: local.root)
+        let installed = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1, "ok": true, "kind": "consumer", "status": "installed",
+            "operation": ["id": operation.id, "root": operation.root], "root": local.root, "home": local.home,
+            "launcher": local.launcher.path, "canActivate": false,
+            "network": ["origin": local.origin, "caFingerprint": Array(repeating: "AA", count: 32).joined(separator: ":")],
+            "service": ["requested": false, "registered": false, "ready": false]
+        ])
+        try removing.retireRemoval(after: operation,
+            completed: HostSetupResult(data: installed, destination: URL(fileURLWithPath: local.root)), at: file)
+        let value = Fixture(root: root, handoffFile: file, child: root.appendingPathComponent("child"),
+            response: root.appendingPathComponent("response.json"), pending: try XCTUnwrap(InstalledAppHandoff.pending(at: file)))
+        // The real child records the durable state before it reads the request.
+        // Only synthetic files in this test's private folder are involved.
+        let script = """
+        #!/bin/sh
+        set -eu
+        umask 077
+        printf 'started\\n' >> "$3.started"
+        /bin/cat "$(/usr/bin/dirname "$3")/installed-computer.json" > "$3.handoff"
+        /bin/cat "$5" > "$3.request"
+        if [ -f "$3.lose-reply" ]; then exit 0; fi
+        /bin/cat "$3" > "$8"
+        /bin/cat "$3"
+        """
+        try Data(script.utf8).write(to: value.child)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: value.child.path)
+        try result(value, ready: true).write(to: value.response)
+        return value
+    }
+    private func run(_ fixture: Fixture, handoff: InstalledAppHandoff? = nil, action: HostSetupOperation.Action = .start,
+        check: () throws -> Void = {}, prepare: (URL) throws -> Void = { _ in }, missingExecutable: Bool = false) throws -> HostSetupResult {
+        try OnlineBootstrap.continueInstallation(handoff: handoff ?? fixture.pending, action: action, at: fixture.handoffFile,
+            checkAccount: check, prepareInterpreter: { stage in
+                self.addTeardownBlock { try? FileManager.default.removeItem(at: stage) }
+                try prepare(stage)
+                return (missingExecutable ? fixture.root.appendingPathComponent("absent-child") : fixture.child, fixture.response)
+            })
+    }
+    func testInterpreterRequestAndLogPreparationFailuresKeepPendingWithoutChild() throws {
+        enum Refused: Error { case preparation }
+        for failure in ["interpreter", "continuation-request.json", "continuation.log"] {
+            let value = try fixture()
+            XCTAssertThrowsError(try run(value, prepare: { stage in
+                if failure == "interpreter" { throw Refused.preparation }
+                try Data().write(to: stage.appendingPathComponent(failure))
+            }))
+            XCTAssertEqual(try InstalledAppHandoff.pending(at: value.handoffFile), value.pending)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: value.marker.path))
+        }
+    }
+    func testFinalAccountCheckRefusesBeforeAdmissionAndChild() throws {
+        enum Refused: Error { case account }
+        let value = try fixture(); var checks = 0
+        XCTAssertThrowsError(try run(value, check: { checks += 1; if checks == 2 { throw Refused.account } }))
+        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: value.handoffFile), value.pending)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: value.marker.path))
+    }
+    func testActualChildSeesAdmissionBeforeStartAndExactReadyCompletes() throws {
+        let value = try fixture()
+        XCTAssertTrue(try run(value).ready)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: value.childHandoff)?.reinstallStart, .submitted)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: value.handoffFile)?.reinstallStart, .completed)
+        let request = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: value.response.path + ".request"))) as? [String: Any]
+        XCTAssertEqual(request?["action"] as? String, "start")
+        XCTAssertEqual(try String(contentsOf: value.marker), "started\n")
+    }
+    func testLostReplyRetainsAdmissionAndReopenOnlyObserves() throws {
+        let value = try fixture(), lost = URL(fileURLWithPath: value.response.path + ".lose-reply")
+        try Data().write(to: lost)
+        XCTAssertThrowsError(try run(value))
+        let admitted = try XCTUnwrap(InstalledAppHandoff.pending(at: value.handoffFile))
+        XCTAssertEqual(admitted.reinstallStart, .submitted)
+        XCTAssertThrowsError(try run(value, handoff: admitted, prepare: { _ in XCTFail("Submitted Start cannot prepare another child") }))
+        XCTAssertEqual(try String(contentsOf: value.marker), "started\n")
+        try FileManager.default.removeItem(at: lost)
+        try result(value, ready: false).write(to: value.response)
+        XCTAssertFalse(try run(value, handoff: admitted, action: .observe).ready)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: value.handoffFile), admitted)
+        let request = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: value.response.path + ".request"))) as? [String: Any]
+        XCTAssertEqual(request?["action"] as? String, "observe")
+        try result(value, ready: true).write(to: value.response)
+        XCTAssertTrue(try run(value, handoff: admitted, action: .observe).ready)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: value.handoffFile)?.reinstallStart, .completed)
+    }
+    func testLaunchErrorConservativelyKeepsSubmitted() throws {
+        let value = try fixture()
+        XCTAssertThrowsError(try run(value, missingExecutable: true))
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: value.handoffFile)?.reinstallStart, .submitted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: value.marker.path))
+    }
+}
 #endif

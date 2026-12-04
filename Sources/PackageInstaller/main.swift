@@ -72,22 +72,20 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
     } else { alert("Amplifier is installed", report.message) }
 }
 
-/// Called only after an explicit Open. The handoff records Start admission
-/// before transport; an uncertain prior request can only be observed.
+/// Called only after an explicit Open. The transport records Start admission
+/// immediately before launch; an uncertain prior request can only be observed.
 @MainActor private func openInstalledApplication(account: IntendedAccount, resources: URL) throws {
     if let pending = try InstalledAppHandoff.pending(), pending.reinstalledBy != nil,
        pending.reinstallStart != .completed {
-        let admitted = pending.reinstallStart == .pending ? try pending.admitReinstallStart() : pending
         let action: HostSetupOperation.Action = pending.reinstallStart == .pending ? .start : .observe
         let result = try PackageApplication.perform {
-            try OnlineBootstrap.continueInstallation(resources: resources, handoff: admitted, account: account, action: action)
+            try OnlineBootstrap.continueInstallation(resources: resources, handoff: pending, account: account, action: action)
         }
         guard result.ready else {
             alert("Amplifier has not confirmed its start",
                   result.message ?? "The original request is kept. Open Amplifier again to check it; Start will not be repeated.")
             return
         }
-        try admitted.completeReinstallStart(result)
     }
     guard try PackageAccount.current() == account,
           NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Amplifier.app")) else {
@@ -104,8 +102,7 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
     let result = try PackageApplication.perform {
         try OnlineBootstrap.continueInstallation(resources: resources, handoff: pending, account: account, action: .observe)
     }
-    if result.ready { try pending.completeReinstallStart(result) }
-    else if pending.reinstallStart != .pending || result.status != "installed" || !result.ok {
+    if !result.ready && (pending.reinstallStart != .pending || result.status != "installed" || !result.ok) {
         alert("Amplifier has not confirmed its start",
               result.message ?? "The original request is kept. Start will not be repeated automatically.")
         return
