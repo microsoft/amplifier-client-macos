@@ -81,5 +81,95 @@ final class InstalledAppHandoffTests: XCTestCase {
         XCTAssertThrowsError(try registry.adoptInstalled(ManagedLocalInstallation(root: input.installation.root,
             home: "/example/data", origin: "https://localhost:8942")))
     }
+    func testRemovalSelectionPersistsForPassiveReopenAndCannotBeRetargetedOrConsumedByRegistration() throws {
+        let (file, input) = try input()
+        let identity = String(repeating: "b", count: 64)
+        let pending = try input.saveRemovalSelection(identity, at: file)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: file), pending)
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: pending.removalRequest()) as? [String: Any])
+        XCTAssertEqual(Set(request.keys), ["schemaVersion", "action", "root", "plan"])
+        XCTAssertEqual(request["action"] as? String, "remove-observe")
+        XCTAssertEqual(request["root"] as? String, input.installation.root)
+        XCTAssertEqual((request["plan"] as? [String: Any])?["identity"] as? String, identity)
+        try pending.removeAfterRegistration(at: file)
+        try input.save(to: file)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: file), pending)
+        XCTAssertEqual(try input.saveRemovalSelection(identity, at: file), pending)
+        XCTAssertThrowsError(try input.saveRemovalSelection(String(repeating: "c", count: 64), at: file))
+        XCTAssertThrowsError(try input.saveRemovalSelection("bad", at: file))
+        let other = InstalledAppHandoff(try ManagedLocalInstallation(root: "/another/root", home: input.installation.home,
+                                                                   origin: input.installation.origin))
+        XCTAssertThrowsError(try other.saveRemovalSelection(identity, at: file))
+    }
+    func testRemovalPreservesComputerSetupChoiceWithoutGrantingConnectOrFreshChoiceReplacement() throws {
+        let (file, input) = try input()
+        let setup = InstalledComputerSetup(operation: HostSetupOperation(id: String(repeating: "a", count: 32),
+            root: input.installation.root), enabled: true)
+        let original = try InstalledAppHandoff(input.installation, computerSetup: setup)
+        try original.save(to: file)
+        let pending = try input.saveRemovalSelection(String(repeating: "b", count: 64), at: file)
+        XCTAssertEqual(pending.computerSetup, original.computerSetup)
+        XCTAssertThrowsError(try original.admitComputerSetup(at: file))
+        XCTAssertThrowsError(try pending.admitComputerSetup(at: file))
+        XCTAssertThrowsError(try original.saveFreshChoice(at: file))
+        try pending.removeAfterRegistration(at: file)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: file), pending)
+    }
+    func testCompletedReplacementRetiresRemovalAndExplicitStartAdmissionNeverReplays() throws {
+        let (file, input) = try input()
+        let oldOperation = HostSetupOperation(id: String(repeating: "a", count: 32), root: input.installation.root)
+        let original = try InstalledAppHandoff(input.installation,
+            computerSetup: InstalledComputerSetup(operation: oldOperation, enabled: true))
+        try original.save(to: file)
+        let pending = try original.saveRemovalSelection(String(repeating: "b", count: 64), at: file)
+        let newOperation = HostSetupOperation(id: String(repeating: "c", count: 32), root: input.installation.root)
+        func evidence(_ changes: [String: Any] = [:]) throws -> HostSetupResult {
+            let local = input.installation
+            let value: [String: Any] = ["schemaVersion": 1, "ok": true, "kind": "consumer", "status": "installed",
+                "operation": ["id": newOperation.id, "root": newOperation.root], "root": local.root, "home": local.home,
+                "launcher": local.root + "/bin/amplifier-unified", "canActivate": false,
+                "network": ["origin": local.origin, "caFingerprint": Array(repeating: "AA", count: 32).joined(separator: ":")],
+                "service": ["requested": false, "registered": false, "ready": false]]
+            let bytes = try JSONSerialization.data(withJSONObject: value.merging(changes) { _, new in new })
+            return try HostSetupResult(data: bytes, destination: URL(fileURLWithPath: local.root))
+        }
+        let good = try evidence()
+        XCTAssertThrowsError(try pending.retireRemoval(after: oldOperation, completed: good, at: file))
+        let unknown = try evidence(["status": "unknown"])
+        XCTAssertThrowsError(try pending.retireRemoval(after: newOperation, completed: unknown, at: file))
+        let changed = try evidence(["home": "/another/home"])
+        XCTAssertThrowsError(try pending.retireRemoval(after: newOperation, completed: changed, at: file))
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: file), pending)
+        try pending.retireRemoval(after: newOperation, completed: good, at: file)
+        let reinstalled = try XCTUnwrap(InstalledAppHandoff.pending(at: file))
+        XCTAssertNil(reinstalled.removalPlanIdentity); XCTAssertEqual(reinstalled.reinstalledBy, newOperation)
+        XCTAssertEqual(reinstalled.reinstallStart, .pending)
+        XCTAssertEqual(reinstalled.computerSetup, original.computerSetup)
+        XCTAssertFalse(reinstalled.canContinueComputerSetup)
+        XCTAssertThrowsError(try reinstalled.admitComputerSetup(at: file))
+        XCTAssertThrowsError(try reinstalled.reinstallRequest(.start), "Start must be admitted before any transport")
+        try reinstalled.removeAfterRegistration(at: file)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: file), reinstalled,
+                       "A replacement install never discards an uncertain earlier computer request")
+        let admitted = try reinstalled.admitReinstallStart(at: file)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: file), admitted)
+        XCTAssertEqual(admitted.reinstallStart, .submitted)
+        XCTAssertThrowsError(try reinstalled.admitReinstallStart(at: file))
+        XCTAssertThrowsError(try admitted.admitReinstallStart(at: file))
+        XCTAssertEqual(try admitted.reinstallRequest(.start), try newOperation.request(.start))
+        XCTAssertEqual(try admitted.reinstallRequest(.observe), try newOperation.request(.observe))
+        XCTAssertThrowsError(try admitted.reinstallRequest(.activate))
+        XCTAssertThrowsError(try admitted.completeReinstallStart(unknown, at: file))
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: file), admitted)
+        let ready = try evidence(["status": "ready", "service": ["requested": true, "registered": true, "ready": true]])
+        try admitted.completeReinstallStart(ready, at: file)
+        let completed = try XCTUnwrap(InstalledAppHandoff.pending(at: file))
+        XCTAssertEqual(completed.reinstallStart, .completed)
+        XCTAssertEqual(completed.computerSetup, original.computerSetup)
+        XCTAssertFalse(completed.canContinueComputerSetup)
+        XCTAssertThrowsError(try completed.admitReinstallStart(at: file))
+        try completed.removeAfterRegistration(at: file)
+        XCTAssertEqual(try InstalledAppHandoff.pending(at: file), completed)
+    }
 }
 #endif

@@ -36,6 +36,18 @@ public struct WorkspaceDestination: Equatable {
             && candidate.host?.lowercased() == origin.host?.lowercased() && port(candidate) == port(origin)
     }
     public func chat(_ id: String) -> URL { try! Endpoint(address).chatURL(id) }
+    /// Navigation to the host's signed-in Reset surface, never a maintenance
+    /// action or permission conveyed by the native connection.
+    public static func resetURL(for service: RegisteredService) throws -> URL {
+        guard let local = service.managedLocal, local.origin == service.address else {
+            throw CompanionError.changedService
+        }
+        let destination = try WorkspaceDestination(service: service)
+        var url = URLComponents(url: destination.url, resolvingAgainstBaseURL: false)!
+        url.path = "/"
+        url.queryItems = [URLQueryItem(name: "settings", value: "reset")]
+        return url.url!
+    }
 }
 
 public enum WorkspaceNavigation {

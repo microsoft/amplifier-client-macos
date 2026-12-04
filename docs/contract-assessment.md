@@ -1,5 +1,42 @@
 # Mac contract assessment and work derived from gaps
 
+## Recovery and fresh computer-choice candidate (2026-12-04)
+
+LC7 requires distinct Repair, Reset and removal choices. Reset navigation is
+local-selection-bound and opens the canonical signed-in host page, preserving
+existing workspace drafts and all native credentials. It does not issue Reset
+through Tempo or claim that local OS credentials or grants have been cleared.
+Focused cases cover exact origins, local/remote/paused targets, unreadable
+registrations and keeping the original WebKit page and draft intact.
+
+The final installer checkbox previously lived outside the native presentation
+checks. Moving that alert into `PackageApplication` exposes its actual controls
+to the existing AppKit check. It also closes an interruption gap: an aborted
+modal no longer saves the default checked value as consent. The check covers
+Open, Done, checked, declined, non-offered and interrupted results, with no
+permission or service effects. Existing durable Connect/Observe tests retain
+authority for admission and lost replies. Actual native execution, signed
+installation and real OS permission acceptance remain pending for this source.
+
+Per-user removal now presents the canonical owner's paths, with Cancel as the
+default and data retained. Optional deletion names only the local app database
+and session settings and requires a second confirmation. Plan, token, root,
+home, account, private saved selection, returned result file and exited child
+must agree. Native retains the common owner's operation and reports unknown
+without another removal. Focused source cases include the actual AppKit alerts,
+lost result, changed identity, interrupted confirmation, field/exit disagreement
+and pending Computer Setup preservation. They need native execution; no installed
+removal or reinstall acceptance is claimed here.
+
+LC7's full application-removal outcome is not complete. The host's `removed`
+result explicitly keeps the native app/system package. The existing machine
+trust receipt records an owned certificate insertion, not every account's later
+reuse; `SMAppService.mainApp` describes only the invoking app/account. Ordinary
+Apple Installer authorization does not establish exclusive use. A later
+machine-wide owner decision must establish other-account dependencies before
+the existing signed package and exact-certificate owners remove shared assets.
+Until then, this source labels its narrower host scope throughout.
+
 ## Paired-installer update discovery candidate
 
 MR4/MR6 require the native update offer to preserve the app's installed helper

@@ -53,39 +53,65 @@ private let trustDirectory = URL(fileURLWithPath: "/Library/Application Support/
         return report
     }
     if report.canOpen {
-        let finish = NSAlert(); finish.messageText = report.ready ? "Amplifier is ready" : "Amplifier is installed"
-        finish.informativeText = report.ready
-            ? "Amplifier is in Applications. Closing a window keeps work running; Quit stops this Mac’s service after confirmation."
-            : "Open Amplifier to start this Mac’s service. Choose Done to leave it stopped."
-        finish.addButton(withTitle: "Open Amplifier"); finish.addButton(withTitle: "Done")
         let prior = try InstalledAppHandoff.pending()
         let offerComputer = report.canOfferComputerSetup && (prior == nil || prior?.installation == report.installation) &&
             prior?.computerSetup == nil
-        let computerChoice = NSButton(checkboxWithTitle: "Use this Mac’s browser and apps", target: nil, action: nil)
-        if offerComputer {
-            computerChoice.state = .on
-            computerChoice.frame = NSRect(x: 0, y: 0, width: 390, height: 24)
-            finish.accessoryView = computerChoice
-            finish.informativeText += "\n\nWhen you open Amplifier, macOS will ask for any needed access. Uncheck this to connect later in Computers."
-        }
-        // A stopped installation stays stopped on Return or Escape. Starting it
-        // remains the explicit Open choice, never a trailing setup keystroke.
-        let completion = PackageApplication.present(finish, defaultButton: report.stopped ? 1 : 0,
-                                                     cancelButton: 1)
-        if offerComputer, let installation = report.installation, let operation = report.setupOperation {
+        let completion = PackageApplication.finishInstallation(ready: report.ready, stopped: report.stopped,
+                                                               offerComputerSetup: offerComputer)
+        if let enabled = completion.computerAccess, let installation = report.installation, let operation = report.setupOperation {
             do {
-                let setup = InstalledComputerSetup(operation: operation, enabled: computerChoice.state == .on)
+                let setup = InstalledComputerSetup(operation: operation, enabled: enabled)
                 try InstalledAppHandoff(installation, computerSetup: setup).saveFreshChoice()
             } catch {
                 alert("Amplifier is installed", "Browser and app access could not be saved. Open Computers in Amplifier when you want to connect this Mac. No access request was repeated.")
             }
         }
-        if completion == .alertFirstButtonReturn {
-            guard NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Amplifier.app")) else {
-                throw PackageFailure.refused("Amplifier is installed. Open it from Applications when you are ready.")
-            }
+        if completion.open {
+            try openInstalledApplication(account: account, resources: resources)
         }
     } else { alert("Amplifier is installed", report.message) }
+}
+
+/// Called only after an explicit Open. The handoff records Start admission
+/// before transport; an uncertain prior request can only be observed.
+@MainActor private func openInstalledApplication(account: IntendedAccount, resources: URL) throws {
+    if let pending = try InstalledAppHandoff.pending(), pending.reinstalledBy != nil,
+       pending.reinstallStart != .completed {
+        let admitted = pending.reinstallStart == .pending ? try pending.admitReinstallStart() : pending
+        let action: HostSetupOperation.Action = pending.reinstallStart == .pending ? .start : .observe
+        let result = try PackageApplication.perform {
+            try OnlineBootstrap.continueInstallation(resources: resources, handoff: admitted, account: account, action: action)
+        }
+        guard result.ready else {
+            alert("Amplifier has not confirmed its start",
+                  result.message ?? "The original request is kept. Open Amplifier again to check it; Start will not be repeated.")
+            return
+        }
+        try admitted.completeReinstallStart(result)
+    }
+    guard try PackageAccount.current() == account,
+          NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Amplifier.app")) else {
+        throw PackageFailure.refused("Amplifier is installed. Open it from Applications in the intended account.")
+    }
+}
+
+@MainActor private func userContinueInstallation(_ witness: RemovalWitness) throws {
+    let account = try PackageAccount.current()
+    let resources = try OnlineBootstrap.repairResources(bundle: Bundle.main.bundleURL)
+    guard let pending = try InstalledAppHandoff.pending(), pending.installation == witness.installation,
+          pending.removalPlanIdentity == nil, pending.reinstalledBy != nil else { throw OnlineBootstrap.repairUnavailable }
+    // Reopen never starts a service. It first observes the exact saved handle.
+    let result = try PackageApplication.perform {
+        try OnlineBootstrap.continueInstallation(resources: resources, handoff: pending, account: account, action: .observe)
+    }
+    if result.ready { try pending.completeReinstallStart(result) }
+    else if pending.reinstallStart != .pending || result.status != "installed" || !result.ok {
+        alert("Amplifier has not confirmed its start",
+              result.message ?? "The original request is kept. Start will not be repeated automatically.")
+        return
+    }
+    let choice = PackageApplication.finishInstallation(ready: result.ready, stopped: !result.ready, offerComputerSetup: false)
+    if choice.open { try openInstalledApplication(account: account, resources: resources) }
 }
 
 private func privilegedInstall(channel: ReleaseChannel?) throws {
@@ -146,8 +172,30 @@ private func privilegedInstall(channel: ReleaseChannel?) throws {
     guard process.terminationStatus == 0 else { throw PackageFailure.refused("Amplifier's final connection check was not confirmed.") }
 }
 
+@MainActor private func userRemoval(_ witness: RemovalWitness, observeOnly: Bool) throws {
+    let account = try PackageAccount.current()
+    let resources = try OnlineBootstrap.repairResources(bundle: Bundle.main.bundleURL)
+    let result = try PackageApplication.performRemoval(account: account) { decide in
+        try OnlineBootstrap.removeHost(resources: resources, installation: witness.installation,
+            account: account, observeOnly: observeOnly, decide: decide)
+    }
+    guard try PackageAccount.current() == account else {
+        throw PackageFailure.refused("The signed-in account changed. Check removal in the intended account.")
+    }
+    alert(result.removed ? "This account’s host was removed" : "Removal is not confirmed",
+          result.message + "\n\nAmplifier in Applications, other computers, saved native connections, login startup and Mac certificate trust are kept. This is not removal of the shared Mac application.")
+}
+
 @MainActor private func main() throws {
     let arguments = Array(CommandLine.arguments.dropFirst())
+    if arguments.count == 2, arguments[0] == "continue-setup" {
+        try userContinueInstallation(RemovalWitness(data: Data(arguments[1].utf8)))
+        return
+    }
+    if arguments.count == 2, ["remove-host", "observe-removal"].contains(arguments[0]) {
+        try userRemoval(RemovalWitness(data: Data(arguments[1].utf8)), observeOnly: arguments[0] == "observe-removal")
+        return
+    }
     if arguments.count == 2, arguments[0] == "repair" {
         let witness = try RepairWitness(data: Data(arguments[1].utf8))
         try userInstall(channel: nil, repair: witness)

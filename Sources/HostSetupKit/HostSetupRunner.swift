@@ -100,7 +100,7 @@ public enum HostSetupRunner {
     static func computerSetup(_ handoff: InstalledAppHandoff, mode: InstalledComputerSetup.Mode,
         observe: (URL) throws -> InstalledHostSnapshot,
         execute: (URL, [String], URL, Double) throws -> (Int32, Data)) throws -> InstalledComputerSetupResult {
-        guard let setup = handoff.computerSetup else { throw HostSetupError.invalidPackage }
+        guard handoff.canContinueComputerSetup, let setup = handoff.computerSetup else { throw HostSetupError.invalidPackage }
         let installation = handoff.installation, root = URL(fileURLWithPath: installation.root, isDirectory: true)
         let request = try setup.request(installation: installation, mode: mode)
         let launcher = try installedLauncher(root), before = try observe(root)

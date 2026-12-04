@@ -618,6 +618,8 @@ MainActor.assumeIsolated {
     var managed: SettingsWindow!
     var changedIDs: [String] = []
     var repairIDs: [String] = []
+    var resetIDs: [String] = []
+    var removalIDs: [String] = []
     @MainActor func refreshServices() { managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [office.id: "Ready", lab.id: "Unavailable"]) }
     managed = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in },
         connectionAction: { action, id in
@@ -628,7 +630,7 @@ MainActor.assumeIsolated {
         renameService: { id, name in
             var record = catalog.services.first { $0.id == id }!; record.name = name
             catalog.replace(record); refreshServices()
-        }, repairLocal: { id in repairIDs.append(id) }, connect: { address, _, name in
+        }, repairLocal: { id in repairIDs.append(id) }, resetLocal: { id in resetIDs.append(id) }, removeLocal: { id in removalIDs.append(id) }, connect: { address, _, name in
             try catalog.register(address: address, name: name, reapproved: false); refreshServices()
         })
     refreshServices(); managed.showConnection()
@@ -637,12 +639,24 @@ MainActor.assumeIsolated {
     let servicePicker = page.subviews.compactMap { $0 as? NSPopUpButton }.first!
     let serviceButtons = page.subviews.compactMap { $0 as? NSButton }
     let repair = serviceButtons.first { $0.title == "Repair Amplifier…" }!
+    let reset = serviceButtons.first { $0.title == "Reset…" }!
+    let remove = serviceButtons.first { $0.title == "Remove this account’s host…" }!
+    precondition(remove.isEnabled)
+    remove.performClick(nil)
+    precondition(removalIDs == [lab.id] && catalog.preferredID == lab.id)
+    precondition(reset.isEnabled)
+    reset.performClick(nil)
+    precondition(resetIDs == [lab.id] && catalog.preferredID == lab.id)
     precondition(repair.isEnabled)
     repair.performClick(nil)
     precondition(repairIDs == [lab.id] && catalog.preferredID == lab.id && !catalog.services[1].paused,
                  "Repair captures only the managed local selection, without changing its preferences")
     managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [:], catalogError: "Saved computers are unavailable.")
     NSApp.sendAction(repair.action!, to: repair.target, from: repair)
+    NSApp.sendAction(reset.action!, to: reset.target, from: reset)
+    NSApp.sendAction(remove.action!, to: remove.target, from: remove)
+    precondition(!remove.isEnabled && removalIDs == [lab.id])
+    precondition(!reset.isEnabled && resetIDs == [lab.id])
     precondition(!repair.isEnabled && repairIDs == [lab.id], "Unreadable saved computers cannot authorize Repair")
     refreshServices()
     precondition(repair.isEnabled)
@@ -656,6 +670,11 @@ MainActor.assumeIsolated {
     precondition(catalog.preferredID == lab.id && !makeDefault.isEnabled)
     servicePicker.selectItem(at: 0); NSApp.sendAction(servicePicker.action!, to: servicePicker.target, from: servicePicker)
     precondition(!repair.isEnabled)
+    precondition(!reset.isEnabled)
+    NSApp.sendAction(remove.action!, to: remove.target, from: remove)
+    precondition(!remove.isEnabled && removalIDs == [lab.id], "Stale removal controls cannot select another computer")
+    NSApp.sendAction(reset.action!, to: reset.target, from: reset)
+    precondition(resetIDs == [lab.id], "A stale Reset control cannot navigate a remote computer")
     NSApp.sendAction(repair.action!, to: repair.target, from: repair)
     precondition(repairIDs == [lab.id], "Remote selections cannot request local Repair even through a stale control action")
     precondition(catalog.preferredID == lab.id && addressField.stringValue == office.address && makeDefault.isEnabled,

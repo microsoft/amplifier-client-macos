@@ -50,6 +50,10 @@ enum ConnectionAction { case pause, resume, forget }
     private let useThisMac: (() -> Void)?
     private let repairLocal: ((String) -> Void)?
     private let repairButton = NSButton(title: "Repair Amplifier…", target: nil, action: nil)
+    private let resetLocal: ((String) -> Void)?
+    private let resetButton = NSButton(title: "Reset…", target: nil, action: nil)
+    private let removeLocal: ((String) -> Void)?
+    private let removeButton = NSButton(title: "Remove this account’s host…", target: nil, action: nil)
     private let pair: ((String, @escaping (String) -> Void) async throws -> String)?
     private let connect: (String, String, String) throws -> Void
     private let connectionAction: ((ConnectionAction, String) throws -> Void)?
@@ -57,11 +61,13 @@ enum ConnectionAction { case pause, resume, forget }
     private let forgetButton = NSButton(title: "Forget…", target: nil, action: nil)
 
     init(defaults: UserDefaults, recoveryPath: String?, artwork: @escaping (String, String, String) -> NSImage?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
         self.defaults = defaults; self.artwork = artwork
         self.selectService = selectService; self.renameService = renameService
         self.guidedConnection = guidedConnection
         self.openWorkspace = openWorkspace; self.useThisMac = useThisMac; self.repairLocal = repairLocal
+        self.resetLocal = resetLocal
+        self.removeLocal = removeLocal
         self.preferenceChanged = preferenceChanged; self.connect = connect; self.connectionAction = connectionAction; self.pair = pair; self.manageDevices = manageDevices
         let window = EditingWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 508),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -217,10 +223,17 @@ enum ConnectionAction { case pause, resume, forget }
         }
         connection.addSubview(label(openWorkspace == nil ? "Approve this Mac in that service’s browser. Other connections stay active." : "Sign in normally in the workspace. Tempo uses separate device approval.", y: 202, width: repairLocal == nil ? 492 : 232, secondary: true))
         if repairLocal != nil {
-            repairButton.frame = NSRect(x: 246, y: 204, width: 246, height: 28)
+            repairButton.frame = NSRect(x: 246, y: 204, width: resetLocal == nil ? 246 : 150, height: 28)
             repairButton.bezelStyle = .rounded; repairButton.target = self; repairButton.action = #selector(repairSelectedComputer)
             repairButton.setAccessibilityLabel("Repair Amplifier on the selected local computer")
             connection.addSubview(repairButton)
+        }
+        if resetLocal != nil {
+            resetButton.frame = NSRect(x: 402, y: 204, width: 90, height: 28)
+            resetButton.bezelStyle = .rounded; resetButton.target = self; resetButton.action = #selector(resetSelectedComputer)
+            resetButton.setAccessibilityLabel("Reset Amplifier on the selected local computer")
+            resetButton.toolTip = "Review what Reset will clear. Chats are kept by default."
+            connection.addSubview(resetButton)
         }
         manualButton.frame = NSRect(x: 16, y: 174, width: 210, height: 28)
         manualButton.isBordered = false; manualButton.alignment = .left; manualButton.contentTintColor = .linkColor
@@ -247,7 +260,13 @@ enum ConnectionAction { case pause, resume, forget }
         forgetButton.setAccessibilityLabel("Forget this host credential")
         connection.addSubview(forgetButton)
         refreshConnectionActions()
-        result.frame = NSRect(x: 0, y: 20, width: 492, height: 60); result.font = .systemFont(ofSize: 12); connection.addSubview(result)
+        if removeLocal != nil {
+            removeButton.frame = NSRect(x: 246, y: 42, width: 246, height: 28)
+            removeButton.bezelStyle = .rounded; removeButton.target = self; removeButton.action = #selector(removeSelectedComputer)
+            removeButton.setAccessibilityLabel("Remove this account’s host on the selected local computer")
+            connection.addSubview(removeButton)
+        }
+        result.frame = NSRect(x: 0, y: 20, width: removeLocal == nil ? 492 : 232, height: 60); result.font = .systemFont(ofSize: 12); connection.addSubview(result)
         if let recoveryPath { result.stringValue = "Saved messages need recovery: \(recoveryPath)"; result.textColor = .systemRed }
         let tempo = page("tempo")
         tempo.addSubview(label("Tempo activity", y: 436))
@@ -275,6 +294,16 @@ enum ConnectionAction { case pause, resume, forget }
         guard repairButton.isEnabled, pairingTask == nil, let record = editedService, record.managedLocal != nil else { return }
         repairLocal?(record.id)
     }
+    @objc private func resetSelectedComputer() {
+        guard resetButton.isEnabled, pairingTask == nil, let record = editedService,
+              record.managedLocal != nil, !record.paused else { return }
+        resetLocal?(record.id)
+    }
+    @objc private func removeSelectedComputer() {
+        guard removeButton.isEnabled, pairingTask == nil, let record = editedService,
+              record.managedLocal != nil else { return }
+        removeLocal?(record.id)
+    }
     @objc private func openSelectedWorkspace() {
         do { try openWorkspace?(address.stringValue, serviceName.stringValue); didRegister(address.stringValue); result.stringValue = "" }
         catch { result.textColor = .systemRed; result.stringValue = error.localizedDescription }
@@ -282,7 +311,7 @@ enum ConnectionAction { case pause, resume, forget }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {
         if let catalogError {
             result.stringValue = catalogError; result.textColor = .systemRed
-            [servicePicker, defaultButton, addServiceButton, pairingButton, manualButton, renameButton, pauseButton, forgetButton, repairButton].forEach { $0.isEnabled = false }
+            [servicePicker, defaultButton, addServiceButton, pairingButton, manualButton, renameButton, pauseButton, forgetButton, repairButton, resetButton, removeButton].forEach { $0.isEnabled = false }
             manualControls.forEach { ($0 as? NSControl)?.isEnabled = false }
             return
         }
@@ -443,6 +472,8 @@ enum ConnectionAction { case pause, resume, forget }
         let busy = pairingTask != nil
         let record = editedService
         repairButton.isEnabled = !busy && record?.managedLocal != nil && repairLocal != nil
+        resetButton.isEnabled = !busy && record?.managedLocal != nil && record?.paused == false && resetLocal != nil
+        removeButton.isEnabled = !busy && record?.managedLocal != nil && removeLocal != nil
         let available = connectionAction != nil && record != nil && !busy
         pauseButton.title = record?.paused == true ? "Resume" : "Disconnect"
         pauseButton.isEnabled = available; forgetButton.isEnabled = available
