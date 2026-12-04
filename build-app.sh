@@ -73,8 +73,8 @@ else
     # An unconfirmed child or removal must retain its executable and evidence.
     trap - EXIT
     echo 'Cold WebKit check failed; owned check files retained.' >&2
-    # Inspect only an already-written, exactly bound crash report. Collection
-    # never waits for a report and must not replace the original check status.
+    # After one passive settlement delay, scan once for an exactly bound crash
+    # report. Collection must not replace the original check status.
     if ! python3 -I -B - "$tempo_check_dir" 2>/dev/null <<'PY'
 import calendar
 from contextlib import contextmanager
@@ -167,7 +167,15 @@ SYMBOLS = {
 }
 
 
-def report(raw, anchor, now, normalize):
+REFUSAL_STAGES = ("bug-type", "pid-uid", "path", "slice-uuid", "launch-binding", "capture-binding",
+                  "main-image-binding", "main-image-count")
+
+
+def report(raw, anchor, now, normalize, refusals):
+    def reject(stage):
+        refusals[stage] += 1
+        return None
+
     if len(raw) > 2 * 1024 * 1024:
         raise Unavailable("bounds")
     text = raw.decode("utf-8").lstrip()
@@ -177,21 +185,23 @@ def report(raw, anchor, now, normalize):
     if remainder[end:].strip() or not isinstance(header, dict) or not isinstance(body, dict):
         raise Unavailable("invalid-report")
     if type(header.get("bug_type")) not in (str, int) or header["bug_type"] not in (309, "309"):
-        return None
+        return reject("bug-type")
     if not integer(body.get("pid"), 1) or not integer(body.get("userID")):
         raise Unavailable("invalid-report")
     if (body["pid"], body["userID"]) != (anchor["pid"], anchor["uid"]):
-        return None
+        return reject("pid-uid")
     path = body.get("procPath")
     if not isinstance(path, str) or not path.startswith("/") or normalize(path) != anchor["executable"]:
-        return None
+        return reject("path")
     if image_uuid(header.get("slice_uuid")) != anchor["uuid"]:
-        return None
+        return reject("slice-uuid")
     launch, quantum = timestamp(body.get("procLaunch"))
     birth = anchor["startSeconds"] * 1_000_000 + anchor["startMicroseconds"]
     capture, _ = timestamp(body.get("captureTime"))
-    if launch != (birth // quantum) * quantum or not anchor["boundaryMicroseconds"] <= capture <= now:
-        return None
+    if launch != (birth // quantum) * quantum:
+        return reject("launch-binding")
+    if not anchor["boundaryMicroseconds"] <= capture <= now:
+        return reject("capture-binding")
     images, threads = body.get("usedImages"), body.get("threads")
     if not isinstance(images, list) or len(images) > 4096 or not all(isinstance(item, dict) for item in images):
         raise Unavailable("invalid-report")
@@ -201,10 +211,10 @@ def report(raw, anchor, now, normalize):
         if isinstance(path, str) and path.startswith("/") and os.path.basename(path) == "package-application-check":
             if normalize(path) == anchor["executable"]:
                 if image_uuid(item.get("uuid")) != anchor["uuid"]:
-                    return None
+                    return reject("main-image-binding")
                 main.append(index)
     if len(main) != 1:
-        return None
+        return reject("main-image-count")
     fault = body.get("faultingThread")
     if not isinstance(threads, list) or len(threads) > 256 or not integer(fault, 0, len(threads) - 1):
         raise Unavailable("invalid-report")
@@ -299,7 +309,7 @@ def read_at(directory, name, limit, mode=None, *, context):
         return raw
 
 
-def collect(root):
+def collect(root, observation):
     held = []
     directories = []
     def directory(name, parent=None, private=False, *, context, report_container=False):
@@ -397,8 +407,10 @@ def collect(root):
                 candidates += 1
                 if candidates > 8:
                     raise Unavailable("bounds")
+                # Count only candidates admitted by the existing read bound.
+                observation["candidateCount"] = candidates
                 result = report(read_at(reports, entry.name, 2 * 1024 * 1024, context="report-file"), anchor, now,
-                                lambda value: io("report-path-resolve", os.path.realpath, value))
+                                lambda value: io("report-path-resolve", os.path.realpath, value), observation["refusalStages"])
                 if result is not None:
                     matched.append(result)
         for fd, parent, name, before, context in directories:
@@ -420,12 +432,16 @@ def collect(root):
 
 
 if __name__ == "__main__":
+    observation = {"candidateCount": 0, "refusalStages": {stage: 0 for stage in REFUSAL_STAGES}}
     try:
-        result = collect(sys.argv[1])
+        # One passive observation window; the original check is never repeated.
+        time.sleep(5)
+        result = collect(sys.argv[1], observation)
     except Unavailable as error:
         result = {"schemaVersion": 1, "status": "unavailable", "reason": error.args[0]}
     except Exception:
         result = {"schemaVersion": 1, "status": "unavailable", "reason": "collector-error"}
+    result.update(observation)
     print("WEBKIT_CRASH_DIAGNOSTIC: " + json.dumps(result, separators=(",", ":")))
 PY
     then
