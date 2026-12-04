@@ -1,0 +1,804 @@
+"""Portable tests of the diagnostic driver's orchestration, not native LLDB."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+DRIVER_PATH = Path(__file__).resolve().parents[1] / "Checks" / "PackageApplication" / "lldb_first_stop.py"
+SPEC = importlib.util.spec_from_file_location("lldb_first_stop_under_test", DRIVER_PATH)
+DRIVER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(DRIVER)
+
+
+class Error:
+    def __init__(self, success=True):
+        self.success = success
+
+    def Success(self):
+        return self.success
+
+    def Succeeded(self):
+        return self.success
+
+
+class FileSpec:
+    def __init__(self, path):
+        self.path = path
+
+    def GetDirectory(self):
+        return os.path.dirname(self.path)
+
+    def GetFilename(self):
+        return os.path.basename(self.path)
+
+
+class Address:
+    def __init__(self, module, value, valid=True):
+        self.module, self.value, self.valid = module, value, valid
+
+    def IsValid(self):
+        return self.valid
+
+    def GetModule(self):
+        return self.module
+
+    def GetFileAddress(self):
+        return self.value
+
+
+class Module:
+    def __init__(self, path, uuid, valid=True, header=0x1000, header_valid=True):
+        self.path, self.uuid, self.valid = path, uuid, valid
+        self.header, self.header_valid = header, header_valid
+
+    def IsValid(self):
+        return self.valid
+
+    def GetFileSpec(self):
+        return FileSpec(self.path)
+
+    def GetUUIDString(self):
+        return self.uuid
+
+    def GetObjectFileHeaderAddress(self):
+        return Address(self, self.header, self.header_valid)
+
+
+class Frame:
+    def __init__(self, module=None, symbol="PRIVATE_SENTINEL", source="", line=0, pc=None):
+        self.module, self.symbol, self.source, self.line = module, symbol, source, line
+        self.pc = pc if pc is not None else Address(module, 0x102A, module is not None)
+
+    def IsValid(self):
+        return self.module is not None
+
+    def GetModule(self):
+        return self.module
+
+    def GetFunctionName(self):
+        return self.symbol
+
+    def GetPCAddress(self):
+        return self.pc
+
+    def GetLineEntry(self):
+        return SimpleNamespace(IsValid=lambda: bool(self.source), GetFileSpec=lambda: FileSpec(self.source),
+                               GetLine=lambda: self.line)
+
+
+class Thread:
+    def __init__(self, reason, frames=(), valid=True):
+        self.reason, self.frames, self.valid = reason, list(frames), valid
+        self.frame_reads = []
+
+    def IsValid(self):
+        return self.valid
+
+    def GetStopReason(self):
+        return self.reason
+
+    def GetFrameAtIndex(self, index):
+        self.frame_reads.append(index)
+        return self.frames[index] if index < len(self.frames) else Frame()
+
+
+class Process:
+    def __init__(self, harness):
+        self.harness = harness
+        self.state = harness.api.eStateStopped
+        self.uid, self.pid, self.valid = os.getuid(), 1234, True
+        self.exit_status = -1
+        self.threads = [Thread(harness.api.eStopReasonException)]
+        self.thread_count = None
+        self.kill_count = 0
+        self.kill_success = True
+        self.kill_state = harness.api.eStateExited
+        self.forbidden_calls = []
+
+    def IsValid(self):
+        return self.valid
+
+    def GetProcessID(self):
+        return self.pid
+
+    def GetProcessInfo(self):
+        return SimpleNamespace(GetUserID=lambda: self.uid)
+
+    def GetState(self):
+        return self.state
+
+    def GetExitStatus(self):
+        return self.exit_status
+
+    def GetNumThreads(self):
+        return len(self.threads) if self.thread_count is None else self.thread_count
+
+    def GetThreadAtIndex(self, index):
+        return self.threads[index]
+
+    def GetSelectedThread(self):
+        return self.threads[0]
+
+    def Kill(self):
+        self.kill_count += 1
+        if self.kill_state is not None:
+            self.state = self.kill_state
+        return Error(self.kill_success)
+
+    def Continue(self):
+        self.forbidden_calls.append("Continue")
+        raise AssertionError("Continuation is forbidden")
+
+    def Detach(self):
+        self.forbidden_calls.append("Detach")
+        raise AssertionError("Detachment is forbidden")
+
+
+class LaunchInfo:
+    def __init__(self, harness, args):
+        self.harness, self.args = harness, args
+        self.files = []
+        self.environment_append = self.executable_add_argument = None
+
+    def SetExecutableFile(self, spec, add_argument):
+        self.executable, self.executable_add_argument = spec, add_argument
+
+    def SetWorkingDirectory(self, path):
+        self.directory = path
+
+    def SetEnvironmentEntries(self, entries, append):
+        self.environment, self.environment_append = entries, append
+
+    def SetLaunchFlags(self, flags):
+        self.flags = flags
+
+    def SetDetachOnError(self, value):
+        self.detach = value
+
+    def SetListener(self, listener):
+        self.listener = listener
+
+    def observed(self, name, value):
+        return self.harness.launch_readback.get(name, value)
+
+    def GetNumArguments(self):
+        return self.observed("argument-count", len(self.args))
+
+    def GetArgumentAtIndex(self, index):
+        return self.args[index]
+
+    def GetExecutableFile(self):
+        return self.observed("executable", self.executable)
+
+    def GetWorkingDirectory(self):
+        return self.observed("directory", self.directory)
+
+    def GetNumEnvironmentEntries(self):
+        return self.observed("environment-count", len(self.environment))
+
+    def GetEnvironmentEntryAtIndex(self, index):
+        return self.observed("environment-entry", self.environment[index])
+
+    def GetLaunchFlags(self):
+        return self.observed("flags", self.flags)
+
+    def GetDetachOnError(self):
+        return self.observed("detach", self.detach)
+
+    def AddOpenFileAction(self, fd, path, read, write):
+        self.files.append((fd, path, read, write))
+        return fd != self.harness.refused_file_action
+
+
+class Harness:
+    """Only the SB methods consumed by the driver; no native LLDB substitute."""
+
+    def __init__(self):
+        self.api = SimpleNamespace(eStateRunning=1, eStateStopped=2, eStateCrashed=3, eStateExited=4,
+                                   eStopReasonException=5, eStopReasonSignal=6, eStopReasonBreakpoint=7,
+                                   eLaunchFlagDebug=8, SBCommandReturnObject=Error, SBFileSpec=FileSpec,
+                                   SBError=Error, SBEvent=object)
+        self.api.SBLaunchInfo = self.make_launch
+        self.api.SBListener = self.make_listener
+        self.request = {"executable": "/synthetic/package-application-check",
+                        "canonicalExecutable": "/synthetic/package-application-check",
+                        "uuid": "12345678-1234-1234-1234-123456789ABC", "uid": os.getuid(),
+                        "workingDirectory": "/synthetic/source", "device": 1, "inode": 2,
+                        "environment": {"HOME": "/synthetic/home", "USER": "synthetic",
+                                        "LOGNAME": "synthetic", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}}
+        self.process = Process(self)
+        self.module = Module(self.request["executable"], self.request["uuid"])
+        self.target = SimpleNamespace(IsValid=lambda: self.target_valid,
+                                      GetExecutable=lambda: FileSpec(self.target_path),
+                                      GetModuleAtIndex=lambda index: self.module,
+                                      Launch=self.launch, GetProcess=self.owned_process)
+        self.target_valid, self.target_path = True, self.request["executable"]
+        self.launch_calls, self.target_calls, self.fallback_calls = [], [], 0
+        self.launch_error, self.launch_raises = False, False
+        self.launch_readback = {}
+        self.refused_file_action = None
+        self.commands, self.setting_reads, self.async_calls = [], [], []
+        self.bad_command, self.bad_setting = None, None
+        self.setting_values = None
+        self.clock, self.tick = 0, 1
+        self.waits, self.wait_phases, self.events, self.kill_events = [], [], [], []
+        self.listener_names = []
+        self.launch_info = None
+        self.verify = Mock()
+
+    def GetCommandInterpreter(self):
+        return SimpleNamespace(HandleCommand=self.command)
+
+    def command(self, command, result):
+        self.commands.append(command)
+        result.success = self.bad_command not in command if self.bad_command else True
+
+    def GetInstanceName(self):
+        return "synthetic-debugger"
+
+    def GetInternalVariableValue(self, name, instance):
+        self.setting_reads.append((name, instance))
+        values = self.setting_values if name == self.bad_setting else ["false"]
+        return SimpleNamespace(GetSize=lambda: len(values), GetStringAtIndex=lambda index: values[index])
+
+    def SetAsync(self, value):
+        self.async_calls.append(value)
+
+    def GetAsync(self):
+        return self.launch_readback.get("async", self.async_calls[-1])
+
+    def CreateTarget(self, path):
+        self.target_calls.append(path)
+        return self.target
+
+    def make_launch(self, args):
+        self.launch_info = LaunchInfo(self, args)
+        return self.launch_info
+
+    def make_listener(self, name):
+        self.listener_names.append(name)
+        return SimpleNamespace(WaitForEvent=self.wait)
+
+    def wait(self, seconds, event):
+        self.waits.append(seconds)
+        self.wait_phases.append("settlement" if self.process.kill_count else "first-stop")
+        self.clock += self.tick
+        events = self.kill_events if self.process.kill_count else self.events
+        if events:
+            self.process.state = events.pop(0)
+            return True
+        return False
+
+    def launch(self, launch, error):
+        self.launch_calls.append(launch)
+        if self.launch_raises:
+            raise RuntimeError("PRIVATE_SENTINEL")
+        error.success = not self.launch_error
+        return self.process
+
+    def owned_process(self):
+        self.fallback_calls += 1
+        return self.process
+
+    def run(self):
+        return DRIVER.execute(self, self.api, self.request, self.verify, monotonic=lambda: self.clock)
+
+
+class ResultAssertions:
+    def assert_result_shape(self, result):
+        self.assertEqual(set(result), {
+            "schemaVersion", "status", "reason", "launchCount", "firstStop", "frames", "inferior",
+        })
+        self.assertEqual(result["schemaVersion"], 1)
+        self.assertIs(type(result["schemaVersion"]), int)
+        self.assertIn(result["status"], {"unavailable", "first-stop", "exited", "timeout"})
+        self.assertIn(result["reason"], {"none", "settings", "request", "identity", "launch", "bounds", "stop", "driver"})
+        self.assertIn(result["firstStop"], {"none", "exception", "signal", "breakpoint", "other"})
+        self.assertIn(result["launchCount"], {0, 1})
+        self.assertIs(type(result["launchCount"]), int)
+        self.assertLessEqual(len(result["frames"]), 24)
+        for frame in result["frames"]:
+            self.assertEqual(set(frame), {"index", "image", "symbol", "source", "line", "uuid", "imageOffset"})
+            self.assertIn(frame["image"], {"check", "other", "webkit", "javascriptcore", "corefoundation",
+                                           "appkit", "foundation", "kernel", "pthread", "dispatch", "objc",
+                                           "swift-concurrency", "swift-core", "dyld"})
+            self.assertIn(frame["symbol"], {"other", "main-run-loop", "assertion", "abort", "signal",
+                                            "dispatch", "run-loop", "app-loop"})
+            self.assertIs(type(frame["index"]), int)
+            self.assertIn(frame["index"], range(24))
+            self.assertIn(frame["source"], {"none", "check"})
+            self.assertIs(type(frame["line"]), int)
+            self.assertGreaterEqual(frame["line"], 0)
+            self.assertLessEqual(frame["line"], 1_000_000)
+            if frame["uuid"] is None:
+                self.assertIsNone(frame["imageOffset"])
+            else:
+                self.assertRegex(frame["uuid"], r"^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$")
+                self.assertIs(type(frame["imageOffset"]), int)
+                self.assertGreaterEqual(frame["imageOffset"], 0)
+                self.assertLessEqual(frame["imageOffset"], 1 << 40)
+            if frame["image"] == "other":
+                self.assertIsNone(frame["uuid"])
+                self.assertIsNone(frame["imageOffset"])
+        inferior = result["inferior"]
+        self.assertEqual(set(inferior), {"state", "exitStatus", "termination", "settled"})
+        self.assertIn(inferior["state"], {"not-launched", "running", "stopped", "crashed", "exited", "unknown"})
+        self.assertIn(inferior["termination"], {"none", "requested", "confirmed", "unconfirmed"})
+        self.assertIs(type(inferior["settled"]), bool)
+        if inferior["exitStatus"] is not None:
+            self.assertIs(type(inferior["exitStatus"]), int)
+            self.assertGreaterEqual(inferior["exitStatus"], -1)
+            self.assertLessEqual(inferior["exitStatus"], 255)
+        encoded = json.dumps(result)
+        self.assertNotIn("PRIVATE_SENTINEL", encoded)
+        self.assertNotIn("/synthetic/", encoded)
+
+
+class DriverTests(ResultAssertions, unittest.TestCase):
+    def run_case(self, harness):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = harness.run()
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+        self.assert_result_shape(result)
+        self.assertLessEqual(len(harness.launch_calls), 1)
+        self.assertLessEqual(harness.process.kill_count, 1)
+        self.assertEqual(harness.process.forbidden_calls, [])
+        self.assertTrue(all(seconds == 1 for seconds in harness.waits))
+        return result
+
+    def assert_not_launched(self, harness, result, reason):
+        self.assertEqual((result["status"], result["reason"], result["launchCount"]), ("unavailable", reason, 0))
+        self.assertEqual(result["inferior"], {"state": "not-launched", "exitStatus": None,
+                                              "termination": "none", "settled": True})
+        self.assertEqual(harness.launch_calls, [])
+        self.assertEqual(harness.process.kill_count, 0)
+
+    def test_single_cold_launch_has_closed_environment_and_no_continuation(self):
+        h = Harness()
+        result = self.run_case(h)
+        self.assertEqual((result["status"], result["firstStop"]), ("first-stop", "exception"))
+        self.assertEqual(h.commands, ["settings set " + key + " false" for key, _ in DRIVER.SETTINGS])
+        self.assertEqual(len(h.setting_reads), 6)
+        self.assertEqual(h.async_calls, [True])
+        self.assertEqual(h.target_calls, [h.request["executable"]])
+        self.assertEqual(h.launch_info.args, [h.request["executable"], DRIVER.MODE])
+        self.assertFalse(h.launch_info.environment_append)
+        self.assertFalse(h.launch_info.executable_add_argument)
+        self.assertEqual(set(h.launch_info.environment), {key + "=" + value for key, value in h.request["environment"].items()})
+        self.assertEqual(h.launch_info.files, [(0, "/dev/null", True, False),
+                                              (1, "/dev/null", False, True), (2, "/dev/null", False, True)])
+        h.verify.assert_called_once_with(h.process)
+        self.assertEqual(result["inferior"]["termination"], "confirmed")
+        self.assertTrue(result["inferior"]["settled"])
+
+    def test_every_setting_must_be_set_and_read_back_before_launch(self):
+        for name, _ in DRIVER.SETTINGS:
+            for failure in ("command", "readback"):
+                with self.subTest(setting=name, failure=failure):
+                    h = Harness()
+                    if failure == "command":
+                        h.bad_command = name
+                    else:
+                        h.bad_setting, h.setting_values = name, ["true"]
+                    self.assert_not_launched(h, self.run_case(h), "settings")
+                    self.assertEqual(h.target_calls, [])
+
+    def test_ambiguous_setting_values_refused(self):
+        for values in ([], ["false", "false"], ["PRIVATE_SENTINEL"]):
+            with self.subTest(values=values):
+                h = Harness()
+                h.bad_setting, h.setting_values = DRIVER.SETTINGS[0][0], values
+                self.assert_not_launched(h, self.run_case(h), "settings")
+
+    def test_environment_refused_before_debugger_commands(self):
+        for mutation in (lambda env: env.update(EXTRA="PRIVATE_SENTINEL"),
+                         lambda env: env.pop("HOME"), lambda env: env.update(PATH="/private/bin"),
+                         lambda env: env.update(USER=""), lambda env: env.update(HOME="bad\0home"),
+                         lambda env: env.update(LOGNAME=7)):
+            with self.subTest(mutation=mutation):
+                h = Harness()
+                mutation(h.request["environment"])
+                self.assert_not_launched(h, self.run_case(h), "request")
+                self.assertEqual(h.commands, [])
+
+    def test_request_and_target_identity_refused_before_launch(self):
+        for mutation in (lambda h: h.request.update(uid=os.getuid() + 1),
+                         lambda h: setattr(h, "target_valid", False),
+                         lambda h: setattr(h, "target_path", "/synthetic/other"),
+                         lambda h: setattr(h.module, "valid", False),
+                         lambda h: setattr(h.module, "uuid", "22345678-1234-1234-1234-123456789ABC")):
+            with self.subTest(mutation=mutation):
+                h = Harness()
+                mutation(h)
+                self.assert_not_launched(h, self.run_case(h), "identity")
+
+    def test_launch_configuration_readback_and_output_actions_refused(self):
+        values = {"async": False, "argument-count": 3, "executable": FileSpec("/synthetic/other"),
+                  "directory": "/synthetic/other", "environment-count": 5,
+                  "environment-entry": "PRIVATE_SENTINEL", "flags": 0, "detach": True}
+        for key, value in values.items():
+            with self.subTest(field=key):
+                h = Harness()
+                h.launch_readback[key] = value
+                self.assert_not_launched(h, self.run_case(h), "settings")
+        for fd in range(3):
+            with self.subTest(file_action=fd):
+                h = Harness()
+                h.refused_file_action = fd
+                self.assert_not_launched(h, self.run_case(h), "settings")
+
+    def test_first_stop_requires_anchor_before_projecting_frames(self):
+        h = Harness()
+        h.verify.side_effect = DRIVER.Refused("identity")
+        result = self.run_case(h)
+        self.assertEqual((result["status"], result["reason"], result["frames"]), ("unavailable", "identity", []))
+        self.assertEqual(result["inferior"]["termination"], "confirmed")
+
+    def test_frame_projection_discards_private_names_paths_and_unbounded_lines(self):
+        h = Harness()
+        source = h.request["workingDirectory"] + "/Checks/PackageApplication/main.swift"
+        own = Module(h.request["executable"], h.request["uuid"])
+        system = Module("/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit", h.request["uuid"])
+        foreign = Module("/synthetic/PRIVATE_SENTINEL", h.request["uuid"])
+        wrong_uuid = Module(h.request["executable"], "22345678-1234-1234-1234-123456789ABC")
+        h.process.threads[0].frames = [Frame(own, "WTF::RunLoop::main()", source, 123),
+                                       Frame(system, source=source, line=123), Frame(foreign),
+                                       Frame(own, source=source, line=1_000_001),
+                                       Frame(wrong_uuid, source=source, line=123)]
+        result = self.run_case(h)
+        self.assertEqual(result["frames"][0], {"index": 0, "image": "check", "symbol": "main-run-loop",
+                                                "source": "check", "line": 123, "uuid": h.request["uuid"], "imageOffset": 42})
+        self.assertEqual([item["image"] for item in result["frames"]], ["check", "webkit", "other", "check", "other"])
+        self.assertTrue(all(item["source"] == "none" and item["line"] == 0 for item in result["frames"][1:]))
+
+    def test_trusted_frame_address_projects_only_uuid_and_relative_offset(self):
+        h = Harness()
+        system_uuid = "22345678-1234-1234-1234-123456789ABC"
+        system = Module("/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit", system_uuid.lower(), header=0x7000000000)
+        h.process.threads[0].frames = [Frame(h.module), Frame(system, pc=Address(system, 0x7000000100))]
+        result = self.run_case(h)
+        self.assertEqual(result["status"], "first-stop")
+        self.assertEqual([(frame["image"], frame["uuid"], frame["imageOffset"]) for frame in result["frames"]],
+                         [("check", h.request["uuid"], 42), ("webkit", system_uuid, 256)])
+
+    def test_unknown_or_mismatched_pc_module_emits_no_uuid_or_offset(self):
+        h = Harness()
+        foreign = Module("/synthetic/PRIVATE_SENTINEL", h.request["uuid"])
+        different_uuid = Module(h.request["executable"], "22345678-1234-1234-1234-123456789ABC")
+        invalid = Module(h.request["executable"], h.request["uuid"], valid=False)
+        h.process.threads[0].frames = [Frame(foreign), Frame(h.module, pc=Address(foreign, 0x102A)),
+                                       Frame(h.module, pc=Address(different_uuid, 0x102A)),
+                                       Frame(h.module, pc=Address(invalid, 0x102A))]
+        result = self.run_case(h)
+        self.assertEqual(result["status"], "first-stop")
+        self.assertTrue(all(frame["uuid"] is None and frame["imageOffset"] is None for frame in result["frames"]))
+
+    def test_frame_address_validity_and_offset_bounds(self):
+        cases = [("invalid-pc", 0x102A, 0x1000, False, True, None),
+                 ("invalid-header", 0x102A, 0x1000, True, False, None),
+                 ("negative-offset", 0x0FFF, 0x1000, True, True, None),
+                 ("too-large-offset", 0x1000 + (1 << 40) + 1, 0x1000, True, True, None),
+                 ("boolean-pc", True, 0, True, True, None),
+                 ("boolean-header", 42, False, True, True, None),
+                 ("zero-offset", 0x1000, 0x1000, True, True, 0),
+                 ("maximum-offset", 0x1000 + (1 << 40), 0x1000, True, True, 1 << 40)]
+        for name, pc, header, pc_valid, header_valid, expected in cases:
+            with self.subTest(case=name):
+                h = Harness()
+                h.module.header, h.module.header_valid = header, header_valid
+                h.process.threads[0].frames = [Frame(h.module, pc=Address(h.module, pc, pc_valid))]
+                result = self.run_case(h)
+                self.assertEqual(result["status"], "first-stop")
+                frame = result["frames"][0]
+                self.assertEqual(frame["imageOffset"], expected)
+                self.assertEqual(frame["uuid"], h.request["uuid"] if expected is not None else None)
+
+    def test_frame_and_thread_bounds(self):
+        h = Harness()
+        thread = h.process.threads[0]
+        thread.frames = [Frame(h.module)] * 100
+        result = self.run_case(h)
+        self.assertEqual(len(result["frames"]), 24)
+        self.assertEqual(thread.frame_reads, list(range(24)))
+        for count in (0, 257, True):
+            with self.subTest(thread_count=count):
+                h = Harness()
+                h.process.thread_count = count
+                result = self.run_case(h)
+                self.assertEqual((result["status"], result["reason"]), ("unavailable", "bounds"))
+
+    def test_faulting_thread_is_unambiguous_and_first_stop_is_not_continued(self):
+        for reason, expected in ((5, "exception"), (6, "signal"), (7, "breakpoint"), (99, "other")):
+            with self.subTest(reason=reason):
+                h = Harness()
+                h.process.threads = [Thread(reason)]
+                self.assertEqual(self.run_case(h)["firstStop"], expected)
+        h = Harness()
+        h.process.threads = [Thread(h.api.eStopReasonSignal), Thread(h.api.eStopReasonException)]
+        self.assertEqual(self.run_case(h)["reason"], "stop")
+
+    def test_natural_target_exit_zero_is_diagnostic_not_success(self):
+        for immediate in (False, True):
+            with self.subTest(immediate=immediate):
+                h = Harness()
+                h.process.state = h.api.eStateExited if immediate else h.api.eStateRunning
+                h.process.exit_status = 0
+                h.events = [h.api.eStateExited]
+                result = self.run_case(h)
+                self.assertEqual((result["status"], result["firstStop"], result["frames"]), ("exited", "none", []))
+                self.assertEqual(result["inferior"], {"state": "exited", "exitStatus": 0, "termination": "none", "settled": True})
+                self.assertNotIn("success", result)
+                self.assertEqual(h.process.kill_count, 0)
+                self.assertEqual(len(h.waits), int(not immediate))
+                h.verify.assert_not_called()
+
+    def test_running_target_stops_once_and_kill_settlement_is_separate(self):
+        h = Harness()
+        h.process.state = h.api.eStateRunning
+        h.events = [h.api.eStateStopped]
+        h.process.kill_state = None
+        h.kill_events = [h.api.eStateExited]
+        result = self.run_case(h)
+        self.assertEqual(result["status"], "first-stop")
+        self.assertEqual(result["inferior"]["termination"], "confirmed")
+        self.assertEqual(h.waits, [1, 1])
+        self.assertEqual(h.process.kill_count, 1)
+
+    def test_unconfirmed_kill_does_not_claim_settled(self):
+        h = Harness()
+        h.process.kill_state, h.process.kill_success = None, False
+        result = self.run_case(h)
+        self.assertEqual(result["status"], "first-stop")
+        self.assertEqual(result["inferior"], {"state": "stopped", "exitStatus": None,
+                                              "termination": "unconfirmed", "settled": False})
+        self.assertLessEqual(len(h.waits), 5)
+
+    def test_timeout_and_settlement_have_wait_count_bounds_even_without_clock_progress(self):
+        for tick in (0, 1):
+            with self.subTest(clock_tick=tick):
+                h = Harness()
+                h.tick = tick
+                h.process.state, h.process.kill_state = h.api.eStateRunning, None
+                result = self.run_case(h)
+                self.assertEqual(result["status"], "timeout")
+                self.assertFalse(result["inferior"]["settled"])
+                self.assertLessEqual(len(h.waits), 65)
+                self.assertLessEqual(h.wait_phases.count("first-stop"), 60)
+                self.assertLessEqual(h.wait_phases.count("settlement"), 5)
+                self.assertEqual(h.process.kill_count, 1)
+
+    def test_failed_or_interrupted_launch_settles_only_its_own_target(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                h = Harness()
+                h.launch_error, h.launch_raises = not interrupted, interrupted
+                result = self.run_case(h)
+                self.assertEqual((result["status"], result["reason"]), ("unavailable", "driver" if interrupted else "launch"))
+                self.assertEqual(len(h.launch_calls), 1)
+                self.assertEqual(h.fallback_calls, int(interrupted))
+                self.assertEqual(result["inferior"]["termination"], "confirmed")
+
+    def test_process_identity_refusal_still_settles_launched_target(self):
+        for field, value in (("pid", 1), ("uid", os.getuid() + 1)):
+            with self.subTest(field=field):
+                h = Harness()
+                setattr(h.process, field, value)
+                result = self.run_case(h)
+                self.assertEqual(result["reason"], "identity")
+                self.assertEqual(h.process.kill_count, 1)
+                h.verify.assert_not_called()
+
+
+class BindingTests(ResultAssertions, unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="lldb-exchange-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.executable = self.root / "package-application-check"
+        self.executable.write_bytes(b"Synthetic file; never executed.\n")
+        self.executable.chmod(0o700)
+        info = self.executable.stat()
+        self.request = {**Harness().request, "schemaVersion": 1, "executable": str(self.executable),
+                        "canonicalExecutable": str(self.executable),
+                        "device": info.st_dev, "inode": info.st_ino}
+        self.request_path = self.root / "webkit-lldb-request.json"
+        self.result_path = self.root / "webkit-lldb-result.json"
+        self.write_request()
+        self.result_path.touch(mode=0o600)
+
+    def write_request(self):
+        self.request_path.write_text(json.dumps(self.request))
+        self.request_path.chmod(0o600)
+
+    def bind(self):
+        return DRIVER.Bindings(str(self.request_path))
+
+    def test_private_exchange_binds_and_result_is_written_once(self):
+        with self.bind() as bound:
+            self.assertEqual(bound.request, self.request)
+            result = DRIVER.initial_result()
+            bound.write_result(result)
+            self.assertEqual(json.loads(self.result_path.read_text()), result)
+            with self.assertRaises(DRIVER.Refused):
+                bound.write_result(result)
+
+    def test_private_request_result_and_root_modes_are_required(self):
+        for target, mode in ((self.root, 0o755), (self.request_path, 0o644), (self.result_path, 0o644)):
+            with self.subTest(target=target.name):
+                original = target.stat().st_mode & 0o777
+                target.chmod(mode)
+                try:
+                    with self.assertRaises(DRIVER.Refused):
+                        with self.bind():
+                            self.fail("Unsafe mode accepted")
+                finally:
+                    target.chmod(original)
+
+    def test_hardlinked_exchange_or_executable_refused(self):
+        alias = self.root / "synthetic-alias"
+        for target in (self.request_path, self.result_path, self.executable):
+            with self.subTest(target=target.name):
+                os.link(target, alias)
+                try:
+                    with self.assertRaises(DRIVER.Refused):
+                        with self.bind():
+                            self.fail("Hardlink accepted")
+                finally:
+                    alias.unlink()
+
+    def test_symlink_request_and_wrong_executable_binding_refused(self):
+        alias = self.root / "request-alias"
+        alias.symlink_to(self.request_path)
+        with self.assertRaises(DRIVER.Refused):
+            with DRIVER.Bindings(str(alias)):
+                self.fail("Request alias accepted")
+        self.request["inode"] += 1
+        self.write_request()
+        with self.assertRaises(DRIVER.Refused):
+            with self.bind():
+                self.fail("Different executable accepted")
+
+    def test_stale_parent_and_nonempty_output_refused_before_launch(self):
+        anchor = self.root / "webkit-parent.json"
+        anchor.write_text("{}")
+        anchor.chmod(0o600)
+        with self.assertRaises(DRIVER.Refused):
+            with self.bind():
+                self.fail("Stale invocation accepted")
+        anchor.unlink()
+        self.result_path.write_text("old")
+        with self.assertRaises(DRIVER.Refused):
+            with self.bind():
+                self.fail("Old output accepted")
+
+    def test_replaced_executable_and_result_are_refused(self):
+        with self.bind() as bound:
+            replacement = self.root / "replacement"
+            replacement.write_bytes(b"Different synthetic file")
+            replacement.chmod(0o700)
+            replacement.replace(self.executable)
+            with self.assertRaises(DRIVER.Refused):
+                bound.verify()
+        # Restore the new executable's explicit binding for the separate output race.
+        self.request["inode"] = self.executable.stat().st_ino
+        self.write_request()
+        with self.bind() as bound:
+            replacement.touch(mode=0o600)
+            replacement.replace(self.result_path)
+            with self.assertRaises(DRIVER.Refused):
+                bound.write_result(DRIVER.initial_result())
+
+    def test_fresh_anchor_must_name_the_same_process_and_executable(self):
+        process = Harness().process
+        anchor_path = self.root / "webkit-parent.json"
+        now = time.time_ns() // 1000
+        anchor = {key: self.request[key] for key in ("schemaVersion", "uid", "executable", "device", "inode", "uuid")}
+        anchor.update(pid=process.pid, startSeconds=now // 1_000_000 - 1,
+                      startMicroseconds=0, boundaryMicroseconds=now)
+        with self.bind() as bound:
+            anchor_path.write_text(json.dumps(anchor))
+            anchor_path.chmod(0o600)
+            bound.verify_process(process)
+            anchor["pid"] += 1
+            anchor_path.write_text(json.dumps(anchor))
+            with self.assertRaises(DRIVER.Refused):
+                bound.verify_process(process)
+
+    def test_launch_preserves_original_spelling_while_identity_uses_canonical_path(self):
+        alias = self.root / "launch-alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        original = str(alias / "package-application-check")
+        self.request["executable"] = original
+        self.write_request()
+        h = Harness()
+        h.request = self.request
+        h.target_path = str(self.executable)
+        h.module = Module(str(self.executable), self.request["uuid"])
+        h.process.threads[0].frames = [Frame(h.module)]
+        with self.bind() as bound:
+            now = time.time_ns() // 1000
+            anchor = {key: self.request[key] for key in ("schemaVersion", "uid", "device", "inode", "uuid")}
+            anchor.update(executable=str(self.executable), pid=h.process.pid,
+                          startSeconds=now // 1_000_000 - 1, startMicroseconds=0, boundaryMicroseconds=now)
+            parent = self.root / "webkit-parent.json"
+            parent.write_text(json.dumps(anchor))
+            parent.chmod(0o600)
+            result = DRIVER.execute(h, h.api, bound.request, bound.verify_process, monotonic=lambda: h.clock)
+        self.assert_result_shape(result)
+        self.assertEqual(result["status"], "first-stop")
+        self.assertEqual(result["frames"][0]["image"], "check")
+        self.assertEqual(h.target_calls, [original])
+        self.assertEqual(h.launch_info.args, [original, DRIVER.MODE])
+        self.assertEqual(DRIVER.file_path(h.launch_info.executable), original)
+        self.assertEqual(len(h.launch_calls), 1)
+
+    def test_duplicate_and_nonfinite_request_json_refused(self):
+        for text in ('{"schemaVersion":1,"schemaVersion":1}', '{"value":NaN}'):
+            with self.subTest(text=text):
+                self.request_path.write_text(text)
+                with self.assertRaises(DRIVER.Refused):
+                    with self.bind():
+                        self.fail("Ambiguous request accepted")
+
+    def test_main_writes_only_diagnostic_result_for_target_zero(self):
+        h = Harness()
+        h.request = self.request
+        h.target_path = self.request["executable"]
+        h.module = Module(h.target_path, self.request["uuid"])
+        h.process.state, h.process.exit_status = h.api.eStateExited, 0
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict("sys.modules", {"lldb": h.api}):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                returned = DRIVER.main(h, str(self.request_path))
+        self.assertIsNone(returned)
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+        result = json.loads(self.result_path.read_text())
+        self.assert_result_shape(result)
+        self.assertEqual((result["status"], result["inferior"]["exitStatus"]), ("exited", 0))
+        self.assertEqual(len(h.launch_calls), 1)
+        self.assertNotIn("success", result)
+
+    def test_main_refusal_emits_no_error_text_or_output(self):
+        self.request_path.chmod(0o644)
+        h = Harness()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict("sys.modules", {"lldb": h.api}):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                DRIVER.main(h, str(self.request_path))
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+        self.assertEqual(self.result_path.read_bytes(), b"")
+        self.assertEqual(h.launch_calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

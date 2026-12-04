@@ -14,6 +14,207 @@ private final class InvocationCount: @unchecked Sendable {
     var value: Int { lock.lock(); defer { lock.unlock() }; return count }
 }
 
+// The diagnostic supervisor never touches AppKit/WebKit and always fails the
+// qualification gate, even when its one debugged target exits successfully.
+@MainActor private enum WebKitFirstStopDiagnostic {
+    static let mode = "--webkit-profile-first-stop-diagnostic"
+    private enum Refusal: Error { case unavailable }
+    private struct Observation: Codable {
+        enum Status: String, Codable { case unavailable, firstStop = "first-stop", exited, timeout }
+        enum Reason: String, Codable { case none, settings, request, identity, launch, bounds, stop, driver }
+        enum Stop: String, Codable { case none, exception, signal, breakpoint, other }
+        struct Inferior: Codable {
+            enum State: String, Codable { case notLaunched = "not-launched", running, stopped, crashed, exited, unknown }
+            enum Termination: String, Codable { case none, requested, confirmed, unconfirmed }
+            let state: State
+            let exitStatus: Int?
+            let termination: Termination
+            let settled: Bool
+            private enum CodingKeys: String, CodingKey { case state, exitStatus, termination, settled }
+            func encode(to encoder: Encoder) throws {
+                var value = encoder.container(keyedBy: CodingKeys.self)
+                try value.encode(state, forKey: .state)
+                try value.encode(exitStatus, forKey: .exitStatus)
+                try value.encode(termination, forKey: .termination)
+                try value.encode(settled, forKey: .settled)
+            }
+        }
+        struct Frame: Codable {
+            enum Image: String, Codable {
+                case check, webkit, javascriptcore, corefoundation, appkit, foundation, kernel, pthread, dispatch, objc
+                case swiftConcurrency = "swift-concurrency", swiftCore = "swift-core", dyld, other
+            }
+            enum Symbol: String, Codable {
+                case mainRunLoop = "main-run-loop", assertion, abort, signal, dispatch, runLoop = "run-loop", appLoop = "app-loop", other
+            }
+            enum Source: String, Codable { case none, check }
+            let index: Int
+            let image: Image
+            let symbol: Symbol
+            let source: Source
+            let line: Int
+            let uuid: String?
+            let imageOffset: Int64?
+            private enum CodingKeys: String, CodingKey { case index, image, symbol, source, line, uuid, imageOffset }
+            func encode(to encoder: Encoder) throws {
+                var value = encoder.container(keyedBy: CodingKeys.self)
+                try value.encode(index, forKey: .index)
+                try value.encode(image, forKey: .image)
+                try value.encode(symbol, forKey: .symbol)
+                try value.encode(source, forKey: .source)
+                try value.encode(line, forKey: .line)
+                try value.encode(uuid, forKey: .uuid)
+                try value.encode(imageOffset, forKey: .imageOffset)
+            }
+        }
+        let schemaVersion: Int
+        let status: Status
+        let reason: Reason
+        let launchCount: Int
+        let firstStop: Stop
+        let frames: [Frame]
+        let inferior: Inferior
+    }
+    static func enter(driver: String) -> Never {
+        do { try run(driver: driver) }
+        catch { emit(["schemaVersion": 1, "status": "diagnostic-only", "reason": "supervisor-unavailable"]) }
+        // LLDB success is never direct-cold acceptance or permission to sign.
+        exit(70)
+    }
+    private static func emit(_ value: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), data.count <= 16_384 else { return }
+        FileHandle.standardOutput.write(Data("WEBKIT_FIRST_STOP_DIAGNOSTIC: ".utf8) + data + Data("\n".utf8))
+    }
+    private static func imageUUID() throws -> String {
+        guard let header = _dyld_get_image_header(0), header.pointee.magic == UInt32(MH_MAGIC_64),
+              header.pointee.filetype == UInt32(MH_EXECUTE), (1...256).contains(header.pointee.ncmds),
+              (8...1_048_576).contains(header.pointee.sizeofcmds) else { throw Refusal.unavailable }
+        let commands = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+        let total = Int(header.pointee.sizeofcmds)
+        var offset = 0, found: UUID?
+        for _ in 0..<header.pointee.ncmds {
+            guard total - offset >= MemoryLayout<load_command>.size else { throw Refusal.unavailable }
+            let pointer = commands.advanced(by: offset)
+            let command = pointer.loadUnaligned(as: load_command.self)
+            let size = Int(command.cmdsize)
+            guard size >= MemoryLayout<load_command>.size, size <= total - offset, size % 4 == 0 else { throw Refusal.unavailable }
+            if command.cmd == UInt32(LC_UUID) {
+                guard found == nil, size == MemoryLayout<uuid_command>.size else { throw Refusal.unavailable }
+                found = UUID(uuid: pointer.loadUnaligned(as: uuid_command.self).uuid)
+            }
+            offset += size
+        }
+        guard offset == total, let found else { throw Refusal.unavailable }
+        return found.uuidString
+    }
+    private static func run(driver: String) throws {
+        guard getuid() == geteuid(), let executable = Bundle.main.executableURL,
+              let resolved = executable.path.withCString({ Darwin.realpath($0, nil) }) else { throw Refusal.unavailable }
+        defer { Darwin.free(resolved) }
+        guard let path = String(validatingCString: resolved), path.hasSuffix("/package-application-check"),
+              let launchPath = CommandLine.arguments.first, launchPath.hasPrefix("/"),
+              let launchResolved = launchPath.withCString({ Darwin.realpath($0, nil) }) else { throw Refusal.unavailable }
+        defer { Darwin.free(launchResolved) }
+        guard String(validatingCString: launchResolved) == path else { throw Refusal.unavailable }
+        let rootURL = URL(fileURLWithPath: path).deletingLastPathComponent()
+        let cwd = FileManager.default.currentDirectoryPath
+        guard driver == cwd + "/Checks/PackageApplication/lldb_first_stop.py",
+              URL(fileURLWithPath: driver).resolvingSymlinksInPath().path == driver else { throw Refusal.unavailable }
+        var descriptors: [Int32] = []
+        defer { descriptors.reversed().forEach { close($0) } }
+        func pin(_ path: String, flags: Int32) throws -> Int32 {
+            let fd = open(path, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { throw Refusal.unavailable }
+            descriptors.append(fd); return fd
+        }
+        func same(_ fd: Int32, _ path: String, directory: Bool = false) throws -> stat {
+            var held = stat(), named = stat()
+            guard fstat(fd, &held) == 0, lstat(path, &named) == 0,
+                  held.st_dev == named.st_dev, held.st_ino == named.st_ino,
+                  held.st_uid == getuid(), held.st_mode == named.st_mode, held.st_nlink == named.st_nlink,
+                  held.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG), held.st_mode & 0o022 == 0,
+                  (directory ? held.st_mode & 0o777 == 0o700 : held.st_nlink == 1) else { throw Refusal.unavailable }
+            return held
+        }
+        let rootFD = try pin(rootURL.path, flags: O_RDONLY | O_DIRECTORY)
+        _ = try same(rootFD, rootURL.path, directory: true)
+        let executableFD = try pin(path, flags: O_RDONLY)
+        let executableInfo = try same(executableFD, path)
+        guard executableInfo.st_mode & 0o100 != 0 else { throw Refusal.unavailable }
+        let driverFD = try pin(driver, flags: O_RDONLY)
+        _ = try same(driverFD, driver)
+        func make(_ name: String) throws -> (URL, Int32) {
+            let url = rootURL.appendingPathComponent(name)
+            let fd = openat(rootFD, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw Refusal.unavailable }
+            descriptors.append(fd)
+            let info = try same(fd, url.path)
+            guard info.st_mode & 0o777 == 0o600, info.st_size == 0 else { throw Refusal.unavailable }
+            return (url, fd)
+        }
+        let (requestURL, requestFD) = try make("webkit-lldb-request.json")
+        let (resultURL, resultFD) = try make("webkit-lldb-result.json")
+        let originalEnvironment = ProcessInfo.processInfo.environment
+        var environment: [String: String] = [:]
+        for key in ["HOME", "USER", "LOGNAME", "PATH"] {
+            guard let value = originalEnvironment[key], !value.isEmpty, !value.contains("\0") else { throw Refusal.unavailable }
+            environment[key] = value
+        }
+        guard environment["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin" else { throw Refusal.unavailable }
+        let request: [String: Any] = ["schemaVersion": 1, "executable": launchPath, "canonicalExecutable": path,
+            "device": Int64(executableInfo.st_dev), "inode": UInt64(executableInfo.st_ino), "uuid": try imageUUID(),
+            "uid": getuid(), "workingDirectory": cwd, "environment": environment]
+        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        guard data.count <= 16_384 else { throw Refusal.unavailable }
+        let input = FileHandle(fileDescriptor: requestFD, closeOnDealloc: false)
+        try input.write(contentsOf: data); try input.synchronize()
+        func pythonString(_ value: String) throws -> String {
+            let encoded = try JSONSerialization.data(withJSONObject: [value], options: [.withoutEscapingSlashes])
+            guard let text = String(data: encoded, encoding: .utf8) else { throw Refusal.unavailable }
+            return String(text.dropFirst().dropLast())
+        }
+        let command = "script import runpy; runpy.run_path(" + (try pythonString(driver))
+            + ", init_globals={'lldb_debugger': lldb.debugger, 'request_path': " + (try pythonString(requestURL.path)) + "})"
+        var helper: [String: Any] = ["settled": false, "timedOut": false, "exitStatus": NSNull()]
+        do {
+            let status = try TransientHelper.run(URL(fileURLWithPath: "/usr/bin/xcrun"),
+                ["lldb", "--batch", "--no-lldbinit", "--source-quietly", "-o", command],
+                directory: rootURL, log: URL(fileURLWithPath: "/dev/null"), timeout: 75)
+            helper = ["settled": true, "timedOut": false, "exitStatus": status]
+        } catch let value as TransientHelper.Unconfirmed {
+            helper = ["settled": value.settled, "timedOut": value.timedOut, "exitStatus": NSNull()]
+        } catch { /* No arbitrary helper error is published. */ }
+        var output: [String: Any] = ["schemaVersion": 1, "status": "diagnostic-only", "helper": helper,
+            "brokeredProcessSettlement": "unconfirmed", "observation": NSNull()]
+        do {
+            _ = try same(rootFD, rootURL.path, directory: true)
+            _ = try same(executableFD, path); _ = try same(driverFD, driver)
+            let before = try same(resultFD, resultURL.path)
+            guard before.st_mode & 0o777 == 0o600, before.st_size > 0, before.st_size <= 16_384 else { throw Refusal.unavailable }
+            let bytes = try FileHandle(fileDescriptor: resultFD, closeOnDealloc: false).read(upToCount: 16_385) ?? Data()
+            let after = try same(resultFD, resultURL.path)
+            guard bytes.count == Int(before.st_size), before.st_size == after.st_size,
+                  before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+                  before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec else { throw Refusal.unavailable }
+            let value = try JSONDecoder().decode(Observation.self, from: bytes)
+            guard value.schemaVersion == 1, (0...1).contains(value.launchCount), value.frames.count <= 24,
+                  value.inferior.exitStatus.map({ (-1...255).contains($0) }) ?? true,
+                  value.inferior.settled == (value.inferior.state == .exited || value.inferior.state == .notLaunched),
+                  value.frames.enumerated().allSatisfy({ index, frame in
+                      frame.index == index && (0...1_000_000).contains(frame.line)
+                          && (frame.source == .none ? frame.line == 0 : frame.line > 0 && frame.image == .check)
+                          && ((frame.uuid == nil && frame.imageOffset == nil)
+                              || (frame.image != .other && frame.uuid.map({ UUID(uuidString: $0)?.uuidString == $0 }) == true
+                                  && frame.imageOffset.map({ (0...Int64(1 << 40)).contains($0) }) == true))
+                  }) else { throw Refusal.unavailable }
+            // Only declared typed fields reach the log, never an unknown key,
+            // arbitrary string, path or raw Python/debugger error.
+            output["observation"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
+        } catch { output["reason"] = "result-unavailable" }
+        emit(output)
+    }
+}
+
 // This separate role uses the same check executable for parent and seed child.
 // XCTest and installed/signed-app qualification remain separate scopes.
 @MainActor private enum WebKitProfileCheck {
@@ -464,6 +665,10 @@ private final class InvocationCount: @unchecked Sendable {
 // AppKit launch is process-global. Other tests construct windows, so exercise
 // this lifecycle in its own process, like the existing native editing checks.
 MainActor.assumeIsolated {
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    if arguments.count == 2, arguments[0] == WebKitFirstStopDiagnostic.mode {
+        WebKitFirstStopDiagnostic.enter(driver: arguments[1])
+    }
     if Array(CommandLine.arguments.dropFirst()) == [WebKitProfileCheck.mode] {
         WebKitProfileCheck.enter()
     }
