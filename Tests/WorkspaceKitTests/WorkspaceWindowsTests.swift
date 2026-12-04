@@ -3,6 +3,7 @@ import AppKit
 import WebKit
 import XCTest
 import ClientCore
+import PackageInstallerKit
 import Darwin
 @testable import HostSetupKit
 @testable import WorkspaceKit
@@ -576,8 +577,10 @@ import Darwin
             }
         }
         let seedChild = ProcessInfo.processInfo.environment[requestVariable] != nil
-        if seedChild { checkpoint("child-entry") }
-        _ = NSApplication.shared
+        if seedChild {
+            checkpoint("child-entry")
+            _ = PackageApplication.shared
+        } else { _ = NSApplication.shared }
         if seedChild { checkpoint("appkit-ready") }
         struct SeedRequest: Codable, Equatable {
             let schemaVersion: Int
@@ -747,8 +750,11 @@ import Darwin
         do {
             // This owner already bounds and reaps its exact process group. Its
             // timeout/unknown result is failure, never permission to delete.
+            let account = try PackageAccount.current()
+            guard account.uid == selected.uid else { throw refused("The seed account changed before launch") }
             let status = try TransientHelper.run(URL(fileURLWithPath: "/usr/bin/env"),
-                [requestVariable + "=" + rootURL.appendingPathComponent("request.json").path,
+                ["-i", "HOME=\(account.home)", "USER=\(account.name)", "LOGNAME=\(account.name)",
+                 "PATH=/usr/bin:/bin:/usr/sbin:/sbin", requestVariable + "=" + rootURL.appendingPathComponent("request.json").path,
                  executable.path, "-XCTest",
                  "WorkspaceKitTests.WorkspaceWindowsTests/testActualWebKitEnumerationAndRemovalOfForgottenNamedProfiles", bundle.path],
                 directory: rootURL, log: rootURL.appendingPathComponent("seed.log"),
