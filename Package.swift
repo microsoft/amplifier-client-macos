@@ -24,7 +24,7 @@ let package = Package(
                           resources: [.copy("Resources")],
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"], .when(platforms: [.macOS]))]),
         .testTarget(name: "ClientCoreTests", dependencies: ["ClientCore"]),
-        .testTarget(name: "WorkspaceKitTests", dependencies: ["WorkspaceKit", "ClientCore", "HostSetupKit", "PackageInstallerKit"]),
+        .testTarget(name: "WorkspaceKitTests", dependencies: ["WorkspaceKit", "ClientCore"]),
         .testTarget(name: "HostSetupKitTests", dependencies: ["HostSetupKit", "ClientCore"]),
         .testTarget(name: "PackageInstallerKitTests", dependencies: ["PackageInstallerKit", "ClientCore"], resources: [.copy("Fixtures")])
     ])
