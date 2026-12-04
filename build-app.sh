@@ -78,6 +78,7 @@ else
     if ! python3 -I -B - "$tempo_check_dir" 2>/dev/null <<'PY'
 import calendar
 import datetime
+import errno
 import json
 import os
 import pwd
@@ -234,37 +235,64 @@ def identity(info):
             info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def read_at(directory, name, limit, mode=None):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    with os.fdopen(fd, "rb") as source:
-        before = os.fstat(source.fileno())
-        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_nlink != 1
-                or before.st_mode & 0o022 or (mode is not None and stat.S_IMODE(before.st_mode) != mode)):
-            raise Unavailable("identity-unavailable")
+def io(context, operation, *args, **kwargs):
+    # Every context is a source-owned role/operation, never a path or input key.
+    try:
+        return operation(*args, **kwargs)
+    except OSError as error:
+        kind = {errno.ENOENT: "missing", errno.EACCES: "permission", errno.EPERM: "permission",
+                errno.ELOOP: "symlink", errno.ENOTDIR: "not-directory", errno.EIO: "io",
+                errno.EBADF: "descriptor", errno.ESTALE: "stale", errno.EMFILE: "descriptor-limit",
+                errno.ENFILE: "descriptor-limit", errno.EINTR: "interrupted"}.get(error.errno, "other")
+        raise Unavailable(context + "-" + kind) from None
+
+
+def read_at(directory, name, limit, mode=None, *, context):
+    fd = io(context + "-open", os.open, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with io(context + "-stream", os.fdopen, fd, "rb") as source:
+        before = io(context + "-before-stat", os.fstat, source.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise Unavailable(context + "-kind")
+        if before.st_uid != os.getuid():
+            raise Unavailable(context + "-owner")
+        if before.st_nlink != 1:
+            raise Unavailable(context + "-links")
+        if before.st_mode & 0o022:
+            raise Unavailable(context + "-writable")
+        if mode is not None and stat.S_IMODE(before.st_mode) != mode:
+            raise Unavailable(context + "-private-mode")
         if not 0 < before.st_size <= limit:
-            raise Unavailable("bounds")
-        raw = source.read(limit + 1)
-        after = os.fstat(source.fileno())
-        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
-        if identity(before) != identity(after) or identity(after) != identity(named) or len(raw) != before.st_size:
-            raise Unavailable("identity-unavailable")
+            raise Unavailable(context + "-size-bound")
+        raw = io(context + "-read", source.read, limit + 1)
+        after = io(context + "-after-stat", os.fstat, source.fileno())
+        named = io(context + "-named-stat", os.stat, name, dir_fd=directory, follow_symlinks=False)
+        if identity(before) != identity(after):
+            raise Unavailable(context + "-read-identity")
+        if identity(after) != identity(named):
+            raise Unavailable(context + "-named-identity")
+        if len(raw) != before.st_size:
+            raise Unavailable(context + "-read-length")
         return raw
 
 
 def collect(root):
     held = []
     directories = []
-    def directory(name, parent=None, private=False):
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    def directory(name, parent=None, private=False, *, context):
+        fd = io(context + "-open", os.open, name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         held.append(fd)
-        info = os.fstat(fd)
-        if info.st_uid != os.getuid() or (private and stat.S_IMODE(info.st_mode) != 0o700) or info.st_mode & 0o022:
-            raise Unavailable("identity-unavailable")
-        directories.append((fd, parent, name, info))
+        info = io(context + "-stat", os.fstat, fd)
+        if info.st_uid != os.getuid():
+            raise Unavailable(context + "-owner")
+        if private and stat.S_IMODE(info.st_mode) != 0o700:
+            raise Unavailable(context + "-private-mode")
+        if info.st_mode & 0o022:
+            raise Unavailable(context + "-writable")
+        directories.append((fd, parent, name, info, context))
         return fd
     try:
-        root_fd = directory(root, private=True)
-        anchor = DECODER.decode(read_at(root_fd, "webkit-parent.json", 8192, 0o600).decode("utf-8"))
+        root_fd = directory(root, private=True, context="check-root")
+        anchor = DECODER.decode(read_at(root_fd, "webkit-parent.json", 8192, 0o600, context="private-anchor").decode("utf-8"))
         limits = {"schemaVersion": (1, 1), "pid": (1, (1 << 31) - 1),
                   "uid": (0, (1 << 32) - 1), "device": (-(1 << 31), (1 << 31) - 1),
                   "inode": (1, (1 << 64) - 1), "startSeconds": (1, (1 << 63) - 1),
@@ -298,11 +326,11 @@ def collect(root):
             raise Unavailable("anchor-path-bound")
         if os.path.basename(executable) != "package-application-check":
             raise Unavailable("anchor-path-name")
-        if os.path.realpath(executable) != executable:
+        if io("anchor-path-resolve", os.path.realpath, executable) != executable:
             raise Unavailable("anchor-path-canonical")
-        executable_fd = os.open("package-application-check", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+        executable_fd = io("anchor-executable-open", os.open, "package-application-check", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
         held.append(executable_fd)
-        executable_info = os.fstat(executable_fd)
+        executable_info = io("anchor-executable-stat", os.fstat, executable_fd)
         if not stat.S_ISREG(executable_info.st_mode):
             raise Unavailable("anchor-executable-kind")
         if executable_info.st_uid != os.getuid():
@@ -313,21 +341,21 @@ def collect(root):
             raise Unavailable("anchor-executable-mode")
         if (executable_info.st_dev, executable_info.st_ino) != (anchor["device"], anchor["inode"]):
             raise Unavailable("anchor-executable-identity")
-        if identity(os.stat(executable, follow_symlinks=False)) != identity(executable_info):
+        if identity(io("anchor-executable-named-stat", os.stat, executable, follow_symlinks=False)) != identity(executable_info):
             raise Unavailable("anchor-executable-named-identity")
-        if identity(os.stat(os.path.dirname(executable), follow_symlinks=False)) != identity(os.fstat(root_fd)):
+        if identity(io("anchor-parent-named-stat", os.stat, os.path.dirname(executable), follow_symlinks=False)) != identity(io("anchor-parent-held-stat", os.fstat, root_fd)):
             raise Unavailable("anchor-parent-identity")
         now = time.time_ns() // 1000
         if anchor["startSeconds"] * 1_000_000 + anchor["startMicroseconds"] > anchor["boundaryMicroseconds"]:
             raise Unavailable("anchor-birth-after-boundary")
         if anchor["boundaryMicroseconds"] > now:
             raise Unavailable("anchor-boundary-after-collection")
-        reports = directory(pwd.getpwuid(os.getuid()).pw_dir)
-        for part in ("Library", "Logs", "DiagnosticReports"):
-            reports = directory(part, reports)
+        reports = directory(pwd.getpwuid(os.getuid()).pw_dir, context="home")
+        for part, context in (("Library", "library"), ("Logs", "logs"), ("DiagnosticReports", "diagnostic-reports")):
+            reports = directory(part, reports, context=context)
         matched = []
         candidates = 0
-        with os.scandir(reports) as entries:
+        with io("report-scan-open", os.scandir, reports) as entries:
             for count, entry in enumerate(entries, 1):
                 if count > 256:
                     raise Unavailable("bounds")
@@ -336,14 +364,19 @@ def collect(root):
                 candidates += 1
                 if candidates > 8:
                     raise Unavailable("bounds")
-                result = report(read_at(reports, entry.name, 2 * 1024 * 1024), anchor, now, os.path.realpath)
+                result = report(read_at(reports, entry.name, 2 * 1024 * 1024, context="report-file"), anchor, now,
+                                lambda value: io("report-path-resolve", os.path.realpath, value))
                 if result is not None:
                     matched.append(result)
-        for fd, parent, name, before in directories:
-            if identity(before) != identity(os.fstat(fd)) or identity(before) != identity(os.stat(name, dir_fd=parent, follow_symlinks=False)):
-                raise Unavailable("identity-unavailable")
-        if identity(executable_info) != identity(os.fstat(executable_fd)) or identity(executable_info) != identity(os.stat(executable, follow_symlinks=False)):
-            raise Unavailable("identity-unavailable")
+        for fd, parent, name, before, context in directories:
+            if identity(before) != identity(io("final-directory-" + context + "-held-stat", os.fstat, fd)):
+                raise Unavailable("final-directory-" + context + "-held-identity")
+            if identity(before) != identity(io("final-directory-" + context + "-named-stat", os.stat, name, dir_fd=parent, follow_symlinks=False)):
+                raise Unavailable("final-directory-" + context + "-named-identity")
+        if identity(executable_info) != identity(io("final-executable-held-stat", os.fstat, executable_fd)):
+            raise Unavailable("final-executable-held-identity")
+        if identity(executable_info) != identity(io("final-executable-named-stat", os.stat, executable, follow_symlinks=False)):
+            raise Unavailable("final-executable-named-identity")
         if len(matched) != 1:
             raise Unavailable("ambiguous" if matched else "no-match")
         return matched[0]
