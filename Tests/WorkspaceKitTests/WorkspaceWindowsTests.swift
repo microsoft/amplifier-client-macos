@@ -565,7 +565,20 @@ import Darwin
         XCTAssertEqual(reads, 2)
     }
     func testActualWebKitEnumerationAndRemovalOfForgottenNamedProfiles() async throws {
+        let requestVariable = "AMPLIFIER_WEBKIT_SEED_REQUEST"
+        let checkpointStages: Set<String> = ["child-entry", "appkit-ready", "request-validated", "initial-inventory",
+                                             "cookie-completion", "seed-readback", "completion-receipt"]
+        func checkpoint(_ stage: String) {
+            guard checkpointStages.contains(stage) else { return }
+            let bytes = Array("WEBKIT_SEED_CHECKPOINT stage=\(stage)\n".utf8)
+            bytes.withUnsafeBytes { buffer in
+                _ = Darwin.write(STDERR_FILENO, buffer.baseAddress, buffer.count)
+            }
+        }
+        let seedChild = ProcessInfo.processInfo.environment[requestVariable] != nil
+        if seedChild { checkpoint("child-entry") }
         _ = NSApplication.shared
+        if seedChild { checkpoint("appkit-ready") }
         struct SeedRequest: Codable, Equatable {
             let schemaVersion: Int
             let nonce: String
@@ -588,7 +601,6 @@ import Darwin
         let childStages: Set<String> = ["initial-inventory", "cookie-completion", "seed-readback", "completion-receipt"]
         let diagnosticDomains: Set<String> = ["SyntheticWebKitSeed", NSPOSIXErrorDomain, NSCocoaErrorDomain, "WKWebSiteDataStore", "other"]
         let bundle = Bundle(for: WorkspaceWindowsTests.self).bundleURL.resolvingSymlinksInPath()
-        let requestVariable = "AMPLIFIER_WEBKIT_SEED_REQUEST"
         func refused(_ message: String) -> NSError {
             NSError(domain: "SyntheticWebKitSeed", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
         }
@@ -674,11 +686,14 @@ import Darwin
                   try fileInfo(output, name: "receipt.json", root: root).st_size == 0 else {
                 throw refused("Seed request is not bound to its original empty exchange")
             }
+            checkpoint("request-validated")
             var stage = "initial-inventory"
             do {
+                checkpoint(stage)
                 let before = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
                 guard Set(selected.identifiers).isDisjoint(with: before) else { throw refused("Seed identifiers already exist") }
                 stage = "cookie-completion"
+                checkpoint(stage)
                 for identifier in selected.identifiers {
                     let store = WKWebsiteDataStore(forIdentifier: identifier)
                     let cookie = try XCTUnwrap(HTTPCookie(properties: [.domain: "workspace.example.test", .path: "/",
@@ -688,12 +703,14 @@ import Darwin
                     }
                 }
                 stage = "seed-readback"
+                checkpoint(stage)
                 let after = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
                 guard Set(selected.identifiers).isSubset(of: after), before.isSubset(of: after),
                       try read(input, name: "request.json", root: root) == original else {
                     throw refused("The child did not retain the exact seeded identifiers and request")
                 }
                 stage = "completion-receipt"
+                checkpoint(stage)
                 try write(JSONEncoder().encode(SeedReceipt(request: selected, completed: true)),
                           fd: output, name: "receipt.json", root: root)
             } catch {
@@ -737,6 +754,31 @@ import Darwin
                 directory: rootURL, log: rootURL.appendingPathComponent("seed.log"),
                 pidFile: rootURL.appendingPathComponent("seed.pid"), timeout: 30)
             childStatus = status; stage = "child-exit"
+            // Observe only after the existing helper confirms a settled exit.
+            // A missing or partial checkpoint remains unknown, never completion.
+            do {
+                let before = try fileInfo(log, name: "seed.log", root: root)
+                guard before.st_size >= 0 else { throw refused("Invalid seed log size") }
+                let handle = FileHandle(fileDescriptor: log, closeOnDealloc: false)
+                try handle.seek(toOffset: 0)
+                let prefix = try handle.read(upToCount: 8192) ?? Data()
+                let after = try fileInfo(log, name: "seed.log", root: root)
+                guard after.st_size == before.st_size, prefix.count == Int(min(before.st_size, 8192)) else {
+                    throw refused("Seed log changed while being read")
+                }
+                var observed: [String] = []
+                let marker = "WEBKIT_SEED_CHECKPOINT stage="
+                // Drop the final segment so an unterminated prefix cannot match.
+                for line in prefix.split(separator: 0x0A, omittingEmptySubsequences: false).dropLast() {
+                    guard let text = String(data: Data(line), encoding: .utf8), text.hasPrefix(marker) else { continue }
+                    let value = String(text.dropFirst(marker.count))
+                    if checkpointStages.contains(value), !observed.contains(value) { observed.append(value) }
+                }
+                let stages = observed.isEmpty ? "unknown" : observed.joined(separator: ",")
+                print("WEBKIT_SEED_CHECKPOINTS stages=\(stages) bytes=\(before.st_size) truncated=\(before.st_size > 8192)")
+            } catch {
+                print("WEBKIT_SEED_CHECKPOINTS stages=unknown bytes=unknown truncated=unknown")
+            }
             if status != 0 {
                 if let bytes = try? read(output, name: "receipt.json", root: root),
                    let fields = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
@@ -794,7 +836,7 @@ import Darwin
                 let timedOut = childStatus == nil ? "unknown" : "false"
                 print("WEBKIT_SEED_FAILURE stage=\(stage) status=\(status) settled=\(settled) timedOut=\(timedOut) domain=\(detail.domain) code=\(detail.code)")
             }
-            print("WEBKIT_SEED_EVIDENCE_RETAINED \(rootURL.path)")
+            print("WEBKIT_SEED_EVIDENCE_RETAINED")
             throw error
         }
         do {
@@ -805,7 +847,7 @@ import Darwin
             try FileManager.default.removeItem(at: rootURL)
         } catch {
             let detail = diagnostic(error)
-            print("WEBKIT_SEED_EXCHANGE_CLEANUP_FAILED domain=\(detail.domain) code=\(detail.code) \(rootURL.path)")
+            print("WEBKIT_SEED_EXCHANGE_CLEANUP_FAILED domain=\(detail.domain) code=\(detail.code)")
             throw error
         }
     }
