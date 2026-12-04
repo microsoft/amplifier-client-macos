@@ -15,6 +15,26 @@ final class SoftwareUseTests: XCTestCase {
         let file = root.appendingPathComponent("program")
         try Data("synthetic executable identity".utf8).write(to: file)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: file.path)
+        // Bounded admission diagnostics only: no paths, executable bytes or changed assertions.
+        let savedErrno = errno
+        defer { errno = savedErrno }
+        let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let openError = descriptor < 0 ? errno : 0
+        var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        var pathResult: Int32 = -1, pathError: Int32 = 0
+        var opened = stat(), named = stat()
+        var identitiesReadable = false
+        if descriptor >= 0 {
+            errno = 0
+            pathResult = bytes.withUnsafeMutableBytes { fcntl(descriptor, F_GETPATH, $0.baseAddress!) }
+            pathError = errno
+            identitiesReadable = fstat(descriptor, &opened) == 0 && lstat(file.path, &named) == 0
+            close(descriptor)
+        }
+        let pathAvailable = pathResult == 0 && bytes.contains(0) && bytes.first != 0
+        let observed = pathAvailable ? String(cString: bytes) : ""
+        let resolvedEqual = pathAvailable && URL(fileURLWithPath: observed).resolvingSymlinksInPath().path == file.resolvingSymlinksInPath().path
+        print("EXECUTABLE_LEASE_PATH openOK=\(descriptor >= 0) openErrno=\(openError) fgetpathResult=\(pathResult) fgetpathErrno=\(pathError) identitiesReadable=\(identitiesReadable) deviceEqual=\(identitiesReadable && opened.st_dev == named.st_dev) inodeEqual=\(identitiesReadable && opened.st_ino == named.st_ino) rawEqual=\(pathAvailable && observed == file.path) resolvedEqual=\(resolvedEqual) inputResolved=\(file.resolvingSymlinksInPath().path == file.path)")
         return file
     }
 

@@ -566,41 +566,81 @@ import ClientCore
         _ = NSApplication.shared
         let (service, target) = try destination()
         let owned = Set([WorkspaceWindow.profileIdentifier(target), UUID()])
-        // Scope the OS seam to these two test-created IDs. Other tests' or
-        // users' stores are never cleanup targets, including the default.
-        let manager = WorkspaceWindows(fetchProfileIdentifiers: {
-            let identifiers = await WKWebsiteDataStore.allDataStoreIdentifiers
-            return identifiers.filter { owned.contains($0) }
-        }, removeProfile: { try await WKWebsiteDataStore.remove(forIdentifier: $0) })
+        weak var seedOwner: WorkspaceWindows?
+        weak var seedPage: WKWebView?
+        let seedStores = NSHashTable<WKWebsiteDataStore>.weakObjects()
         func cleanOwned() async throws {
             let identifiers = await WKWebsiteDataStore.allDataStoreIdentifiers
             for identifier in identifiers where owned.contains(identifier) {
                 try await WKWebsiteDataStore.remove(forIdentifier: identifier)
             }
         }
-        do {
-            manager.update([service]); manager.open(service)
-            for identifier in owned {
-                let cookie = try XCTUnwrap(HTTPCookie(properties: [.domain: "workspace.example.test", .path: "/",
-                    .name: "synthetic-profile", .value: "test-only"]))
-                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                    autoreleasepool {
-                        WKWebsiteDataStore(forIdentifier: identifier).httpCookieStore.setCookie(cookie) { done.resume() }
-                    }
+        func seedCookie(_ identifier: UUID) async throws {
+            var store: WKWebsiteDataStore? = autoreleasepool { WKWebsiteDataStore(forIdentifier: identifier) }
+            seedStores.add(store!)
+            defer { autoreleasepool { store = nil } }
+            let cookie = try XCTUnwrap(HTTPCookie(properties: [.domain: "workspace.example.test", .path: "/",
+                .name: "synthetic-profile", .value: "test-only"]))
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                autoreleasepool {
+                    store!.httpCookieStore.setCookie(cookie) { done.resume() }
                 }
+            }
+        }
+        func seedProfiles() async throws {
+            var manager: WorkspaceWindows? = WorkspaceWindows()
+            seedOwner = manager
+            defer {
+                autoreleasepool {
+                    do { try manager?.closeForSoftwareRemoval() }
+                    catch { XCTFail("Seed owner teardown also failed: \(error)") }
+                    manager = nil
+                }
+            }
+            let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+            autoreleasepool {
+                manager?.update([service]); manager?.open(service)
+                let controller = NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                    .compactMap { $0.windowController as? WorkspaceWindow }.first
+                seedPage = controller?.webView
+            }
+            XCTAssertNotNil(seedPage)
+            for identifier in owned {
+                try await seedCookie(identifier)
             }
             let before = await WKWebsiteDataStore.allDataStoreIdentifiers
             XCTAssertTrue(owned.isSubset(of: Set(before)))
-            manager.update([])
+        }
+        var firstError: Error?
+        do {
+            try await seedProfiles()
+            // NativeSettingsRemoval uses a fresh owner in its separate app
+            // entry. Release this fixture's seed owners before exercising that
+            // path; neither elapsed time nor a repeated delete proves release.
+            let released = autoreleasepool {
+                (owner: seedOwner == nil, page: seedPage == nil, stores: seedStores.allObjects.isEmpty)
+            }
+            print("WEBKIT_SEED_RELEASE ownerReleased=\(released.owner) pageReleased=\(released.page) storesReleased=\(released.stores)")
+            guard released.owner && released.page && released.stores else {
+                throw NSError(domain: "SyntheticWebKitFixtureLifetime", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "The seed owner, page or data store remains alive"])
+            }
+            // Other tests' or users' stores are never cleanup targets,
+            // including the default store.
+            let manager = WorkspaceWindows(fetchProfileIdentifiers: {
+                let identifiers = await WKWebsiteDataStore.allDataStoreIdentifiers
+                return identifiers.filter { owned.contains($0) }
+            }, removeProfile: { try await WKWebsiteDataStore.remove(forIdentifier: $0) })
             try await manager.clearNamedBrowserProfiles()
             let after = await WKWebsiteDataStore.allDataStoreIdentifiers
             XCTAssertTrue(owned.isDisjoint(with: Set(after)))
-        } catch {
-            try manager.closeForSoftwareRemoval()
-            try await cleanOwned()
-            throw error
+        } catch { firstError = error }
+        do { try await cleanOwned() }
+        catch {
+            if firstError != nil { XCTFail("Owned profile cleanup also failed: \(error)") }
+            else { throw error }
         }
-        try await cleanOwned()
+        if let firstError { throw firstError }
     }
     func testCancellationDuringFinalReadbackCannotReportCompleteRemoval() async {
         let entered = expectation(description: "Final enumeration started")

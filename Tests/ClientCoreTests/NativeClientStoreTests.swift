@@ -14,6 +14,26 @@ final class NativeClientStoreTests: XCTestCase {
         let parent = base.appendingPathComponent("Application Support", isDirectory: true)
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o755])
+        // Bounded admission diagnostics only: no paths, record bytes or changed assertions.
+        let savedErrno = errno
+        defer { errno = savedErrno }
+        let descriptor = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let openError = descriptor < 0 ? errno : 0
+        var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        var pathResult: Int32 = -1, pathError: Int32 = 0
+        var opened = stat(), named = stat()
+        var identitiesReadable = false
+        if descriptor >= 0 {
+            errno = 0
+            pathResult = bytes.withUnsafeMutableBufferPointer { fcntl(descriptor, F_GETPATH, $0.baseAddress!) }
+            pathError = errno
+            identitiesReadable = fstat(descriptor, &opened) == 0 && lstat(parent.path, &named) == 0
+            close(descriptor)
+        }
+        let pathAvailable = pathResult == 0 && bytes.contains(0) && bytes.first != 0
+        let observed = pathAvailable ? String(cString: bytes) : ""
+        let resolvedEqual = pathAvailable && URL(fileURLWithPath: observed).resolvingSymlinksInPath().path == parent.resolvingSymlinksInPath().path
+        print("NATIVE_STORE_PATH openOK=\(descriptor >= 0) openErrno=\(openError) fgetpathResult=\(pathResult) fgetpathErrno=\(pathError) identitiesReadable=\(identitiesReadable) deviceEqual=\(identitiesReadable && opened.st_dev == named.st_dev) inodeEqual=\(identitiesReadable && opened.st_ino == named.st_ino) rawEqual=\(pathAvailable && observed == parent.path) resolvedEqual=\(resolvedEqual) inputResolved=\(parent.resolvingSymlinksInPath().path == parent.path)")
         return parent.appendingPathComponent("Amplifier for Mac", isDirectory: true)
     }
     private func directory(_ folder: URL, mode: mode_t = 0o700) throws {
