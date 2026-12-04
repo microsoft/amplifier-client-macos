@@ -163,6 +163,20 @@ unknown files remain. WebKit enumeration includes forgotten named profiles,
 releases retained pages, refuses active downloads and requires empty readback;
 it makes no claim about default, external or former-bundle stores.
 
+The existing `WorkspaceWindows` fetch holds a public nonpersistent WebKit store
+through each enumeration, including first use in a cold cleanup process. This
+is compatibility context, not a documented caller prerequisite or proof of a
+particular crash cause. At the inspected WebKit revision, the public factory's
+[API object initialization](https://github.com/WebKit/WebKit/blob/8ef35992003753e9c2c546fb355f35a8c5f1ffdb/Source/WebKit/Shared/API/APIObject.cpp#L52)
+reaches the framework's one-time main-run-loop initialization. The context is
+memory-only: our code creates no default or named persistent profile, page,
+navigation, network destination, permission request or policy change. Framework
+allocation, managed-policy IPC and brokered process/session initialization may
+still occur; releasing this store does not prove brokered-process termination.
+The mandatory direct cold check uses this same product fetch for parent and
+seed-child inventories, retains its exact two-profile deletion scope, and checks
+that unrelated identifiers remain. Debugger observations do not qualify it.
+
 The initiating app keeps its existing workspace windows until Launch Services
 accepts the ordinary Installer open. A known rejected open restores that same
 workspace owner; it neither closes windows nor enters Quit or host stop. An

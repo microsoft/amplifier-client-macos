@@ -2,8 +2,6 @@ import AppKit
 import Darwin
 import WebKit
 import ClientCore
-import HostProcess
-import MachO
 @testable import WorkspaceKit
 
 private enum ProgressCheckFailure: Error { case expected, stalled }
@@ -12,262 +10,6 @@ private final class InvocationCount: @unchecked Sendable {
     private var count = 0
     func increment() { lock.lock(); defer { lock.unlock() }; count += 1 }
     var value: Int { lock.lock(); defer { lock.unlock() }; return count }
-}
-
-// The diagnostic supervisor never touches AppKit/WebKit and always fails the
-// qualification gate, even when its one debugged target exits successfully.
-@MainActor private enum WebKitFirstStopDiagnostic {
-    static let mode = "--webkit-profile-first-stop-diagnostic"
-    private enum Refusal: Error { case unavailable }
-    private struct Observation: Codable {
-        enum Status: String, Codable { case unavailable, firstStop = "first-stop", exited, timeout }
-        enum Reason: String, Codable { case none, settings, request, identity, launch, bounds, stop, driver }
-        enum Stop: String, Codable { case none, exception, signal, breakpoint, other }
-        struct Failure: Codable {
-            enum Phase: String, Codable, Hashable { case observation, projection, settlement }
-            enum Category: String, Codable {
-                case missingAPI, typeMismatch = "type", osMissing = "OS-missing", osRefusal = "OS-refusal", other
-            }
-            enum Site: String, Codable {
-                case driverBody = "driver-body", projectionBody = "projection-body", settlementBody = "settlement-body", prelaunch
-                case targetLaunch = "target-launch", launchError = "launch-error", processValid = "process-valid"
-                case processID = "process-id", processUnique = "process-unique", processInfo = "process-info", processUser = "process-user", processIdentity = "process-identity"
-                case observationClock = "observation-clock"
-                case observationEvent = "observation-event", observationWait = "observation-wait", identityCallback = "identity-callback"
-                case anchorOpen = "anchor-open", anchorRead = "anchor-read", anchorDecode = "anchor-decode"
-                case anchorFields = "anchor-fields", anchorClock = "anchor-clock"
-                case eventProcess = "event-process", eventType = "event-type", eventProcessObject = "event-process-object"
-                case eventProcessValid = "event-process-valid", eventProcessID = "event-process-id", eventProcessUnique = "event-process-unique"
-                case eventIdentity = "event-identity", eventState = "event-state", eventRestarted = "event-restarted"
-                case rootHeldStat = "root-held-stat", rootNamedStat = "root-named-stat", rootBinding = "root-binding"
-                case executableHeldStat = "executable-held-stat", executableNamedStat = "executable-named-stat", executableBinding = "executable-binding"
-                case privateHeldStat = "private-held-stat", privateNamedStat = "private-named-stat", privateBinding = "private-binding"
-                case privateReadBefore = "private-read-before", privateReadBound = "private-read-bound", privateReadBytes = "private-read-bytes"
-                case privateReadAfter = "private-read-after", privateReadStability = "private-read-stability"
-                case threadCount = "thread-count", threadBound = "thread-bound", threadAt = "thread-at", threadValid = "thread-valid"
-                case threadStop = "thread-stop", threadUnique = "thread-unique", threadSelected = "thread-selected"
-                case threadSelectedValid = "thread-selected-valid", threadSelectedStop = "thread-selected-stop"
-                case frameAt = "frame-at", frameValid = "frame-valid", frameModule = "frame-module", frameModuleValid = "frame-module-valid"
-                case frameModuleFile = "frame-module-file", frameModulePath = "frame-module-path", frameModuleRealpath = "frame-module-realpath"
-                case frameModuleUUID = "frame-module-uuid", frameSymbol = "frame-symbol", frameStaticSymbol = "frame-static-symbol", frameLineEntry = "frame-line-entry"
-                case frameLineValid = "frame-line-valid", frameLineFile = "frame-line-file", frameLinePath = "frame-line-path", frameLineNumber = "frame-line-number"
-                case framePC = "frame-pc", frameHeader = "frame-header", framePCModule = "frame-pc-module", framePCValid = "frame-pc-valid"
-                case frameHeaderValid = "frame-header-valid", framePCModuleValid = "frame-pc-module-valid"
-                case framePCFile = "frame-pc-file", framePCPath = "frame-pc-path", framePCUUID = "frame-pc-uuid"
-                case framePCAddress = "frame-pc-address", frameHeaderAddress = "frame-header-address"
-                case settleRecoverProcess = "settle-recover-process", settleProcessValid = "settle-process-valid", settleState = "settle-state"
-                case settleKill = "settle-kill", settleKillResult = "settle-kill-result", settleClock = "settle-clock"
-                case settleEvent = "settle-event", settleWait = "settle-wait", settleStateName = "settle-state-name", settleExitStatus = "settle-exit-status"
-            }
-            let phase: Phase
-            let site: Site
-            let category: Category
-        }
-        struct Inferior: Codable {
-            enum State: String, Codable { case notLaunched = "not-launched", running, stopped, crashed, exited, unknown }
-            enum Termination: String, Codable { case none, requested, confirmed, unconfirmed }
-            let state: State
-            let exitStatus: Int?
-            let termination: Termination
-            let settled: Bool
-            private enum CodingKeys: String, CodingKey { case state, exitStatus, termination, settled }
-            func encode(to encoder: Encoder) throws {
-                var value = encoder.container(keyedBy: CodingKeys.self)
-                try value.encode(state, forKey: .state)
-                try value.encode(exitStatus, forKey: .exitStatus)
-                try value.encode(termination, forKey: .termination)
-                try value.encode(settled, forKey: .settled)
-            }
-        }
-        struct Frame: Codable {
-            enum Image: String, Codable {
-                case check, webkit, javascriptcore, corefoundation, appkit, foundation, kernel, pthread, dispatch, objc
-                case swiftConcurrency = "swift-concurrency", swiftCore = "swift-core", dyld, other
-            }
-            enum Symbol: String, Codable {
-                case mainRunLoop = "main-run-loop", assertion, abort, signal, dispatch, runLoop = "run-loop", appLoop = "app-loop", other
-            }
-            enum Source: String, Codable { case none, check }
-            let index: Int
-            let image: Image
-            let symbol: Symbol
-            let source: Source
-            let line: Int
-            let uuid: String?
-            let imageOffset: Int64?
-            let staticSymbol: String?
-            var staticSymbolIsValid: Bool {
-                guard let name = staticSymbol else { return true }
-                return image != .check && image != .other && uuid != nil && imageOffset != nil
-                    && (1...256).contains(name.utf8.count)
-                    && name.range(of: #"\A(?:[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_][A-Za-z0-9_]*(?:::[~]?[A-Za-z_][A-Za-z0-9_]*)*)\z"#, options: .regularExpression) != nil
-                    && name.range(of: #"0[xX][0-9A-Fa-f]|(?<![A-Za-z0-9])[0-9A-Fa-f]{8,}(?![A-Za-z0-9])|(?:^|::)~?operator(?=::|\(|$)"#, options: .regularExpression) == nil
-            }
-            private enum CodingKeys: String, CodingKey { case index, image, symbol, source, line, uuid, imageOffset, staticSymbol }
-            func encode(to encoder: Encoder) throws {
-                var value = encoder.container(keyedBy: CodingKeys.self)
-                try value.encode(index, forKey: .index)
-                try value.encode(image, forKey: .image)
-                try value.encode(symbol, forKey: .symbol)
-                try value.encode(source, forKey: .source)
-                try value.encode(line, forKey: .line)
-                try value.encode(uuid, forKey: .uuid)
-                try value.encode(imageOffset, forKey: .imageOffset)
-                try value.encode(staticSymbol, forKey: .staticSymbol)
-            }
-        }
-        let schemaVersion: Int
-        let status: Status
-        let reason: Reason
-        let launchCount: Int
-        let firstStop: Stop
-        let frames: [Frame]
-        let failures: [Failure]
-        let inferior: Inferior
-    }
-    static func enter(driver: String) -> Never {
-        do { try run(driver: driver) }
-        catch { emit(["schemaVersion": 1, "status": "diagnostic-only", "reason": "supervisor-unavailable"]) }
-        // LLDB success is never direct-cold acceptance or permission to sign.
-        exit(70)
-    }
-    private static func emit(_ value: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), data.count <= 16_384 else { return }
-        FileHandle.standardOutput.write(Data("WEBKIT_FIRST_STOP_DIAGNOSTIC: ".utf8) + data + Data("\n".utf8))
-    }
-    private static func imageUUID() throws -> String {
-        guard let header = _dyld_get_image_header(0), header.pointee.magic == UInt32(MH_MAGIC_64),
-              header.pointee.filetype == UInt32(MH_EXECUTE), (1...256).contains(header.pointee.ncmds),
-              (8...1_048_576).contains(header.pointee.sizeofcmds) else { throw Refusal.unavailable }
-        let commands = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
-        let total = Int(header.pointee.sizeofcmds)
-        var offset = 0, found: UUID?
-        for _ in 0..<header.pointee.ncmds {
-            guard total - offset >= MemoryLayout<load_command>.size else { throw Refusal.unavailable }
-            let pointer = commands.advanced(by: offset)
-            let command = pointer.loadUnaligned(as: load_command.self)
-            let size = Int(command.cmdsize)
-            guard size >= MemoryLayout<load_command>.size, size <= total - offset, size % 4 == 0 else { throw Refusal.unavailable }
-            if command.cmd == UInt32(LC_UUID) {
-                guard found == nil, size == MemoryLayout<uuid_command>.size else { throw Refusal.unavailable }
-                found = UUID(uuid: pointer.loadUnaligned(as: uuid_command.self).uuid)
-            }
-            offset += size
-        }
-        guard offset == total, let found else { throw Refusal.unavailable }
-        return found.uuidString
-    }
-    private static func run(driver: String) throws {
-        guard getuid() == geteuid(), let executable = Bundle.main.executableURL,
-              let resolved = executable.path.withCString({ Darwin.realpath($0, nil) }) else { throw Refusal.unavailable }
-        defer { Darwin.free(resolved) }
-        guard let path = String(validatingCString: resolved), path.hasSuffix("/package-application-check"),
-              let launchPath = CommandLine.arguments.first, launchPath.hasPrefix("/"),
-              let launchResolved = launchPath.withCString({ Darwin.realpath($0, nil) }) else { throw Refusal.unavailable }
-        defer { Darwin.free(launchResolved) }
-        guard String(validatingCString: launchResolved) == path else { throw Refusal.unavailable }
-        let rootURL = URL(fileURLWithPath: path).deletingLastPathComponent()
-        let cwd = FileManager.default.currentDirectoryPath
-        guard driver == cwd + "/Checks/PackageApplication/lldb_first_stop.py",
-              URL(fileURLWithPath: driver).resolvingSymlinksInPath().path == driver else { throw Refusal.unavailable }
-        var descriptors: [Int32] = []
-        defer { descriptors.reversed().forEach { close($0) } }
-        func pin(_ path: String, flags: Int32) throws -> Int32 {
-            let fd = open(path, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-            guard fd >= 0 else { throw Refusal.unavailable }
-            descriptors.append(fd); return fd
-        }
-        func same(_ fd: Int32, _ path: String, directory: Bool = false) throws -> stat {
-            var held = stat(), named = stat()
-            guard fstat(fd, &held) == 0, lstat(path, &named) == 0,
-                  held.st_dev == named.st_dev, held.st_ino == named.st_ino,
-                  held.st_uid == getuid(), held.st_mode == named.st_mode, held.st_nlink == named.st_nlink,
-                  held.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG), held.st_mode & 0o022 == 0,
-                  (directory ? held.st_mode & 0o777 == 0o700 : held.st_nlink == 1) else { throw Refusal.unavailable }
-            return held
-        }
-        let rootFD = try pin(rootURL.path, flags: O_RDONLY | O_DIRECTORY)
-        _ = try same(rootFD, rootURL.path, directory: true)
-        let executableFD = try pin(path, flags: O_RDONLY)
-        let executableInfo = try same(executableFD, path)
-        guard executableInfo.st_mode & 0o100 != 0 else { throw Refusal.unavailable }
-        let driverFD = try pin(driver, flags: O_RDONLY)
-        _ = try same(driverFD, driver)
-        func make(_ name: String) throws -> (URL, Int32) {
-            let url = rootURL.appendingPathComponent(name)
-            let fd = openat(rootFD, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw Refusal.unavailable }
-            descriptors.append(fd)
-            let info = try same(fd, url.path)
-            guard info.st_mode & 0o777 == 0o600, info.st_size == 0 else { throw Refusal.unavailable }
-            return (url, fd)
-        }
-        let (requestURL, requestFD) = try make("webkit-lldb-request.json")
-        let (resultURL, resultFD) = try make("webkit-lldb-result.json")
-        let originalEnvironment = ProcessInfo.processInfo.environment
-        var environment: [String: String] = [:]
-        for key in ["HOME", "USER", "LOGNAME", "PATH"] {
-            guard let value = originalEnvironment[key], !value.isEmpty, !value.contains("\0") else { throw Refusal.unavailable }
-            environment[key] = value
-        }
-        guard environment["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin" else { throw Refusal.unavailable }
-        let request: [String: Any] = ["schemaVersion": 1, "executable": launchPath, "canonicalExecutable": path,
-            "device": Int64(executableInfo.st_dev), "inode": UInt64(executableInfo.st_ino), "uuid": try imageUUID(),
-            "uid": getuid(), "workingDirectory": cwd, "environment": environment]
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
-        guard data.count <= 16_384 else { throw Refusal.unavailable }
-        let input = FileHandle(fileDescriptor: requestFD, closeOnDealloc: false)
-        try input.write(contentsOf: data); try input.synchronize()
-        func pythonString(_ value: String) throws -> String {
-            let encoded = try JSONSerialization.data(withJSONObject: [value], options: [.withoutEscapingSlashes])
-            guard let text = String(data: encoded, encoding: .utf8) else { throw Refusal.unavailable }
-            return String(text.dropFirst().dropLast())
-        }
-        let command = "script import runpy; runpy.run_path(" + (try pythonString(driver))
-            + ", init_globals={'lldb_debugger': lldb.debugger, 'request_path': " + (try pythonString(requestURL.path)) + "})"
-        var helper: [String: Any] = ["settled": false, "timedOut": false, "exitStatus": NSNull()]
-        do {
-            let status = try TransientHelper.run(URL(fileURLWithPath: "/usr/bin/xcrun"),
-                ["lldb", "--batch", "--no-lldbinit", "--source-quietly", "-o", command],
-                directory: rootURL, log: URL(fileURLWithPath: "/dev/null"), timeout: 75)
-            helper = ["settled": true, "timedOut": false, "exitStatus": status]
-        } catch let value as TransientHelper.Unconfirmed {
-            helper = ["settled": value.settled, "timedOut": value.timedOut, "exitStatus": NSNull()]
-        } catch { /* No arbitrary helper error is published. */ }
-        var output: [String: Any] = ["schemaVersion": 1, "status": "diagnostic-only", "helper": helper,
-            "brokeredProcessSettlement": "unconfirmed", "observation": NSNull()]
-        do {
-            _ = try same(rootFD, rootURL.path, directory: true)
-            _ = try same(executableFD, path); _ = try same(driverFD, driver)
-            let before = try same(resultFD, resultURL.path)
-            guard before.st_mode & 0o777 == 0o600, before.st_size > 0, before.st_size <= 16_384 else { throw Refusal.unavailable }
-            let bytes = try FileHandle(fileDescriptor: resultFD, closeOnDealloc: false).read(upToCount: 16_385) ?? Data()
-            let after = try same(resultFD, resultURL.path)
-            guard bytes.count == Int(before.st_size), before.st_size == after.st_size,
-                  before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
-                  before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec else { throw Refusal.unavailable }
-            let value = try JSONDecoder().decode(Observation.self, from: bytes)
-            guard value.schemaVersion == 1, (0...1).contains(value.launchCount), value.frames.count <= 24,
-                  value.failures.count <= 3, Set(value.failures.map { $0.phase }).count == value.failures.count,
-                  value.inferior.exitStatus.map({ (-1...255).contains($0) }) ?? true,
-                  value.inferior.settled == (value.inferior.state == .exited || value.inferior.state == .notLaunched),
-                  value.inferior.termination != .confirmed || (value.inferior.state == .exited && value.inferior.settled),
-                  value.inferior.exitStatus == nil || value.inferior.state == .exited,
-                  value.frames.enumerated().allSatisfy({ index, frame in
-                      frame.index == index && (0...1_000_000).contains(frame.line)
-                          && frame.staticSymbolIsValid
-                          && (frame.source == .none ? frame.line == 0 : frame.line > 0 && frame.image == .check)
-                          && ((frame.uuid == nil && frame.imageOffset == nil)
-                              || (frame.image != .other && frame.uuid.map({ UUID(uuidString: $0)?.uuidString == $0 }) == true
-                                  && frame.imageOffset.map({ (0...Int64(1 << 40)).contains($0) }) == true))
-                  }) else { throw Refusal.unavailable }
-            // Only declared typed fields reach the log, never an unknown key,
-            // arbitrary string, path or raw Python/debugger error. Static system
-            // symbols are separately constrained identifiers, never arguments.
-            output["observation"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
-        } catch { output["reason"] = "result-unavailable" }
-        emit(output)
-    }
 }
 
 // This separate role uses the same check executable for parent and seed child.
@@ -430,6 +172,7 @@ private final class InvocationCount: @unchecked Sendable {
             _ = try executableInfo()
             return value
         }
+        let inventory = WorkspaceWindows()
         if let path = ProcessInfo.processInfo.environment[requestVariable] {
             // Only this selected check mode runs in the contained seed child.
             // Normal exit releases child-owned objects, not necessarily
@@ -451,7 +194,7 @@ private final class InvocationCount: @unchecked Sendable {
             var stage = "initial-inventory"
             do {
                 checkpoint(stage)
-                let before = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
+                let before = Set(await inventory.fetchProfileIdentifiers())
                 guard Set(selected.identifiers).isDisjoint(with: before) else { throw refused("Seed identifiers already exist") }
                 stage = "cookie-completion"
                 checkpoint(stage)
@@ -467,7 +210,7 @@ private final class InvocationCount: @unchecked Sendable {
                 }
                 stage = "seed-readback"
                 checkpoint(stage)
-                let after = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
+                let after = Set(await inventory.fetchProfileIdentifiers())
                 guard Set(selected.identifiers).isSubset(of: after), before.isSubset(of: after),
                       try read(input, name: "request.json", root: root) == original else {
                     throw refused("The child did not retain the exact seeded identifiers and request")
@@ -491,94 +234,8 @@ private final class InvocationCount: @unchecked Sendable {
         service.hostIdentity = "synthetic-host"
         let target = try WorkspaceDestination(service: service)
         let owned = Set([WorkspaceWindow.profileIdentifier(target), UUID()])
-        // Diagnostic ownership only. Failure to retain this record cannot
-        // change the original cold API call or authorize another attempt.
-        do {
-            var processPath = [CChar](repeating: 0, count: 4096)
-            var process = amplifier_software_use()
-            let capacity = UInt32(processPath.count)
-            guard amplifier_process_identity(getpid(), &processPath, capacity, &process) == 0,
-                  process.pid == getpid(), process.uid == account.uid,
-                  process.start_seconds > 0, process.start_microseconds < 1_000_000,
-                  URL(fileURLWithPath: String(cString: processPath)).resolvingSymlinksInPath() == executable,
-                  let header = _dyld_get_image_header(0), let imageName = _dyld_get_image_name(0),
-                  URL(fileURLWithPath: String(cString: imageName)).resolvingSymlinksInPath() == executable,
-                  header.pointee.magic == UInt32(MH_MAGIC_64), header.pointee.filetype == UInt32(MH_EXECUTE),
-                  (1...256).contains(header.pointee.ncmds),
-                  (8...1_048_576).contains(header.pointee.sizeofcmds) else {
-                throw refused("The diagnostic process identity is unavailable")
-            }
-            let commands = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
-            let commandBytes = Int(header.pointee.sizeofcmds)
-            var offset = 0, imageUUID: UUID?
-            for _ in 0..<header.pointee.ncmds {
-                guard commandBytes - offset >= MemoryLayout<load_command>.size else {
-                    throw refused("The diagnostic image commands are incomplete")
-                }
-                let pointer = commands.advanced(by: offset)
-                let command = pointer.loadUnaligned(as: load_command.self)
-                let size = Int(command.cmdsize)
-                guard size >= MemoryLayout<load_command>.size, size <= commandBytes - offset, size % 4 == 0 else {
-                    throw refused("The diagnostic image command exceeds its bound")
-                }
-                if command.cmd == UInt32(LC_UUID) {
-                    guard imageUUID == nil, size == MemoryLayout<uuid_command>.size else {
-                        throw refused("The diagnostic image identity is ambiguous")
-                    }
-                    imageUUID = UUID(uuid: pointer.loadUnaligned(as: uuid_command.self).uuid)
-                }
-                offset += size
-            }
-            let boundary = Date().timeIntervalSince1970 * 1_000_000
-            guard offset == commandBytes, let imageUUID, boundary.isFinite,
-                  boundary > 0, boundary < Double(Int64.max) else {
-                throw refused("The diagnostic image identity is unavailable")
-            }
-            let held = try executableInfo()
-            // Keep libc's spelling only for the diagnostic reader. The check's
-            // original URL, child invocation and namespace remain unchanged.
-            guard let resolved = executable.path.withCString({ Darwin.realpath($0, nil) }) else {
-                throw refused("The diagnostic executable path is unavailable")
-            }
-            defer { Darwin.free(resolved) }
-            let resolvedLength = strnlen(resolved, 4097)
-            guard resolvedLength > 0, resolvedLength <= 4096,
-                  let diagnosticExecutable = String(validatingCString: resolved),
-                  diagnosticExecutable.hasPrefix("/"),
-                  diagnosticExecutable.hasSuffix("/package-application-check") else {
-                throw refused("The diagnostic executable path is unavailable")
-            }
-            func verifyDiagnosticExecutable() throws {
-                let current = try executableInfo()
-                var named = stat()
-                guard lstat(diagnosticExecutable, &named) == 0,
-                      current.st_dev == held.st_dev, current.st_ino == held.st_ino,
-                      current.st_uid == held.st_uid, current.st_mode == held.st_mode,
-                      current.st_nlink == held.st_nlink,
-                      named.st_dev == current.st_dev, named.st_ino == current.st_ino,
-                      named.st_uid == current.st_uid, named.st_mode == current.st_mode,
-                      named.st_nlink == current.st_nlink else {
-                    throw refused("The diagnostic executable changed identity")
-                }
-            }
-            try verifyDiagnosticExecutable()
-            let diagnosticRoot = try directory(executable.deletingLastPathComponent())
-            defer { close(diagnosticRoot) }
-            let output = try file("webkit-parent.json", root: diagnosticRoot, create: true)
-            defer { close(output) }
-            let record: [String: Any] = ["schemaVersion": 1, "pid": process.pid, "uid": process.uid,
-                "startSeconds": process.start_seconds, "startMicroseconds": process.start_microseconds,
-                "boundaryMicroseconds": Int64(boundary), "executable": diagnosticExecutable,
-                "device": Int64(held.st_dev), "inode": UInt64(held.st_ino), "uuid": imageUUID.uuidString]
-            try write(JSONSerialization.data(withJSONObject: record, options: .sortedKeys),
-                      fd: output, name: "webkit-parent.json", root: diagnosticRoot)
-            try verifyDiagnosticExecutable()
-            FileHandle.standardError.write(Data("WEBKIT_CRASH_OWNER status=ready\n".utf8))
-        } catch {
-            FileHandle.standardError.write(Data("WEBKIT_CRASH_OWNER status=unavailable\n".utf8))
-        }
         checkpoint("initial-inventory", parent: true)
-        let preexisting = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
+        let preexisting = Set(await inventory.fetchProfileIdentifiers())
         guard owned.count == 2, owned.isDisjoint(with: preexisting) else {
             throw refused("The exact two unused identifiers were not established")
         }
@@ -668,13 +325,13 @@ private final class InvocationCount: @unchecked Sendable {
             // A child in a different WebKit namespace must not produce an
             // empty-input success. The parent never constructs these stores.
             stage = "parent-inventory"
-            let seeded = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
+            let seeded = Set(await inventory.fetchProfileIdentifiers())
             guard owned.isSubset(of: seeded), preexisting.isSubset(of: seeded) else {
                 throw refused("The parent cannot observe both seeded identifiers in its unchanged namespace")
             }
             var removed: [UUID] = []
             let manager = WorkspaceWindows(fetchProfileIdentifiers: {
-                let identifiers = await WKWebsiteDataStore.allDataStoreIdentifiers
+                let identifiers = await inventory.fetchProfileIdentifiers()
                 return identifiers.filter { owned.contains($0) }
             }, removeProfile: {
                 guard owned.contains($0), !removed.contains($0) else { throw refused("Removal exceeded the exact seed scope") }
@@ -684,7 +341,7 @@ private final class InvocationCount: @unchecked Sendable {
             stage = "profile-removal"
             try await manager.clearNamedBrowserProfiles()
             stage = "removal-readback"
-            let after = Set(await WKWebsiteDataStore.allDataStoreIdentifiers)
+            let after = Set(await inventory.fetchProfileIdentifiers())
             guard removed.count == 2, Set(removed) == owned, owned.isDisjoint(with: after), preexisting.isSubset(of: after) else {
                 throw refused("Removal did not confirm exactly two owned deletions and retained unrelated identifiers")
             }
@@ -720,10 +377,6 @@ private final class InvocationCount: @unchecked Sendable {
 // AppKit launch is process-global. Other tests construct windows, so exercise
 // this lifecycle in its own process, like the existing native editing checks.
 MainActor.assumeIsolated {
-    let arguments = Array(CommandLine.arguments.dropFirst())
-    if arguments.count == 2, arguments[0] == WebKitFirstStopDiagnostic.mode {
-        WebKitFirstStopDiagnostic.enter(driver: arguments[1])
-    }
     if Array(CommandLine.arguments.dropFirst()) == [WebKitProfileCheck.mode] {
         WebKitProfileCheck.enter()
     }

@@ -10,7 +10,7 @@ import ClientCore
     private var services: [RegisteredService] = []
     private var removingSoftware = false
     private var clearingProfiles = false
-    private let fetchProfileIdentifiers: @MainActor () async -> [UUID]
+    let fetchProfileIdentifiers: @MainActor () async -> [UUID]
     private let removeProfile: @MainActor (UUID) async throws -> Void
     static let maximumProfilesForRemoval = 1024
 
@@ -27,7 +27,15 @@ import ClientCore
     }
     public var manageConnections: (() -> Void)?
     public convenience init() {
-        self.init(fetchProfileIdentifiers: { await WKWebsiteDataStore.allDataStoreIdentifiers },
+        self.init(fetchProfileIdentifiers: {
+            // Cold enumeration uses a public, memory-only WebKit context. Keep
+            // it alive through completion without creating a page or a named
+            // or default persistent profile. This is compatibility context,
+            // not a documented caller initialization requirement.
+            let context = WKWebsiteDataStore.nonPersistent()
+            defer { withExtendedLifetime(context) {} }
+            return await WKWebsiteDataStore.allDataStoreIdentifiers
+        },
                   removeProfile: { try await WKWebsiteDataStore.remove(forIdentifier: $0) })
     }
     init(fetchProfileIdentifiers: @escaping @MainActor () async -> [UUID],

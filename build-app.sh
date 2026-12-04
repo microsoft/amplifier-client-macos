@@ -61,25 +61,19 @@ swiftc -target "$tempo_check_arch-apple-macosx26.0" \
   Checks/PackageApplication/main.swift "${tempo_check_objects[@]}" \
   -o "$tempo_check_dir/package-application-check"
 "$tempo_check_dir/package-application-check"
-# One diagnostic-only cold target, supervised by the existing bounded helper.
-# There is no direct cold attempt before or after it and no OS-report scan.
-# LLDB changes supervision/exception handling: even a target exit0 cannot
-# qualify the mandatory direct cold gate or permit signing.
+# One ordinary cold process must qualify the same product-owned enumeration
+# path used by removal. Preserve its original failure and owned seed evidence.
 tempo_check_user=$(id -un)
 if /usr/bin/env -i HOME="$HOME" USER="$tempo_check_user" LOGNAME="$tempo_check_user" \
     PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-    "$tempo_check_dir/package-application-check" --webkit-profile-first-stop-diagnostic \
-    "$PWD/Checks/PackageApplication/lldb_first_stop.py"; then
-    # Defensive: the supervisor must always return diagnostic-only failure70.
-    tempo_check_status=70
+    "$tempo_check_dir/package-application-check" --webkit-profile-removal-check; then
+    :
 else
     tempo_check_status=$?
+    trap - EXIT
+    echo 'Cold WebKit check failed; owned check files and original seed evidence retained.' >&2
+    exit "$tempo_check_status"
 fi
-# Neither the helper group nor target exit proves brokered WebKit settlement.
-# Retain the exact executable/private exchange on every diagnostic outcome.
-trap - EXIT
-echo 'Cold WebKit diagnostic only; direct cold acceptance remains unqualified; owned check files retained.' >&2
-exit "$tempo_check_status"
 # Test keyboard routing without reading or changing the system clipboard.
 swiftc Sources/AmplifierApp/LoginItemController.swift Sources/AmplifierApp/LaunchIntent.swift Checks/Login/main.swift -o "$tempo_check_dir/login-check"
 "$tempo_check_dir/login-check"

@@ -403,6 +403,14 @@ import ClientCore
         XCTAssertEqual(opens, 1, "An accepted external open is never repeated after the second download check refuses")
     }
 
+    func testDefaultProfileInventoryDoesNotCreateNamedProfiles() async {
+        _ = NSApplication.shared
+        let inventory = WorkspaceWindows()
+        let before = Set(await inventory.fetchProfileIdentifiers())
+        let after = Set(await inventory.fetchProfileIdentifiers())
+        XCTAssertEqual(after, before, "Repeated inventory must preserve the exact named profile set")
+    }
+
     func testNamedProfileRemovalIncludesForgottenIdentifiersAndChecksAgain() async throws {
         let current = UUID(), forgotten = UUID()
         var reads = 0
