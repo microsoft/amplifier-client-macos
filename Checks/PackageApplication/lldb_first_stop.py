@@ -266,6 +266,13 @@ def identity(info):
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink)
 
 
+def directory_identity(info):
+    # Creating the expected private anchor can change a directory's link count
+    # on macOS. It is not stable identity; regular files retain their link guard.
+    return (info.st_dev, info.st_ino, info.st_uid,
+            stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode))
+
+
 class Bindings:
     """Held private exchange and executable; no directory scans or OS reports."""
     def __init__(self, request_path):
@@ -282,7 +289,7 @@ class Bindings:
             info = os.fstat(self.root)
             require(info.st_uid == os.getuid() and stat.S_ISDIR(info.st_mode)
                     and stat.S_IMODE(info.st_mode) == 0o700, "request")
-            self.root_identity = identity(info)
+            self.root_identity = directory_identity(info)
             self.request_fd = self.open_private("webkit-lldb-request.json")
             self.output = self.open_private("webkit-lldb-result.json", write=True)
             require(os.fstat(self.output).st_size == 0, "request")
@@ -347,8 +354,8 @@ class Bindings:
         return raw
 
     def verify(self):
-        require(identity(os.fstat(self.root)) == self.root_identity
-                == identity(os.stat(self.directory, follow_symlinks=False)), "identity")
+        require(directory_identity(os.fstat(self.root)) == self.root_identity
+                == directory_identity(os.stat(self.directory, follow_symlinks=False)), "identity")
         require(identity(os.fstat(self.executable)) == self.executable_identity
                 == identity(os.stat("package-application-check", dir_fd=self.root, follow_symlinks=False)), "identity")
 

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -651,6 +652,65 @@ class BindingTests(ResultAssertions, unittest.TestCase):
             self.assertEqual(json.loads(self.result_path.read_text()), result)
             with self.assertRaises(DRIVER.Refused):
                 bound.write_result(result)
+
+    def test_root_identity_survives_regular_child_and_subdirectory_creation(self):
+        with self.bind() as bound:
+            before = self.root.stat()
+            child = self.root / "owned-diagnostic-child"
+            child.write_bytes(b"Synthetic data")
+            child.chmod(0o600)
+            bound.verify()
+            (self.root / "owned-diagnostic-directory").mkdir(mode=0o700)
+            after = self.root.stat()
+            if sys.platform == "linux":
+                self.assertGreater(after.st_nlink, before.st_nlink)
+            self.assertEqual((before.st_dev, before.st_ino, before.st_uid, before.st_mode),
+                             (after.st_dev, after.st_ino, after.st_uid, after.st_mode))
+            bound.verify()
+
+    def test_replaced_root_is_refused_despite_matching_mode_and_owner(self):
+        retained = self.root.with_name(self.root.name + "-held")
+        self.assertFalse(retained.exists())
+        with self.bind() as bound:
+            self.root.rename(retained)
+            try:
+                self.root.mkdir(mode=0o700)
+                try:
+                    with self.assertRaises(DRIVER.Refused):
+                        bound.verify()
+                finally:
+                    self.root.rmdir()
+            finally:
+                retained.rename(self.root)
+            bound.verify()
+
+    def test_root_mode_change_is_refused_after_binding(self):
+        with self.bind() as bound:
+            self.root.chmod(0o755)
+            try:
+                with self.assertRaises(DRIVER.Refused):
+                    bound.verify()
+            finally:
+                self.root.chmod(0o700)
+            bound.verify()
+
+    def test_root_uid_change_is_refused_without_changing_real_ownership(self):
+        with self.bind() as bound:
+            real_fstat = os.fstat
+
+            def observed(fd):
+                actual = real_fstat(fd)
+                if fd != bound.root:
+                    return actual
+                changed = {name: getattr(actual, name) for name in
+                           ("st_dev", "st_ino", "st_uid", "st_mode", "st_nlink")}
+                changed["st_uid"] += 1
+                return SimpleNamespace(**changed)
+
+            with patch.object(DRIVER.os, "fstat", side_effect=observed):
+                with self.assertRaises(DRIVER.Refused):
+                    bound.verify()
+            bound.verify()
 
     def test_private_request_result_and_root_modes_are_required(self):
         for target, mode in ((self.root, 0o755), (self.request_path, 0o644), (self.result_path, 0o644)):
