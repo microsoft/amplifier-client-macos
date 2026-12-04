@@ -270,26 +270,58 @@ def collect(root):
                   "inode": (1, (1 << 64) - 1), "startSeconds": (1, (1 << 63) - 1),
                   "startMicroseconds": (0, 999_999), "boundaryMicroseconds": (1, (1 << 63) - 1)}
         keys = set(limits) | {"executable", "uuid"}
-        if (not isinstance(anchor, dict) or set(anchor) != keys
-                or not all(integer(anchor[key], *bounds) for key, bounds in limits.items())
-                or anchor["uid"] != os.getuid() or image_uuid(anchor["uuid"]) != anchor["uuid"]):
-            raise Unavailable("anchor-unavailable")
+        if not isinstance(anchor, dict):
+            raise Unavailable("anchor-object")
+        if set(anchor) != keys:
+            raise Unavailable("anchor-keyset")
+        # These names come only from the fixed schema above, never input keys
+        # or values. Keep each refusal distinct without exposing the anchor.
+        for key, bounds in limits.items():
+            if type(anchor[key]) is not int:
+                raise Unavailable("anchor-" + key + "-type")
+            if not integer(anchor[key], *bounds):
+                raise Unavailable("anchor-" + key + "-range")
+        if anchor["uid"] != os.getuid():
+            raise Unavailable("anchor-uid-mismatch")
+        try:
+            uuid = image_uuid(anchor["uuid"])
+        except Unavailable:
+            raise Unavailable("anchor-uuid-format") from None
+        if uuid != anchor["uuid"]:
+            raise Unavailable("anchor-uuid-canonical")
         executable = anchor["executable"]
-        if (not isinstance(executable, str) or not executable.startswith("/") or len(executable) > 4096
-                or os.path.basename(executable) != "package-application-check" or os.path.realpath(executable) != executable):
-            raise Unavailable("anchor-unavailable")
+        if not isinstance(executable, str):
+            raise Unavailable("anchor-path-type")
+        if not executable.startswith("/"):
+            raise Unavailable("anchor-path-absolute")
+        if len(executable) > 4096:
+            raise Unavailable("anchor-path-bound")
+        if os.path.basename(executable) != "package-application-check":
+            raise Unavailable("anchor-path-name")
+        if os.path.realpath(executable) != executable:
+            raise Unavailable("anchor-path-canonical")
         executable_fd = os.open("package-application-check", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
         held.append(executable_fd)
         executable_info = os.fstat(executable_fd)
-        if (not stat.S_ISREG(executable_info.st_mode) or executable_info.st_uid != os.getuid()
-                or executable_info.st_nlink != 1 or executable_info.st_mode & 0o022
-                or (executable_info.st_dev, executable_info.st_ino) != (anchor["device"], anchor["inode"])
-                or identity(os.stat(executable, follow_symlinks=False)) != identity(executable_info)
-                or identity(os.stat(os.path.dirname(executable), follow_symlinks=False)) != identity(os.fstat(root_fd))):
-            raise Unavailable("anchor-unavailable")
+        if not stat.S_ISREG(executable_info.st_mode):
+            raise Unavailable("anchor-executable-kind")
+        if executable_info.st_uid != os.getuid():
+            raise Unavailable("anchor-executable-owner")
+        if executable_info.st_nlink != 1:
+            raise Unavailable("anchor-executable-links")
+        if executable_info.st_mode & 0o022:
+            raise Unavailable("anchor-executable-mode")
+        if (executable_info.st_dev, executable_info.st_ino) != (anchor["device"], anchor["inode"]):
+            raise Unavailable("anchor-executable-identity")
+        if identity(os.stat(executable, follow_symlinks=False)) != identity(executable_info):
+            raise Unavailable("anchor-executable-named-identity")
+        if identity(os.stat(os.path.dirname(executable), follow_symlinks=False)) != identity(os.fstat(root_fd)):
+            raise Unavailable("anchor-parent-identity")
         now = time.time_ns() // 1000
-        if not anchor["startSeconds"] * 1_000_000 + anchor["startMicroseconds"] <= anchor["boundaryMicroseconds"] <= now:
-            raise Unavailable("anchor-unavailable")
+        if anchor["startSeconds"] * 1_000_000 + anchor["startMicroseconds"] > anchor["boundaryMicroseconds"]:
+            raise Unavailable("anchor-birth-after-boundary")
+        if anchor["boundaryMicroseconds"] > now:
+            raise Unavailable("anchor-boundary-after-collection")
         reports = directory(pwd.getpwuid(os.getuid()).pw_dir)
         for part in ("Library", "Logs", "DiagnosticReports"):
             reports = directory(part, reports)
