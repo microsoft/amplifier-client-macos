@@ -1,8 +1,16 @@
 # Releasing Amplifier for Mac
 
-Public source and release assets share `microsoft/amplifier-client-macos`.
-The app is `Amplifier.app`, bundle ID `com.microsoft.amplifier.macos`. Downloads
-are `Amplifier-macOS.dmg` (installation) and `Amplifier-macOS.zip` (Sparkle).
+Public native source and signed native release assets live in
+`microsoft/amplifier-client-macos`. The current complete download is
+[Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.45/Amplifier-Installer.pkg),
+published with Unified. It delivers `Amplifier.app` (bundle ID
+`com.microsoft.amplifier.macos`) and its matching installed Installer helper
+together, with Unified's online setup entry.
+
+`Amplifier-macOS.dmg` and `Amplifier-macOS.zip` remain app-only release artifacts;
+they do not replace the complete package when the installed helper must change.
+The [paired-installer update offer](#paired-installer-update-offer) has separate
+feed-publication and installed-offer qualification gates.
 
 ## Repository setup
 
