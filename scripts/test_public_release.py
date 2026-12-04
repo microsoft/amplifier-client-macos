@@ -1,13 +1,16 @@
 """Publication safety gates with synthetic artifacts; no network or real signing."""
 import base64
+import copy
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import tempfile
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 spec = importlib.util.spec_from_file_location('publisher', Path(__file__).with_name('publish-public.py'))
 publisher = importlib.util.module_from_spec(spec)
@@ -123,6 +126,416 @@ class PublicationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publisher.main()
             self.assertEqual(gh.call_count, 5)
+
+    def test_app_only_update_cannot_replace_a_paired_installer_offer(self):
+        with patch.dict(os.environ, GH_TOKEN='synthetic', RELEASE_TAG='v1.2.3', SOURCE_REVISION='revision'), \
+             patch('sys.argv', ['publish', str(self.root), 'notes.md']), \
+             patch.object(publisher, 'gh', side_effect=[json.dumps({'private': False}),
+                 json.dumps({'sha': 'revision'}),
+                 json.dumps([{'tag_name': 'v1.2.2', 'draft': False, 'prerelease': False}]),
+                 json.dumps({'assets': [{'name': 'BUILD-INFO.json', 'url': 'https://api.github.com/synthetic'}]}),
+                 json.dumps({'build': '23', 'distribution': publisher.PAIRED})]) as gh:
+            with self.assertRaisesRegex(ValueError, 'app-only update cannot replace'):
+                publisher.main()
+            self.assertEqual(gh.call_count, 5)
+            self.assertTrue(all(call.args[0] == 'api' for call in gh.call_args_list))
+
+
+class PairedInstallerOfferTests(unittest.TestCase):
+    """Synthetic provenance/offer checks; these do not verify Apple or EdDSA signatures."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.original = self.root / 'original'
+        self.package_dir = self.original / 'online-installer'
+        self.evidence_dir = self.original / 'online-installer-evidence'
+        self.package_dir.mkdir(parents=True)
+        self.evidence_dir.mkdir()
+        self.revision, self.bootstrap_source = 'a' * 40, 'b' * 40
+        self.tag = 'v0.1.19'
+        self.native = {'CFBundleIdentifier': 'com.microsoft.amplifier.macos',
+                       'CFBundleShortVersionString': '0.1.19', 'CFBundleVersion': '20',
+                       'LSMinimumSystemVersion': '26.0'}
+        self.package = b'synthetic complete app and helper; not a real signed package'
+        self.package_hash = hashlib.sha256(self.package).hexdigest()
+        self.bootstrap = {'schemaVersion': 1, 'kind': 'amplifier-online-bootstrap-original',
+                          'source': self.bootstrap_source, 'version': '0.141.45',
+                          'bootstrapSHA256': 'c' * 64, 'bootstrapReceiptSHA256': 'd' * 64,
+                          'producer': {'repository': publisher.INSTALLER_REPO,
+                                       'source': self.bootstrap_source,
+                                       'workflow': '.github/workflows/windows-private-shell.yml',
+                                       'artifact': 'online-bootstrap', 'runId': '101',
+                                       'attempt': 1, 'artifactId': 201,
+                                       'transportSha256': 'e' * 64}}
+        self.receipt = {'schemaVersion': 1, 'kind': 'amplifier-online-installer-macos',
+                        'nativeSource': self.revision, 'version': '0.1.19', 'build': '20',
+                        'architectures': ['arm64', 'x86_64'],
+                        'workspaceApplication': '/Applications/Amplifier.app',
+                        'bootstrapSource': self.bootstrap_source, 'bootstrapSHA256': 'c' * 64,
+                        'bootstrapOriginal': copy.deepcopy(self.bootstrap),
+                        'bootstrapOriginalSHA256': hashlib.sha256(self.json_bytes(self.bootstrap)).hexdigest(),
+                        'signed': True, 'notarized': True, 'notaryRequest': 'synthetic-notary-id',
+                        'asset': {'name': publisher.INSTALLER_NAME, 'sha256': self.package_hash,
+                                  'size': len(self.package)}}
+        self.notary = {'status': 'Accepted', 'id': 'synthetic-notary-id'}
+        self.run = {'id': 301, 'run_attempt': 1, 'head_sha': self.revision,
+                    'status': 'completed', 'conclusion': 'success', 'event': 'workflow_dispatch',
+                    'run_started_at': '2026-12-03T12:00:00Z', 'updated_at': '2026-12-03T12:05:00Z',
+                    'path': '.github/workflows/online-installer-candidate.yml',
+                    'repository': {'full_name': publisher.REPO}}
+        self.artifact = {'id': 401, 'expired': False, 'name': 'amplifier-online-installer-macos',
+                         'created_at': '2026-12-03T12:04:00Z',
+                         'digest': 'sha256:' + 'f' * 64,
+                         'workflow_run': {'id': 301, 'head_sha': self.revision}}
+        self.producer = {'repository': publisher.REPO, 'source': self.revision,
+                         'runId': '301', 'attempt': 1, 'artifactId': 401,
+                         'workflow': self.run['path'], 'artifact': self.artifact['name'],
+                         'transportSha256': 'f' * 64}
+        self.url = ('https://github.com/microsoft/amplifier-unified/releases/download/'
+                    'v0.141.45/Amplifier-Installer.pkg')
+        self.public_release = {'tag_name': 'v0.141.45', 'draft': False, 'prerelease': False,
+                               'assets': [{'id': 501, 'name': publisher.INSTALLER_NAME,
+                                           'browser_download_url': self.url,
+                                           'digest': 'sha256:' + self.package_hash,
+                                           'size': len(self.package)}]}
+        self.counter = 0
+        self.write_original()
+
+    @staticmethod
+    def json_bytes(value):
+        return (json.dumps(value, indent=2) + '\n').encode()
+
+    def write_original(self):
+        (self.package_dir / publisher.INSTALLER_NAME).write_bytes(self.package)
+        (self.package_dir / 'ONLINE-INSTALLER.json').write_bytes(self.json_bytes(self.receipt))
+        (self.package_dir / 'NOTARY.json').write_bytes(self.json_bytes(self.notary))
+        (self.evidence_dir / 'selected-original.json').write_bytes(self.json_bytes(self.bootstrap))
+
+    def prepare(self):
+        self.counter += 1
+        output = self.root / f'offer-{self.counter}'
+        with patch.object(publisher.subprocess, 'check_output', return_value=plistlib.dumps(self.native)) as git, \
+             patch.object(publisher, 'gh', side_effect=[json.dumps(self.public_release),
+                 json.dumps({'sha': self.bootstrap_source})]):
+            publisher.prepare_paired(self.original, output, self.revision, self.tag, self.producer)
+        git.assert_called_once_with(['git', 'show', self.revision + ':Info.plist'])
+        return output
+
+    def offer(self):
+        output = self.prepare()
+        (output / 'appcast.xml').write_bytes(publisher.informational_feed(output))
+        return output
+
+    def publication(self, output, responses):
+        with patch.dict(os.environ, GH_TOKEN='synthetic', RELEASE_TAG=self.tag,
+                        SOURCE_REVISION=self.revision), \
+             patch('sys.argv', ['publish', str(output), 'notes.md']), \
+             patch.object(publisher, 'gh', side_effect=[json.dumps(value) for value in responses]) as gh:
+            publisher.main()
+        return gh
+
+    def test_original_run_and_artifact_are_bound_before_acquisition(self):
+        with patch.object(publisher, 'gh', side_effect=[json.dumps(self.run), json.dumps(self.artifact)]) as gh:
+            actual = publisher.installer_original('301', '1', '401', self.revision)
+        self.assertEqual(actual, self.producer)
+        self.assertEqual(gh.call_args_list[0].args,
+                         ('api', f'repos/{publisher.REPO}/actions/runs/301/attempts/1'))
+        self.assertEqual(gh.call_args_list[1].args,
+                         ('api', f'repos/{publisher.REPO}/actions/artifacts/401'))
+
+    def test_different_failed_or_unfinished_original_is_refused(self):
+        cases = [('id', 302), ('run_attempt', 2), ('head_sha', 'b' * 40),
+                 ('status', 'in_progress'), ('conclusion', 'failure'), ('event', 'push'),
+                 ('path', '.github/workflows/release.yml'),
+                 ('repository', {'full_name': 'example/other'})]
+        for field, value in cases:
+            with self.subTest(field=field), \
+                 patch.object(publisher, 'gh', side_effect=[json.dumps(dict(self.run, **{field: value})),
+                     json.dumps(self.artifact)]):
+                with self.assertRaises(ValueError):
+                    publisher.installer_original('301', '1', '401', self.revision)
+
+    def test_different_expired_or_unbound_artifact_is_refused(self):
+        cases = [('id', 402), ('expired', True), ('name', 'other'), ('digest', None),
+                 ('workflow_run', {'id': 302, 'head_sha': self.revision}),
+                 ('workflow_run', {'id': 301, 'head_sha': 'b' * 40})]
+        for field, value in cases:
+            with self.subTest(field=field, value=value), \
+                 patch.object(publisher, 'gh', side_effect=[json.dumps(self.run),
+                     json.dumps(dict(self.artifact, **{field: value}))]):
+                with self.assertRaises(ValueError):
+                    publisher.installer_original('301', '1', '401', self.revision)
+
+    def test_nonexact_original_selection_is_refused_before_network(self):
+        for args in [('latest', '1', '401', self.revision), ('301', '0', '401', self.revision),
+                     ('301', '1', '0', self.revision), ('301', '1', '401', 'main')]:
+            with self.subTest(args=args), patch.object(publisher, 'gh') as gh:
+                with self.assertRaises(ValueError):
+                    publisher.installer_original(*args)
+                gh.assert_not_called()
+
+    def test_artifact_must_have_been_created_during_the_exact_attempt(self):
+        cases = [('artifact', 'created_at', '2026-12-03T11:59:59Z'),
+                 ('artifact', 'created_at', '2026-12-03T12:05:01Z'),
+                 ('run', 'updated_at', '2026-12-03T11:59:59Z')]
+        for owner, field in [('run', 'run_started_at'), ('run', 'updated_at'), ('artifact', 'created_at')]:
+            for value in (None, 'not-a-time', '2026-12-03T12:04:00', 0):
+                cases.append((owner, field, value))
+        for owner, field, value in cases:
+            with self.subTest(owner=owner, field=field, value=value):
+                run, artifact = copy.deepcopy(self.run), copy.deepcopy(self.artifact)
+                selected = run if owner == 'run' else artifact
+                if value is None:
+                    del selected[field]
+                else:
+                    selected[field] = value
+                with patch.object(publisher, 'gh', side_effect=[json.dumps(run), json.dumps(artifact)]):
+                    with self.assertRaises(ValueError):
+                        publisher.installer_original('301', '1', '401', self.revision)
+
+    def test_original_attempt_timestamps_compare_instants_across_offsets(self):
+        artifact = dict(self.artifact, created_at='2026-12-03T04:04:00-08:00')
+        with patch.object(publisher, 'gh', side_effect=[json.dumps(self.run), json.dumps(artifact)]):
+            self.assertEqual(publisher.installer_original('301', '1', '401', self.revision), self.producer)
+
+    def test_complete_original_becomes_informational_offer_without_copying_or_building_apps(self):
+        before = {path.relative_to(self.original): path.read_bytes()
+                  for path in self.original.rglob('*') if path.is_file()}
+        output = self.offer()
+        self.assertEqual(publisher.validate(output, self.tag, self.revision), 20)
+        self.assertEqual(before, {path.relative_to(self.original): path.read_bytes()
+                                  for path in self.original.rglob('*') if path.is_file()})
+        self.assertEqual({path.name for path in output.iterdir()},
+                         {*publisher.PAIRED_RECEIPTS, 'BUILD-INFO.json', 'SHA256SUMS', 'appcast.xml'})
+        info = json.loads((output / 'BUILD-INFO.json').read_bytes())
+        self.assertEqual(info['originalProducer'], self.producer)
+        self.assertEqual(info['pairedInstaller'], {'url': self.url, 'releaseTag': 'v0.141.45',
+                         'assetId': 501, 'sha256': self.package_hash, 'size': len(self.package)})
+        item = ET.fromstring((output / 'appcast.xml').read_bytes()).find('./channel/item')
+        self.assertEqual(item.findtext(publisher.SPARKLE + 'version'), '20')
+        self.assertEqual(item.findtext(publisher.SPARKLE + 'shortVersionString'), '0.1.19')
+        self.assertEqual(item.findtext(publisher.SPARKLE + 'minimumSystemVersion'), '26.0')
+        self.assertEqual(item.findtext('link'), self.url)
+        self.assertIsNotNone(item.find(publisher.SPARKLE + 'informationalUpdate'))
+        self.assertEqual(item.findall('enclosure'), [])
+
+    def test_app_helper_source_build_and_universal_identity_must_match_tag(self):
+        original = copy.deepcopy(self.receipt)
+        cases = [('nativeSource', 'b' * 40), ('build', '19'), ('version', '0.1.18'),
+                 ('architectures', ['arm64']), ('workspaceApplication', '/Applications/Other.app'),
+                 ('signed', False), ('notarized', False)]
+        for field, value in cases:
+            with self.subTest(field=field):
+                self.receipt = dict(original, **{field: value})
+                self.write_original()
+                with self.assertRaises(ValueError):
+                    self.prepare()
+
+    def test_tag_plist_and_producer_source_must_agree(self):
+        original = self.native.copy()
+        for field, value in [('CFBundleShortVersionString', '0.1.18'),
+                             ('CFBundleVersion', '19'), ('CFBundleIdentifier', 'com.example.other')]:
+            with self.subTest(field=field):
+                self.native = dict(original, **{field: value})
+                with self.assertRaises(ValueError):
+                    self.prepare()
+        self.native = original
+        self.producer['source'] = 'b' * 40
+        with self.assertRaises(ValueError):
+            self.prepare()
+
+    def test_acquired_package_tamper_or_alias_is_refused(self):
+        package = self.package_dir / publisher.INSTALLER_NAME
+        package.write_bytes(b'x' * len(self.package))
+        with self.assertRaises(ValueError):
+            self.prepare()
+        package.unlink()
+        target = self.root / 'elsewhere.pkg'
+        target.write_bytes(self.package)
+        package.symlink_to(target)
+        with self.assertRaises(ValueError):
+            self.prepare()
+
+    def test_bootstrap_original_must_keep_exact_receipt_bytes_and_source_binding(self):
+        original = copy.deepcopy(self.bootstrap)
+        for field, value in [('source', 'e' * 40), ('bootstrapSHA256', 'e' * 64),
+                             ('bootstrapReceiptSHA256', 'f' * 64), ('version', '0.141.44')]:
+            with self.subTest(field=field):
+                self.bootstrap = dict(original, **{field: value})
+                self.write_original()
+                with self.assertRaises(ValueError):
+                    self.prepare()
+        self.bootstrap = original
+        self.write_original()
+        selected = self.evidence_dir / 'selected-original.json'
+        selected.write_bytes(selected.read_bytes() + b' ')
+        with self.assertRaises(ValueError):
+            self.prepare()
+
+    def test_notary_status_and_request_must_match_the_package(self):
+        for notary in ({'status': 'In Progress', 'id': 'synthetic-notary-id'},
+                       {'status': 'Accepted', 'id': 'another-request'},
+                       {'status': 'Accepted'}):
+            with self.subTest(notary=notary):
+                self.notary = notary
+                self.write_original()
+                with self.assertRaises(ValueError):
+                    self.prepare()
+
+    def test_public_asset_must_be_the_original_immutable_bytes_and_url(self):
+        original = copy.deepcopy(self.public_release)
+        for field, value in [('digest', 'sha256:' + '0' * 64), ('size', len(self.package) + 1),
+                             ('browser_download_url', 'https://example.invalid/Amplifier-Installer.pkg'),
+                             ('browser_download_url', self.url.replace('/download/v0.141.45/', '/latest/download/'))]:
+            with self.subTest(field=field, value=value):
+                self.public_release = copy.deepcopy(original)
+                self.public_release['assets'][0][field] = value
+                with self.assertRaises(ValueError):
+                    self.prepare()
+
+    def test_unpublished_duplicate_or_retargeted_public_package_is_refused(self):
+        original = copy.deepcopy(self.public_release)
+        for field, value in [('draft', True), ('prerelease', True), ('tag_name', 'v0.141.44'),
+                             ('assets', []), ('assets', original['assets'] * 2)]:
+            with self.subTest(field=field):
+                self.public_release = dict(original, **{field: value})
+                with self.assertRaises(ValueError):
+                    self.prepare()
+        with patch.object(publisher, 'gh', side_effect=[json.dumps(original), json.dumps({'sha': 'e' * 40})]):
+            with self.assertRaises(ValueError):
+                publisher.published_installer(self.receipt, self.bootstrap)
+
+    def test_changed_retained_records_and_checksum_inventory_are_refused(self):
+        output = self.offer()
+        for name in publisher.PAIRED_RECEIPTS:
+            with self.subTest(name=name):
+                path = output / name
+                original = path.read_bytes()
+                path.write_bytes(original + b' ')
+                with self.assertRaises(ValueError):
+                    publisher.validate(output, self.tag, self.revision)
+                path.write_bytes(original)
+        sums = output / 'SHA256SUMS'
+        original = sums.read_text().splitlines()
+        for rows in (original[:-1], original + original[:1], original[:1] * len(original)):
+            with self.subTest(rows=rows):
+                sums.write_text('\n'.join(rows) + '\n')
+                with self.assertRaises(ValueError):
+                    publisher.validate(output, self.tag, self.revision)
+
+    def test_paired_offer_requires_exact_positive_producer_ids(self):
+        output = self.offer()
+        path = output / 'BUILD-INFO.json'
+        original = json.loads(path.read_bytes())
+        for field in ('runId', 'attempt', 'artifactId'):
+            for value in (0, -1, True, 'latest', '1.5', None):
+                with self.subTest(field=field, value=value):
+                    info = copy.deepcopy(original)
+                    info['originalProducer'][field] = value
+                    path.write_bytes(self.json_bytes(info))
+                    with self.assertRaises(ValueError):
+                        publisher.validate(output, self.tag, self.revision)
+
+    def test_informational_offer_refuses_install_enclosure_delta_or_ambiguous_items(self):
+        output = self.offer()
+        original = (output / 'appcast.xml').read_bytes()
+        for kind in ('package-enclosure', 'application-enclosure', 'delta', 'second-item', 'no-info', 'second-link'):
+            with self.subTest(kind=kind):
+                root = ET.fromstring(original)
+                item = root.find('./channel/item')
+                if kind.endswith('enclosure'):
+                    ET.SubElement(item, 'enclosure', {'url': self.url,
+                        publisher.SPARKLE + 'installationType': kind.split('-')[0]})
+                elif kind == 'delta':
+                    ET.SubElement(item, publisher.SPARKLE + 'deltas')
+                elif kind == 'second-item':
+                    root.find('channel').append(copy.deepcopy(item))
+                elif kind == 'no-info':
+                    item.remove(item.find(publisher.SPARKLE + 'informationalUpdate'))
+                else:
+                    ET.SubElement(item, 'link').text = self.url
+                (output / 'appcast.xml').write_bytes(ET.tostring(root))
+                with self.assertRaises(ValueError):
+                    publisher.validate(output, self.tag, self.revision)
+
+    def test_informational_offer_keeps_native_version_os_floor_and_exact_link(self):
+        output = self.offer()
+        original = (output / 'appcast.xml').read_bytes()
+        for field, value in [(publisher.SPARKLE + 'version', '19'),
+                             (publisher.SPARKLE + 'shortVersionString', '0.1.18'),
+                             (publisher.SPARKLE + 'minimumSystemVersion', '12.0'),
+                             ('link', 'https://example.invalid/package.pkg')]:
+            with self.subTest(field=field):
+                root = ET.fromstring(original)
+                root.find('./channel/item/' + field).text = value
+                (output / 'appcast.xml').write_bytes(ET.tostring(root))
+                with self.assertRaises(ValueError):
+                    publisher.validate(output, self.tag, self.revision)
+
+    def test_paired_publication_rechecks_original_public_asset_before_latest(self):
+        output = self.offer()
+        gh = self.publication(output, [{'private': False}, {'sha': self.revision}, [],
+                              self.public_release, {'sha': self.bootstrap_source}, '', ''])
+        create, promote = gh.call_args_list[-2:]
+        self.assertEqual(create.args[:3], ('release', 'create', self.tag))
+        self.assertIn('--draft', create.args)
+        self.assertIn('--verify-tag', create.args)
+        self.assertNotIn(str(output / publisher.ARCHIVE), create.args)
+        self.assertNotIn(str(output / publisher.INSTALLER_NAME), create.args)
+        self.assertIn(str(output / 'appcast.xml'), create.args)
+        self.assertEqual(promote.args[:3], ('release', 'edit', self.tag))
+        self.assertIn('--latest', promote.args)
+        changed = copy.deepcopy(self.public_release)
+        changed['assets'][0]['digest'] = 'sha256:' + '0' * 64
+        with self.assertRaises(ValueError):
+            self.publication(output, [{'private': False}, {'sha': self.revision}, [],
+                                     changed, {'sha': self.bootstrap_source}])
+
+    def test_paired_offer_keeps_immutable_tag_and_backward_build_guards(self):
+        output = self.offer()
+        cases = [[{'private': False}, {'sha': 'b' * 40}],
+                 [{'private': False}, {'sha': self.revision}, [{'tag_name': self.tag}]]]
+        for build in ('20', '21'):
+            cases.append([{'private': False}, {'sha': self.revision},
+                          [{'tag_name': 'v0.1.18', 'draft': False, 'prerelease': False}],
+                          {'assets': [{'name': 'BUILD-INFO.json', 'url': 'https://api.github.com/synthetic'}]},
+                          {'build': build}])
+        for responses in cases:
+            with self.subTest(responses=responses), \
+                 patch.dict(os.environ, GH_TOKEN='synthetic', RELEASE_TAG=self.tag, SOURCE_REVISION=self.revision), \
+                 patch('sys.argv', ['publish', str(output), 'notes.md']), \
+                 patch.object(publisher, 'gh', side_effect=[json.dumps(row) for row in responses]) as gh:
+                with self.assertRaises(ValueError):
+                    publisher.main()
+                self.assertTrue(all(call.args[0] == 'api' for call in gh.call_args_list))
+
+    def test_paired_offer_cannot_drop_an_existing_full_channel(self):
+        output = self.offer()
+        selection = {'target': 'darwin-aarch64', 'version': '1.2.0', 'source': 'b' * 40,
+                     'archive_sha256': 'c' * 64, 'manifest_sha256': 'd' * 64,
+                     'asset_name': 'amplifier-unified-1.2.0-darwin-aarch64.zip'}
+        with self.assertRaisesRegex(ValueError, 'remove an existing'):
+            self.publication(output, [{'private': False}, {'sha': self.revision},
+                [{'tag_name': 'v0.1.18', 'draft': False, 'prerelease': False}],
+                {'assets': [{'name': 'BUILD-INFO.json', 'url': 'https://api.github.com/synthetic'}]},
+                {'build': '19', 'fullPackages': [selection]}])
+
+    def test_paired_workflow_uses_only_original_acquisition_and_feed_signing(self):
+        workflow = (Path(__file__).parents[1] / '.github/workflows/release.yml').read_text()
+        build = workflow.split('\n  build:\n', 1)[1].split('\n  paired-offer:\n', 1)[0]
+        paired = workflow.split('\n  paired-offer:\n', 1)[1].split('\n  publish:\n', 1)[0]
+        self.assertIn("if: inputs.paired_installer_run == ''", build)
+        self.assertIn("if: inputs.paired_installer_run != ''", paired)
+        self.assertIn('check-paired-original', paired)
+        self.assertIn('prepare-paired', paired)
+        self.assertIn('generate-appcast.sh --paired-installer-offer', paired)
+        self.assertIn('spctl --assess --type install', paired)
+        for command in ('build-app.sh', 'swift build', 'package-online-installer.py',
+                        'package-full-release.py', 'sign-app.sh', 'notarize-app.sh'):
+            with self.subTest(command=command):
+                self.assertNotIn(command, paired)
 
 
 if __name__ == '__main__':

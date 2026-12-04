@@ -1,5 +1,41 @@
 # Contract and host compatibility record
 
+## Paired-installer update offer candidate
+
+The `0.1.19` app and installed Installer helper must arrive together. A signed
+informational item in the native feed offers the already-public complete PKG
+without presenting the app-only ZIP as a complete update. It names native build
+`20`, display version `0.1.19` and minimum macOS `26.0`; its `<link>` is the exact
+version-specific HTTPS package URL and it has no enclosure. Existing full feeds
+retain their independent continuity checks. Source acceptance, feed publication
+and actual installed-offer acceptance remain separate.
+
+Reviewed dependency: Sparkle `2.10.0`, exact
+`eef1a539a373c1f1a320624b1130fc5de7b2e100`. Its
+[feed reader](https://github.com/sparkle-project/Sparkle/blob/eef1a539a373c1f1a320624b1130fc5de7b2e100/Sparkle/SUAppcastDriver.m#L95)
+verifies the complete feed content using the configured public key before item
+parsing. Even its failed-signature recovery mode
+[rejects informational items and their links](https://github.com/sparkle-project/Sparkle/blob/eef1a539a373c1f1a320624b1130fc5de7b2e100/Sparkle/SUAppcastItem.m#L720).
+The existing
+[`sign_update` XML path](https://github.com/sparkle-project/Sparkle/blob/eef1a539a373c1f1a320624b1130fc5de7b2e100/sign_update/main.swift#L237)
+uses Sparkle's
+[feed-content signature format](https://github.com/sparkle-project/Sparkle/blob/eef1a539a373c1f1a320624b1130fc5de7b2e100/common_cli/Signing.swift#L82);
+there is no new signing mechanism or key.
+
+An item with a link and no enclosure is informational. The standard
+[Learn More action](https://github.com/sparkle-project/Sparkle/blob/eef1a539a373c1f1a320624b1130fc5de7b2e100/Sparkle/SUUpdateAlert.m#L141)
+opens the URL and dismisses the notice; it cannot certify the downloaded PKG or
+observe an installation outcome. The package keeps its Apple signature,
+notarization/Gatekeeper, normal Installer closure, same-account and confirmation
+boundaries. Sparkle's supported `package` mode instead invokes the command-line
+installer as root; `interactive-package` was removed in `2.8.0` and is not a
+supported route to Apple Installer in the pinned dependency.
+
+Installed `0.1.17` Check/dismiss/link qualification is pending. Prior `0.1.19`
+package results remain evidence of those exact Installer journeys only; neither
+source inspection nor a valid feed signature proves an installed update offer,
+successful package installation, app relaunch or helper replacement.
+
 ## Same-account native Repair source candidate (2026-12-03)
 
 The existing installed Installer gains an explicit same-account Repair role,

@@ -1,5 +1,33 @@
 # Mac contract assessment and work derived from gaps
 
+## Paired-installer update discovery candidate
+
+MR4/MR6 require the native update offer to preserve the app's installed helper
+and describe its actual authority. Installed `0.1.17` can currently see an older
+native feed while the paired `0.1.19` package is public. Advertising an app-only
+`0.1.19` archive would omit the helper required by the same-account Repair path.
+
+The narrow correction extends the existing signed release workflow to bind one
+original paired-installer run, attempt and artifact, preserving the native tag
+and signed app/helper bytes. It publishes a signed informational item for build
+`20`, display version `0.1.19` and minimum macOS `26.0`, with the exact public
+complete PKG URL and no enclosure. Existing complete-download feeds remain
+subject to their retention and downgrade checks. No application or runtime
+rebuild is part of this publication path.
+
+The [pinned-source assessment](compatibility.md#paired-installer-update-offer-candidate)
+confirms feed-level authentication and **Learn More…** opening the link then
+dismissing the notice. It does not establish Sparkle verification of the PKG,
+automatic installation or a successful upgrade. Normal Apple Installer,
+Gatekeeper, app closure, same-account and explicit confirmation owners retain
+the downstream operation.
+
+Qualification remains divided: source/release-tool checks; signed-feed/public
+byte readback; actual installed `0.1.17` Check, cancellation/dismissal and link
+handoff; and the original `0.1.19` Installer/paired-helper results. The installed
+offer is pending. Earlier Installer success and unresolved operations keep their
+original outcomes; neither is relabeled by this feed correction.
+
 ## Existing consumer repair candidate (2026-12-01)
 
 MR4 continuity and MP1 interaction economy extend to explicit repair using the

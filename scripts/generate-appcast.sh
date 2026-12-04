@@ -3,8 +3,20 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${AMPLIFIER_UPDATE_FEED_URL:?Update feed URL required}"
 : "${AMPLIFIER_UPDATE_PUBLIC_KEY:?Public update key required}"
-: "${AMPLIFIER_UPDATE_DOWNLOAD_PREFIX:?Version-specific download URL prefix required}"
 : "${AMPLIFIER_SPARKLE_PRIVATE_KEY:?Private update signing key required}"
+printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | swift scripts/verify-update-key.swift
+if [[ "${1:-}" == --paired-installer-offer ]]; then
+  tempo_offer=${2:?Select the prepared original paired-installer offer}
+  python3 scripts/publish-public.py write-paired-feed "$tempo_offer"
+  # The pinned Sparkle tool signs XML itself. An informational item has no
+  # archive enclosure and never asks Sparkle to install the linked package.
+  printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update \
+    --ed-key-file - "$tempo_offer/appcast.xml"
+  printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update \
+    --verify --ed-key-file - "$tempo_offer/appcast.xml"
+  exit 0
+fi
+: "${AMPLIFIER_UPDATE_DOWNLOAD_PREFIX:?Version-specific download URL prefix required}"
 # Input validation runs before passing a URL to the feed generator.
 python3 - <<'PY'
 import os
@@ -13,7 +25,6 @@ url = urlsplit(os.environ['AMPLIFIER_UPDATE_DOWNLOAD_PREFIX'])
 if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
     raise SystemExit('Update download prefix must be a credential-free HTTPS URL')
 PY
-printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | swift scripts/verify-update-key.swift
 # Only the archive belongs in Sparkle's source directory; metadata is not an update.
 tempo_feed_dir=$(mktemp -d)
 trap 'rm -rf "$tempo_feed_dir"' EXIT
