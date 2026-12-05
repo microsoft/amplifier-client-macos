@@ -15,8 +15,8 @@ spec = importlib.util.spec_from_file_location('online_installer', Path(__file__)
 owner = importlib.util.module_from_spec(spec); spec.loader.exec_module(owner)
 with tempfile.TemporaryDirectory(prefix='amplifier-package-tools-') as temporary:
     root = Path(temporary)
-    # Same ordinary native job, production read-only scanner and intended root
-    # authority. Do not turn inaccessible unrelated processes into absence.
+    # Required known-process cases use real root authority. The separate ambient
+    # scan reports unknown/refusal honestly; runner-wide absence is not assumed.
     scan = root / 'shared-software-root-scan'
     subprocess.run(['clang', '-I', str(owner.ROOT / 'Sources/HostProcess/include'),
                     str(owner.ROOT / 'Sources/HostProcess/HostProcess.c'),

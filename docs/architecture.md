@@ -150,6 +150,14 @@ Any incomplete/nonplatform evidence remains refused, including a live missing pa
 that the supplemental evidence cannot classify. Existing executable leases and
 signed-pair checks remain separate admission requirements.
 
+The ordinary root-authority check qualifies known executable app/helper use and
+unrelatedness. Its separate ambient all-process observation may refuse an opaque
+live process on a hosted runner; it does not assume that runner-wide absence is
+provable or turn that refusal into absence. Native tests also exercise actual
+unlinked-process/bootstrap identity and the Swift refusal boundary. Signed,
+installed all-accounts removal remains a distinct required acceptance result;
+source checks or a successful package build cannot replace it.
+
 Removal walks only the two signed fixed bundle roots through retained directory
 descriptors, with bounded depth/count, no-follow opens and no symbolic-link
 traversal. Only the fixed `/Applications` ancestor may retain its ordinary

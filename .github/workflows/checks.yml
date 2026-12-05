@@ -25,17 +25,6 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Select the macOS 26 SDK
         run: sudo xcode-select -s /Applications/Xcode_26.3.app
-      - name: Check shared software process authority before native build
-        run: |
-          umask 077
-          scan_dir="$(mktemp -d "$RUNNER_TEMP/amplifier-software-use.XXXXXX")"
-          trap 'rm -f "$scan_dir/shared-software-root-scan"; rmdir "$scan_dir"' EXIT
-          clang -I Sources/HostProcess/include Sources/HostProcess/HostProcess.c \
-            Checks/SoftwareUse/main.c -o "$scan_dir/shared-software-root-scan"
-          sudo -n /usr/bin/env -i GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
-            "$scan_dir/shared-software-root-scan"
-      # The package-tools step still repeats the actual scan after native tests.
-      # An early pass does not qualify that later state or replace its result.
       - name: Test and build universal development app
         run: bash build-app.sh
       - name: Build the reusable standalone host setup
