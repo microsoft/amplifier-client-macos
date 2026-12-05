@@ -20,7 +20,9 @@ enum amplifier_software_site {
     AMPLIFIER_SCAN_IDENTITY_AFTER_FIRST, AMPLIFIER_SCAN_SECOND_PATH,
     AMPLIFIER_SCAN_PATH_CONSISTENCY, AMPLIFIER_SCAN_BSD_FINAL, AMPLIFIER_SCAN_IDENTITY_FINAL,
     AMPLIFIER_SCAN_BOOTSTRAP_ARGUMENTS, AMPLIFIER_SCAN_ARGUMENT_BOUND,
-    AMPLIFIER_SCAN_ARGUMENT_SHAPE, AMPLIFIER_SCAN_IDENTITY_RECHECK, AMPLIFIER_SCAN_CONSUMER
+    AMPLIFIER_SCAN_ARGUMENT_SHAPE, AMPLIFIER_SCAN_IDENTITY_RECHECK, AMPLIFIER_SCAN_CONSUMER,
+    AMPLIFIER_SCAN_EXECUTION_READ, AMPLIFIER_SCAN_EXECUTION_CHANGED,
+    AMPLIFIER_SCAN_PLATFORM_READ, AMPLIFIER_SCAN_PLATFORM_ADMISSION
 };
 enum amplifier_software_recheck {
     AMPLIFIER_RECHECK_NONE, AMPLIFIER_RECHECK_SAME_LIVE, AMPLIFIER_RECHECK_GONE,
@@ -36,6 +38,8 @@ typedef struct {
     /* Observation only: neither fact changes the operation's returned errno. */
     amplifier_software_read_refusal origin, final_read;
     int32_t final_identity;
+    /* Exceptional opaque-platform proof; the original path refusal remains. */
+    amplifier_software_read_refusal supplemental;
 } amplifier_software_scan_refusal;
 const char *amplifier_software_site_name(int32_t site);
 const char *amplifier_software_errno_name(int32_t error);
@@ -43,6 +47,18 @@ const char *amplifier_software_recheck_name(int32_t recheck);
 /* A path/argument ESRCH is not exit proof. Use only an already-read BSD
  * identity status; callers retain precedence for other final-read failures. */
 int amplifier_software_read_status(int32_t error, int32_t identity_status);
+
+/* Kernel witnesses, never printed or persisted. These pure decisions are also
+ * exercised by native tests; they perform no reads and grant no authority alone. */
+typedef struct {
+    int32_t pid;
+    uint32_t uid;
+    uint64_t start_seconds, start_microseconds, uniqueid;
+    int32_t idversion;
+} amplifier_software_execution;
+int amplifier_software_same_execution(const amplifier_software_execution *before,
+                                      const amplifier_software_execution *after);
+int amplifier_software_platform_status(uint32_t flags);
 
 /* Read-only live identity. A PID is never permission to signal a process. */
 typedef struct {

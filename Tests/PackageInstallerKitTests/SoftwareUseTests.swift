@@ -118,6 +118,101 @@ final class SoftwareUseTests: XCTestCase {
         }
     }
 
+    func testOnlyValidSignedUndebuggedPlatformCodeCanSupplementAMissingPath() {
+        // XNU cs_blobs.h flags; a platform PATH bit is deliberately insufficient.
+        let valid: UInt32 = 0x1, platform: UInt32 = 0x04000000, signed: UInt32 = 0x20000000
+        let debugged: UInt32 = 0x10000000, platformPath: UInt32 = 0x08000000
+        XCTAssertEqual(amplifier_software_platform_status(valid | platform | signed), 0)
+        XCTAssertEqual(amplifier_software_platform_status(valid | platform | signed | platformPath), 0)
+        for flags in [0, valid, platform, signed, valid | signed | platformPath,
+                      platform | signed, valid | platform, valid | signed,
+                      valid | platform | signed | debugged, UInt32.max] {
+            XCTAssertEqual(amplifier_software_platform_status(flags), EPERM)
+        }
+    }
+
+    func testExecutionWitnessRefusesExecReuseAndEveryChangedIdentityField() {
+        var original = amplifier_software_execution()
+        original.pid = 42; original.uid = 501; original.start_seconds = 123
+        original.start_microseconds = 456; original.uniqueid = 789; original.idversion = 3
+        var same = original
+        XCTAssertEqual(amplifier_software_same_execution(&original, &same), 1)
+        let changes: [(inout amplifier_software_execution) -> Void] = [
+            { $0.pid += 1 }, { $0.uid += 1 }, { $0.start_seconds += 1 },
+            { $0.start_microseconds += 1 }, { $0.uniqueid += 1 }, { $0.idversion += 1 }
+        ]
+        for change in changes {
+            var changed = original; change(&changed)
+            XCTAssertEqual(amplifier_software_same_execution(&original, &changed), 0)
+        }
+        let invalid: [(inout amplifier_software_execution) -> Void] = [
+            { $0.pid = 0 }, { $0.pid = -1 }, { $0.start_seconds = 0 },
+            { $0.start_microseconds = 1_000_000 }, { $0.uniqueid = 0 }, { $0.idversion = 0 }
+        ]
+        for change in invalid {
+            var missing = original; change(&missing)
+            var copy = missing
+            XCTAssertEqual(amplifier_software_same_execution(&missing, &copy), 0)
+        }
+        XCTAssertEqual(amplifier_software_same_execution(nil, &original), 0)
+        XCTAssertEqual(amplifier_software_same_execution(&original, nil), 0)
+    }
+
+    func testActualUnlinkedAppleShellRequiresPlatformProofAndStillFindsBootstrap() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-platform-use-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        var rootMayBeRemoved = true
+        defer { if rootMayBeRemoved { try? FileManager.default.removeItem(at: root) } }
+        let shell = root.appendingPathComponent("owned-shell")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sh"), to: shell)
+        let marker = root.appendingPathComponent("synthetic-bootstrap.pyz").path
+        let child = Process(), input = Pipe(), output = Pipe()
+        child.executableURL = shell
+        // Builtins only: one owned direct process, held on this exact input pipe.
+        // The synthetic marker is argv[0] for -c, never opened or executed.
+        child.arguments = ["-c", "printf R; IFS= read -r owned_input", marker]
+        child.environment = ["PATH": "/usr/bin:/bin", "LC_ALL": "C"]
+        child.standardInput = input; child.standardOutput = output
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        rootMayBeRemoved = false
+        defer {
+            try? input.fileHandleForWriting.close() // Normal EOF ends the builtin read.
+            let deadline = Date().addingTimeInterval(5)
+            while child.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+            XCTAssertFalse(child.isRunning, "Owned native fixture did not settle after input EOF")
+            rootMayBeRemoved = !child.isRunning
+            try? input.fileHandleForReading.close()
+            try? output.fileHandleForReading.close(); try? output.fileHandleForWriting.close()
+        }
+        var ready = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        guard poll(&ready, 1, 5_000) == 1,
+              try output.fileHandleForReading.read(upToCount: 1) == Data([82]) else {
+            XCTFail("Owned Apple shell did not reach its input wait"); return
+        }
+        XCTAssertTrue(child.isRunning)
+        try FileManager.default.removeItem(at: shell) // Only this task-owned copy.
+        var path = [CChar](repeating: 0, count: 4096), identity = amplifier_software_use()
+        let capacity = UInt32(path.count)
+        XCTAssertEqual(amplifier_process_identity(child.processIdentifier, &path, capacity, &identity), ENOENT)
+        XCTAssertEqual(path[0], 0) // Generic identity never invents a pathname.
+        XCTAssertEqual(identity.refusal.origin.path_recheck, Int32(AMPLIFIER_RECHECK_SAME_LIVE.rawValue))
+        for (bootstrap, expected) in [(marker + "-other", Int32(0)), (marker, Int32(3))] {
+            var observed = amplifier_software_use()
+            let status = amplifier_process_software_use(child.processIdentifier,
+                "/nonexistent-app", "/nonexistent-installer", bootstrap, &observed)
+            XCTAssertEqual(status, 0, "Native opaque-platform classification refused")
+            XCTAssertEqual(observed.use, expected)
+            XCTAssertEqual(observed.pid, child.processIdentifier)
+            XCTAssertEqual(observed.uid, getuid())
+            XCTAssertEqual(observed.refusal.origin.error, ENOENT)
+            XCTAssertEqual(observed.refusal.supplemental.site, Int32(AMPLIFIER_SCAN_NONE.rawValue))
+            XCTAssertEqual(observed.refusal.final_identity, Int32(AMPLIFIER_RECHECK_SAME_LIVE.rawValue))
+        }
+    }
+
     func testScanDiagnosticNamesAreClosedAndUnknownValuesStayOther() {
         let sites: [(amplifier_software_site, String)] = [
             (AMPLIFIER_SCAN_NONE, "none"), (AMPLIFIER_SCAN_INPUT, "input"),
@@ -130,7 +225,9 @@ final class SoftwareUseTests: XCTestCase {
             (AMPLIFIER_SCAN_BSD_FINAL, "bsd-final"), (AMPLIFIER_SCAN_IDENTITY_FINAL, "identity-final"),
             (AMPLIFIER_SCAN_BOOTSTRAP_ARGUMENTS, "bootstrap-arguments"),
             (AMPLIFIER_SCAN_ARGUMENT_BOUND, "argument-bound"), (AMPLIFIER_SCAN_ARGUMENT_SHAPE, "argument-shape"),
-            (AMPLIFIER_SCAN_IDENTITY_RECHECK, "identity-recheck"), (AMPLIFIER_SCAN_CONSUMER, "consumer")
+            (AMPLIFIER_SCAN_IDENTITY_RECHECK, "identity-recheck"), (AMPLIFIER_SCAN_CONSUMER, "consumer"),
+            (AMPLIFIER_SCAN_EXECUTION_READ, "execution-read"), (AMPLIFIER_SCAN_EXECUTION_CHANGED, "execution-changed"),
+            (AMPLIFIER_SCAN_PLATFORM_READ, "platform-read"), (AMPLIFIER_SCAN_PLATFORM_ADMISSION, "platform-admission")
         ]
         for (site, name) in sites {
             XCTAssertEqual(String(cString: amplifier_software_site_name(Int32(site.rawValue))), name)
@@ -166,6 +263,7 @@ final class SoftwareUseTests: XCTestCase {
         result.refusal.origin.site = Int32.max
         result.refusal.final_read.error = Int32.max
         result.refusal.final_identity = Int32.max
+        result.refusal.supplemental.site = Int32.max
         // Invalid input returns before any kernel read; diagnostics must not
         // erase the caller's original identity fields or retain stale facts.
         XCTAssertEqual(amplifier_process_identity(0, nil, 0, &result), EINVAL)
@@ -173,6 +271,7 @@ final class SoftwareUseTests: XCTestCase {
         XCTAssertEqual(result.start_seconds, 123); XCTAssertEqual(result.start_microseconds, 456)
         XCTAssertEqual(result.refusal.origin.site, Int32(AMPLIFIER_SCAN_INPUT.rawValue))
         XCTAssertEqual(result.refusal.origin.error, EINVAL)
+        XCTAssertEqual(result.refusal.supplemental.site, 0)
         XCTAssertEqual([result.refusal.origin.path_recheck, result.refusal.origin.path_recheck_error,
             result.refusal.final_read.site, result.refusal.final_read.error,
             result.refusal.final_read.path_recheck, result.refusal.final_read.path_recheck_error,

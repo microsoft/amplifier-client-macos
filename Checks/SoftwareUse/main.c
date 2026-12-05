@@ -19,13 +19,14 @@ int main(void) {
         const amplifier_software_scan_refusal *facts = &result.refusal;
         fprintf(stderr, "Shared-software root scan did not establish absence "
             "(status %s; origin %s/%s; path-recheck %s/%s; final-identity %s; "
-            "final-read %s/%s; final-path-recheck %s/%s).\n",
+            "final-read %s/%s; final-path-recheck %s/%s; supplemental %s/%s).\n",
             amplifier_software_errno_name(status),
             amplifier_software_site_name(facts->origin.site), amplifier_software_errno_name(facts->origin.error),
             amplifier_software_recheck_name(facts->origin.path_recheck), amplifier_software_errno_name(facts->origin.path_recheck_error),
             amplifier_software_recheck_name(facts->final_identity),
             amplifier_software_site_name(facts->final_read.site), amplifier_software_errno_name(facts->final_read.error),
-            amplifier_software_recheck_name(facts->final_read.path_recheck), amplifier_software_errno_name(facts->final_read.path_recheck_error));
+            amplifier_software_recheck_name(facts->final_read.path_recheck), amplifier_software_errno_name(facts->final_read.path_recheck_error),
+            amplifier_software_site_name(facts->supplemental.site), amplifier_software_errno_name(facts->supplemental.error));
         return 1;
     }
     puts("Shared-software root scan passed; no installed app/helper/bootstrap consumer.");

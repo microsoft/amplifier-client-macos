@@ -129,6 +129,27 @@ no other account or host is stopped. Advisory executable leases fence the marked
 entrypoints, not older code or arbitrary Installer replacement. Live process
 checks and exact identity checks remain necessary at each destructive boundary.
 
+The read-only scanner normally classifies the kernel executable path. A missing
+path (`ENOENT`) with a confirmed same-live BSD identity is still unknown, not
+absence. Only that boundary may use positive kernel code-signing evidence:
+Apple platform binary, signed and currently valid, never debugged. Platform-by-path
+or a filename is insufficient. This distinguishes platform code from our
+Developer-ID app/helper images, including an older image whose inode was replaced.
+The original PID/UID/start time and kernel unique ID/exec version must stay equal
+across the supplemental reads; reuse, exec, unsupported reads and uncertain
+identity refuse removal. The ordinary pathname API never fabricates a path.
+
+Argument inspection remains limited to readable Python interpreter paths and this
+exceptional positively identified platform image. Both must exclude the exact
+installed bootstrap argument using the existing bounded argument reader; platform
+code alone cannot exclude an interpreter running that bootstrap. The reader checks
+every declared argument, never interprets environment entries, and returns only a
+match/refusal. Arguments, raw signing flags and process identities are not logged
+or retained. The 1 MiB argument, 65,536-process and five-second scan bounds remain.
+Any incomplete/nonplatform evidence remains refused, including a live missing path
+that the supplemental evidence cannot classify. Existing executable leases and
+signed-pair checks remain separate admission requirements.
+
 Removal walks only the two signed fixed bundle roots through retained directory
 descriptors, with bounded depth/count, no-follow opens and no symbolic-link
 traversal. Only the fixed `/Applications` ancestor may retain its ordinary
