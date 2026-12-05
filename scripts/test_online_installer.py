@@ -2,6 +2,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
 import runpy
@@ -127,6 +128,153 @@ class OnlineInstallerTests(unittest.TestCase):
         result = subprocess.run(['/bin/sh', str(script), 'untrusted', '/elsewhere', '/'],
                                 cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode, 0)
+
+    def removal_staging(self, root):
+        scripts = root / 'removal-scripts'; MODULE.removal_scripts(scripts)
+        executable = root / 'native'; executable.write_bytes(b'synthetic native resource')
+        helper = MODULE.stage(root / 'payload', executable=executable, bootstrap=self.bootstrap,
+                              config={}, version='1.2.3', build='42', native_source='b' * 40,
+                              removal_resource=True)
+        helper.rename(scripts / MODULE.APP)
+        return scripts
+
+    def test_removal_component_normalizes_only_private_script_metadata_and_restores_it(self):
+        scripts = self.removal_staging(self.root)
+        original = scripts.stat()
+        before = {path.relative_to(scripts): MODULE.digest(path) for path in scripts.rglob('*') if path.is_file()}
+        run = Mock()
+        component = MODULE.removal_component(scripts, '1.2.3', run)
+        commands = [call.args for call in run.call_args_list]
+        self.assertEqual(commands, [
+            ('/usr/bin/sudo', '-n', '/usr/sbin/chown', '-R', '-P', '0:0', scripts),
+            ('/usr/bin/sudo', '-n', '/usr/bin/pkgbuild', '--nopayload', '--identifier', MODULE.REMOVAL_IDENTIFIER,
+             '--version', '1.2.3', '--scripts', scripts, component),
+            ('/usr/bin/sudo', '-n', '/usr/sbin/chown', '-R', '-P',
+             f'{original.st_uid}:{original.st_gid}', scripts)])
+        self.assertEqual(component, self.root / 'removal-component.pkg')
+        self.assertEqual(before, {path.relative_to(scripts): MODULE.digest(path)
+                                for path in scripts.rglob('*') if path.is_file()})
+
+    def test_removal_component_restores_staging_after_pkgbuild_or_normalization_failure(self):
+        scripts = self.removal_staging(self.root)
+        for failed_call in (0, 1):
+            failure = subprocess.CalledProcessError(1, 'synthetic packaging refusal')
+            calls = []
+            def run(*command):
+                calls.append(command)
+                if len(calls) == failed_call + 1:
+                    raise failure
+            with self.subTest(failed_call=failed_call), self.assertRaises(subprocess.CalledProcessError) as result:
+                MODULE.removal_component(scripts, '1.2.3', run)
+            self.assertIs(result.exception, failure)
+            self.assertEqual(calls[-1], ('/usr/bin/sudo', '-n', '/usr/sbin/chown', '-R', '-P',
+                                        f'{os.getuid()}:{scripts.stat().st_gid}', scripts))
+            self.assertEqual(len(calls), failed_call + 2)
+
+    def test_removal_component_restores_partial_output_and_never_hides_restoration_failure(self):
+        scripts = self.removal_staging(self.root)
+        component = self.root / 'removal-component.pkg'
+        build_failure = subprocess.CalledProcessError(1, 'synthetic pkgbuild failure')
+        restore_failure = subprocess.CalledProcessError(1, 'synthetic restoration refusal')
+        for refuse_restore in (False, True):
+            with self.subTest(refuse_restore=refuse_restore):
+                calls = []
+                def run(*command):
+                    calls.append(command)
+                    if '--nopayload' in command:
+                        component.write_bytes(b'partial component')
+                        raise build_failure
+                    if len(calls) == 3 and refuse_restore:
+                        raise restore_failure
+                with self.assertRaises(subprocess.CalledProcessError) as result:
+                    MODULE.removal_component(scripts, '1.2.3', run)
+                if refuse_restore:
+                    self.assertIs(result.exception, restore_failure)
+                    self.assertIs(result.exception.__context__, build_failure)
+                else:
+                    self.assertIs(result.exception, build_failure)
+                self.assertEqual(calls[-1], ('/usr/bin/sudo', '-n', '/usr/sbin/chown',
+                                            f'{os.getuid()}:{scripts.stat().st_gid}', component))
+                self.assertEqual(component.read_bytes(), b'partial component')
+                component.unlink()
+
+    def test_removal_component_never_chowns_linked_output(self):
+        scripts = self.removal_staging(self.root)
+        component = self.root / 'removal-component.pkg'
+        untouched = self.root / 'unrelated'; untouched.write_bytes(b'unrelated file')
+        for kind in ('symlink', 'hardlink'):
+            with self.subTest(kind=kind):
+                calls = []
+                def run(*command):
+                    calls.append(command)
+                    if '--nopayload' in command:
+                        if kind == 'symlink':
+                            component.symlink_to(untouched)
+                        else:
+                            os.link(untouched, component)
+                with self.assertRaisesRegex(ValueError, 'component output changed'):
+                    MODULE.removal_component(scripts, '1.2.3', run)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[-1][-1], scripts)
+                self.assertEqual(untouched.read_bytes(), b'unrelated file')
+                component.unlink()
+
+    def test_removal_component_refuses_aliases_links_modes_and_foreign_ownership_before_privilege(self):
+        for kind in ('alias', 'symlink', 'directory-link', 'hardlink', 'writable', 'private-parent',
+                     'mixed-uid', 'mixed-gid', 'foreign-root'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=self.root) as temporary:
+                root = Path(temporary); scripts = self.removal_staging(root)
+                selected = scripts
+                file = scripts / 'postinstall'
+                if kind == 'alias':
+                    selected = root / 'alias/removal-scripts'; selected.parent.mkdir()
+                    selected.symlink_to(scripts, target_is_directory=True)
+                elif kind == 'symlink':
+                    (scripts / 'other').symlink_to(self.bootstrap)
+                elif kind == 'directory-link':
+                    (scripts / MODULE.APP / 'linked').symlink_to(root / 'payload', target_is_directory=True)
+                elif kind == 'hardlink':
+                    os.link(file, root / 'outside-link')
+                elif kind == 'writable':
+                    file.chmod(0o777)
+                elif kind == 'private-parent':
+                    root.chmod(0o755)
+                original_lstat = Path.lstat
+                def metadata(path, *args, **kwargs):
+                    value = original_lstat(path, *args, **kwargs)
+                    if (kind in ('mixed-uid', 'mixed-gid') and path == file
+                            or kind == 'foreign-root' and path == scripts):
+                        values = {key: getattr(value, key) for key in
+                                  ('st_uid', 'st_gid', 'st_mode', 'st_nlink', 'st_dev', 'st_ino')}
+                        values['st_gid' if kind == 'mixed-gid' else 'st_uid'] += 1
+                        return SimpleNamespace(**values)
+                    return value
+                with patch.object(Path, 'lstat', metadata), self.assertRaises(ValueError):
+                    run = Mock()
+                    MODULE.removal_component(selected, '1.2.3', run)
+                run.assert_not_called()
+
+    def test_removal_component_never_restores_ownership_through_replaced_staging(self):
+        scripts = self.removal_staging(self.root)
+        calls = []
+        def run(*command):
+            calls.append(command)
+            if '--nopayload' in command:
+                scripts.rename(self.root / 'retained-original')
+                scripts.mkdir()
+                raise subprocess.CalledProcessError(1, 'synthetic build failure')
+        with self.assertRaisesRegex(ValueError, 'identity changed'):
+            MODULE.removal_component(scripts, '1.2.3', run)
+        self.assertEqual(len(calls), 2)
+
+    def test_removal_component_preserves_prior_component_before_privilege(self):
+        scripts = self.removal_staging(self.root)
+        component = self.root / 'removal-component.pkg'; component.write_bytes(b'prior original')
+        run = Mock()
+        with self.assertRaisesRegex(ValueError, 'previous removal component'):
+            MODULE.removal_component(scripts, '1.2.3', run)
+        run.assert_not_called()
+        self.assertEqual(component.read_bytes(), b'prior original')
 
     def test_rejected_or_missing_notary_identity_preserves_original_result_without_stapling(self):
         package = self.root / MODULE.REMOVAL_ASSET; package.write_bytes(b'synthetic package')
@@ -375,7 +523,7 @@ class OnlineInstallerTests(unittest.TestCase):
                 self.assertTrue(str(sign[0][-1]).endswith('/root/Applications/Amplifier.app'))
                 pkgbuild = next(c for c in commands if c[0] == 'pkgbuild' and '--root' in c)
                 self.assertIn('--component-plist', pkgbuild)
-                no_payload = next(c for c in commands if c[0] == 'pkgbuild' and '--nopayload' in c)
+                no_payload = next(c for c in commands if '--nopayload' in c)
                 self.assertNotIn('--root', no_payload)
                 self.assertNotIn('--component', no_payload)
                 self.assertEqual(no_payload[no_payload.index('--identifier') + 1], MODULE.REMOVAL_IDENTIFIER)
