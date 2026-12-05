@@ -10,6 +10,43 @@ public enum SoftwareRemoval {
     static let receiptName = "software-removal.json"
     static let directory = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Trust")
     static var refused: PackageFailure { .refused("Shared software removal could not confirm the signed apps or current activity. Remaining files are kept.") }
+    struct AdmissionFailure: Error, LocalizedError {
+        enum Role: String, CaseIterable { case resource, application, installedHelper }
+        enum Stage: String, CaseIterable {
+            case effectiveUser, realUser, bundleIdentifier, resourceMarker, resourceLocation
+            case ancestorRead, ancestorOwner, ancestorType, ancestorWrite
+            case staticCode, requirement, validity, signingInformation, signingDictionary
+            case signingIdentifier, signingTeam, signingHash, teamMismatch
+            case pairVersion, pairBuild, resourceVersion, resourceBuild, resourceSource, pairSource
+        }
+        enum Ancestor: String, CaseIterable {
+            case bundle = "0", parent = "1", second = "2", third = "3", fourth = "4"
+            case fifth = "5", sixth = "6", seventh = "7", further = "8plus"
+            var next: Self {
+                let values = Self.allCases
+                return values[min(values.firstIndex(of: self)! + 1, values.count - 1)]
+            }
+        }
+        let stage: Stage
+        let role: Role
+        var status: Int32? = nil
+        var ancestor: Ancestor? = nil
+        var errorDescription: String? { SoftwareRemoval.refused.localizedDescription }
+        var diagnostic: String {
+            var value = "AmplifierRemovalAdmission stage=\(stage.rawValue) role=\(role.rawValue)"
+            if let status { value += " status=\(status)" }
+            if let ancestor { value += " ancestor=\(ancestor.rawValue)" }
+            return value
+        }
+    }
+    /// Only source-owned tokens and numeric call results reach the existing log.
+    /// Never project arbitrary error text, bundle fields or filesystem paths.
+    public static func admissionDiagnostic(_ error: Error) -> String? {
+        (error as? AdmissionFailure)?.diagnostic
+    }
+    private static func admissionRole(_ url: URL) -> AdmissionFailure.Role {
+        url == application ? .application : url == helper ? .installedHelper : .resource
+    }
     struct BundleIdentity: Codable, Equatable {
         let path, identifier, team, codeHash, version, build: String
         let device, inode: UInt64
@@ -26,14 +63,20 @@ public enum SoftwareRemoval {
     }
     static func signature(_ url: URL, identifier: String) throws -> (String, String) {
         var code: SecStaticCode?, requirement: SecRequirement?, information: CFDictionary?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
-              SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
-              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), requirement) == errSecSuccess,
-              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
-              let values = information as? [String: Any], values[kSecCodeInfoIdentifier as String] as? String == identifier,
-              let team = values[kSecCodeInfoTeamIdentifier as String] as? String,
-              team.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil,
-              let digest = values[kSecCodeInfoUnique as String] as? Data else { throw refused }
+        let role = admissionRole(url)
+        var status = SecStaticCodeCreateWithPath(url as CFURL, [], &code)
+        guard status == errSecSuccess, let code else { throw AdmissionFailure(stage: .staticCode, role: role, status: status) }
+        status = SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement)
+        guard status == errSecSuccess else { throw AdmissionFailure(stage: .requirement, role: role, status: status) }
+        status = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), requirement)
+        guard status == errSecSuccess else { throw AdmissionFailure(stage: .validity, role: role, status: status) }
+        status = SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information)
+        guard status == errSecSuccess else { throw AdmissionFailure(stage: .signingInformation, role: role, status: status) }
+        guard let values = information as? [String: Any] else { throw AdmissionFailure(stage: .signingDictionary, role: role) }
+        guard values[kSecCodeInfoIdentifier as String] as? String == identifier else { throw AdmissionFailure(stage: .signingIdentifier, role: role) }
+        guard let team = values[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil else { throw AdmissionFailure(stage: .signingTeam, role: role) }
+        guard let digest = values[kSecCodeInfoUnique as String] as? Data else { throw AdmissionFailure(stage: .signingHash, role: role) }
         return (team, digest.map { String(format: "%02x", $0) }.joined())
     }
     static func identity(_ url: URL, identifier: String, team: String) throws -> BundleIdentity {
@@ -46,23 +89,33 @@ public enum SoftwareRemoval {
             throw PackageFailure.refused("This app and Installer do not support this removal path. Update the matching pair using the signed Amplifier Installer first.")
         }
         let signed = try signature(url, identifier: identifier)
-        guard signed.0 == team else { throw refused }
+        guard signed.0 == team else { throw AdmissionFailure(stage: .teamMismatch, role: admissionRole(url)) }
         return BundleIdentity(path: url.path, identifier: identifier, team: team, codeHash: signed.1,
                               version: version, build: build, device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
     }
     static func packageAuthority() throws -> String {
-        guard geteuid() == 0, getuid() == 0,
-              Bundle.main.bundleIdentifier == "com.microsoft.amplifier.online-installer",
-              Bundle.main.object(forInfoDictionaryKey: "AmplifierRemovalPackageResource") as? Bool == true,
-              Bundle.main.bundleURL != helper else { throw refused }
+        guard geteuid() == 0 else { throw AdmissionFailure(stage: .effectiveUser, role: .resource) }
+        guard getuid() == 0 else { throw AdmissionFailure(stage: .realUser, role: .resource) }
+        guard Bundle.main.bundleIdentifier == "com.microsoft.amplifier.online-installer" else { throw AdmissionFailure(stage: .bundleIdentifier, role: .resource) }
+        guard Bundle.main.object(forInfoDictionaryKey: "AmplifierRemovalPackageResource") as? Bool == true else { throw AdmissionFailure(stage: .resourceMarker, role: .resource) }
+        guard Bundle.main.bundleURL != helper else { throw AdmissionFailure(stage: .resourceLocation, role: .resource) }
         // Apple Installer may launch through /tmp or /var aliases. Resolve only
         // this signed extracted resource's OS path, never a deletion target.
         var current = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        var ancestor = AdmissionFailure.Ancestor.bundle
         while current.path != "/" {
             var info = stat()
-            guard lstat(current.path, &info) == 0, info.st_uid == 0, info.st_mode & S_IFMT == S_IFDIR,
-                  info.st_mode & 0o022 == 0 || (current.path == "/private/tmp" && info.st_mode & S_ISVTX != 0) else { throw refused }
+            guard lstat(current.path, &info) == 0 else {
+                let status = errno
+                throw AdmissionFailure(stage: .ancestorRead, role: .resource, status: status, ancestor: ancestor)
+            }
+            guard info.st_uid == 0 else { throw AdmissionFailure(stage: .ancestorOwner, role: .resource, ancestor: ancestor) }
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw AdmissionFailure(stage: .ancestorType, role: .resource, ancestor: ancestor) }
+            guard info.st_mode & 0o022 == 0 || (current.path == "/private/tmp" && info.st_mode & S_ISVTX != 0) else {
+                throw AdmissionFailure(stage: .ancestorWrite, role: .resource, ancestor: ancestor)
+            }
             current.deleteLastPathComponent()
+            ancestor = ancestor.next
         }
         return try signature(Bundle.main.bundleURL, identifier: "com.microsoft.amplifier.online-installer").0
     }
@@ -109,12 +162,13 @@ public enum SoftwareRemoval {
         }
         let app = try identity(application, identifier: "com.microsoft.amplifier.macos", team: team)
         let installer = try identity(helper, identifier: "com.microsoft.amplifier.online-installer", team: team)
-        guard app.version == installer.version, app.build == installer.build,
-              Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == app.version,
-              Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String == app.build,
-              let source = Bundle.main.object(forInfoDictionaryKey: "AmplifierRemovalSource") as? String,
-              source.utf8.count == 40,
-              Bundle(url: helper)?.object(forInfoDictionaryKey: "AmplifierRemovalSource") as? String == source else { throw refused }
+        guard app.version == installer.version else { throw AdmissionFailure(stage: .pairVersion, role: .installedHelper) }
+        guard app.build == installer.build else { throw AdmissionFailure(stage: .pairBuild, role: .installedHelper) }
+        guard Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == app.version else { throw AdmissionFailure(stage: .resourceVersion, role: .resource) }
+        guard Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String == app.build else { throw AdmissionFailure(stage: .resourceBuild, role: .resource) }
+        guard let source = Bundle.main.object(forInfoDictionaryKey: "AmplifierRemovalSource") as? String,
+              source.utf8.count == 40 else { throw AdmissionFailure(stage: .resourceSource, role: .resource) }
+        guard Bundle(url: helper)?.object(forInfoDictionaryKey: "AmplifierRemovalSource") as? String == source else { throw AdmissionFailure(stage: .pairSource, role: .installedHelper) }
         if let previous, !mayBeginAgain(previous: previous, current: [app, installer]) {
             throw PackageFailure.refused("The earlier removal is partial or unconfirmed for this software. Its original receipt and remaining files are kept. Opening this package does not repeat it. A new removal requires both apps to have been replaced by a matching signed Installer.")
         }
@@ -178,6 +232,8 @@ public enum SoftwareRemoval {
             print(completion(settingsCleared: saved.settingsCleared))
         } catch PackageFailure.cancelled { throw PackageFailure.cancelled }
         catch {
+            // Keep the original guard separate from the public outcome below.
+            if let diagnostic = admissionDiagnostic(error) { fputs(diagnostic + "\n", stderr) }
             if admitted {
                 saved.phase = interruptionPhase(confirmedWithoutCleanup: confirmedWithoutCleanup, removalAdmitted: removalAdmitted)
                 try? store.write(saved, name: receiptName)

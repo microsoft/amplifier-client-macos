@@ -233,6 +233,7 @@ MainActor.assumeIsolated {
         exit(PackageFailure.cancelledExitStatus)
     }
     catch {
+        if let diagnostic = SoftwareRemoval.admissionDiagnostic(error) { fputs(diagnostic + "\n", stderr) }
         if getuid() != 0 { alert("Setup needs attention", error.localizedDescription) }
         // Only a bounded public explanation reaches Installer's log.
         fputs(error.localizedDescription + "\n", stderr)
