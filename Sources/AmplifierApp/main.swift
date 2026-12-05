@@ -1208,11 +1208,19 @@ enum Keychain {
             var confirmed = false
             defer { quitting = false; sender.reply(toApplicationShouldTerminate: confirmed) }
             do {
+                let pending = try InstalledAppHandoff.pending()
+                func unchanged() throws {
+                    guard registryReady, registry.services.compactMap(\.managedLocal) == installations,
+                          try InstalledAppHandoff.pending() == pending else { throw CompanionError.changedService }
+                }
                 var running: [ManagedLocalInstallation] = []
                 for installation in installations {
-                    let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: installation.root)) }.value
-                    guard observed.installation == installation, observed.ready || observed.stopped else { throw CompanionError.changedService }
-                    if observed.ready { running.append(installation) }
+                    try unchanged()
+                    let observed = try await Task.detached {
+                        try OnlineBootstrap.observeForQuit(installation, pending: pending)
+                    }.value
+                    try unchanged()
+                    if observed?.ready == true { running.append(installation) }
                 }
                 if !running.isEmpty {
                     // Companion visibility is filtered and can be stale. Until
@@ -1223,13 +1231,15 @@ enum Keychain {
                     guard alert.runModal() == .alertSecondButtonReturn else { return }
                     try preserveComposerDraft()
                     for installation in running {
-                        guard registry.services.contains(where: { $0.managedLocal == installation }) else { throw CompanionError.changedService }
+                        try unchanged()
                         _ = try await Task.detached { try HostSetupRunner.service(.stop, installation: installation) }.value
+                        try unchanged()
                     }
                 }
                 // Observation and service shutdown awaited the installed owner.
                 // Preserve any editing completed during that interval before exit.
                 try preserveComposerDraft()
+                try unchanged()
                 confirmed = true
             } catch { showLocalError(error) }
         }

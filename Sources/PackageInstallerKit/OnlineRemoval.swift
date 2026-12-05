@@ -2,6 +2,7 @@
 import Foundation
 import Darwin
 import ClientCore
+import HostSetupKit
 
 /// Native carries only the selected registration. The canonical host owner
 /// discovers paths, takes the repair lock and decides whether removal is safe.
@@ -27,6 +28,41 @@ public struct RemovalWitness: Codable, Equatable, Sendable {
 }
 
 extension OnlineBootstrap {
+    /// Quit observes an exact pending removal outside the deleted host. A nil
+    /// snapshot means the canonical owner freshly confirmed its removal, not
+    /// that native code inferred absence from a missing launcher or saved plan.
+    public static func observeForQuit(_ installation: ManagedLocalInstallation,
+                                     pending: InstalledAppHandoff?) throws -> InstalledHostSnapshot? {
+        try observeForQuit(installation, pending: pending, readPending: { try InstalledAppHandoff.pending() },
+            observeInstalled: { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: $0.root)) },
+            observeRemoval: { handoff in
+                let account = try PackageAccount.current()
+                let result = try removeHost(resources: repairResources(), installation: handoff.installation,
+                    account: account, observeOnly: true, expectedHandoff: handoff,
+                    decide: { _ in throw BootstrapFrame.invalid })
+                guard try PackageAccount.current() == account else { throw BootstrapFrame.invalid }
+                return result
+            })
+    }
+
+    static func observeForQuit(_ installation: ManagedLocalInstallation, pending: InstalledAppHandoff?,
+        readPending: () throws -> InstalledAppHandoff?,
+        observeInstalled: (ManagedLocalInstallation) throws -> InstalledHostSnapshot,
+        observeRemoval: (InstalledAppHandoff) throws -> RemovalResult) throws -> InstalledHostSnapshot? {
+        guard try readPending() == pending else { throw BootstrapFrame.invalid }
+        if let pending, pending.installation == installation, pending.removalPlanIdentity != nil {
+            let result = try observeRemoval(pending)
+            guard try readPending() == pending, result.root == installation.root, result.removed else {
+                throw PackageFailure.refused("Amplifier could not confirm removal. Check its result before quitting; nothing was repeated.")
+            }
+            return nil
+        }
+        let observed = try observeInstalled(installation)
+        guard try readPending() == pending, observed.installation == installation,
+              observed.ready || observed.stopped else { throw CompanionError.changedService }
+        return observed
+    }
+
     public static func removalEntry(for installation: ManagedLocalInstallation, observeOnly: Bool = false) throws -> (application: URL, arguments: [String]) {
         _ = try PackageAccount.current()
         _ = try repairResources()
@@ -49,6 +85,7 @@ extension OnlineBootstrap {
     /// It works after the host launcher has been removed and never sends remove
     /// a second time. The bootstrap owns its staged runtime until it exits.
     public static func removeHost(resources: URL, installation: ManagedLocalInstallation, account: IntendedAccount, observeOnly: Bool = false,
+        expectedHandoff: InstalledAppHandoff? = nil,
         decide: @escaping @Sendable (RemovalPlan) throws -> RemovalPlan.Decision) throws -> RemovalResult {
         guard try PackageAccount.current() == account else { throw BootstrapFrame.invalid }
         let pending = try InstalledAppHandoff.pending()
@@ -56,6 +93,7 @@ extension OnlineBootstrap {
             guard pending.installation == installation else { throw BootstrapFrame.invalid }
         }
         guard !observeOnly || pending?.removalPlanIdentity != nil else { throw BootstrapFrame.invalid }
+        guard expectedHandoff == nil || (observeOnly && pending == expectedHandoff) else { throw BootstrapFrame.invalid }
         let stage = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-Removal-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false,
@@ -63,6 +101,9 @@ extension OnlineBootstrap {
         var settled = false
         defer { if settled { try? FileManager.default.removeItem(at: stage) } }
         let (interpreter, bootstrap) = try preparedInterpreter(resources: resources, stage: stage, account: account)
+        if let expectedHandoff {
+            guard try InstalledAppHandoff.pending() == expectedHandoff else { throw BootstrapFrame.invalid }
+        }
         let resultFile = stage.appendingPathComponent("result.json")
         let requestFile: URL?
         if let pending, pending.removalPlanIdentity != nil {

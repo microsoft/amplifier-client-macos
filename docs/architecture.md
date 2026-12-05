@@ -93,6 +93,15 @@ a running managed service rather than claiming it is idle. Unknown outcomes are
 observed without automatic action replay. Workspace JavaScript gets no service
 bridge. Canonical setup owns new-install sign-in defaults; the app does not infer
 a preference from the observation's `requested` field or change existing ones.
+For an exact pending per-user removal, Quit uses the existing external
+`remove-observe` transport instead of requiring the deleted launcher. Only the
+canonical owner's fresh confirmed removal leaves that installation out of the
+stop list; a saved plan, missing file or uncertain result is insufficient.
+The handoff and all managed registrations are rechecked across observations and
+stops. Other managed installations retain the same observation and confirmation
+path, and no registration or removal receipt is discarded. This exceptional
+observation retains the existing pinned-Python preparation and can require a
+download; it is not added to ordinary Quit without a pending removal.
 Full package/installed qualification is separate from this source.
 Use This Mac first opens the single explicitly managed registration, preserving
 its exact root and pause choice. Several managed installations require choosing

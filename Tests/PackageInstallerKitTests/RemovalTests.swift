@@ -72,6 +72,106 @@ final class OnlineRemovalTests: XCTestCase {
     private func installation() throws -> ManagedLocalInstallation {
         try ManagedLocalInstallation(root: removalRoot, home: removalHome, origin: "https://localhost:8941")
     }
+    private func pendingRemoval() throws -> (URL, InstalledAppHandoff) {
+        let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-quit-removal-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("installed-computer.json")
+        return (file, try InstalledAppHandoff(installation()).saveRemovalSelection(String(repeating: "b", count: 64), at: file))
+    }
+    private func snapshot(_ local: ManagedLocalInstallation, state: String) throws -> InstalledHostSnapshot {
+        let running = state == "running"
+        let value: [String: Any] = ["schemaVersion": 1, "ok": running, "status": "current",
+            "root": local.root, "home": local.home, "launcher": local.root + "/bin/amplifier-unified",
+            "service": ["requested": true, "registered": true, "ready": running,
+                        "health": ["ok": running, "service": state]],
+            "network": ["origin": local.origin,
+                        "caFingerprint": Array(repeating: "AA", count: 32).joined(separator: ":")]]
+        return try InstalledHostSnapshot(data: JSONSerialization.data(withJSONObject: value), root: URL(fileURLWithPath: local.root))
+    }
+    func testQuitUsesFreshExternalRemovalWithoutLauncherOrDiscardingSelection() throws {
+        let (file, pending) = try pendingRemoval(), before = try Data(contentsOf: file)
+        var observations = 0
+        let observed = try OnlineBootstrap.observeForQuit(pending.installation, pending: pending,
+            readPending: { try InstalledAppHandoff.pending(at: file) },
+            observeInstalled: { _ in XCTFail("The removed launcher is not an observation owner"); throw BootstrapFrame.invalid },
+            observeRemoval: { selected in
+                XCTAssertEqual(selected, pending); observations += 1
+                let request = try XCTUnwrap(JSONSerialization.jsonObject(with: selected.removalRequest()) as? [String: Any])
+                XCTAssertEqual(request["action"] as? String, "remove-observe")
+                return try RemovalResult(data: removalResult(), root: removalRoot)
+            })
+        XCTAssertNil(observed); XCTAssertEqual(observations, 1)
+        XCTAssertEqual(try Data(contentsOf: file), before)
+    }
+    func testQuitKeepsOtherManagedInstallationsOnTheirInstalledOwner() throws {
+        let (_, pending) = try pendingRemoval()
+        let running = try ManagedLocalInstallation(root: "/Users/person/Other", home: "/Users/person/Other/data", origin: "https://localhost:8942")
+        let stopped = try ManagedLocalInstallation(root: "/Users/person/Third", home: "/Users/person/Third/data", origin: "https://localhost:8943")
+        var installed: [ManagedLocalInstallation] = [], removals = 0
+        let results = try [pending.installation, running, stopped].map { local in
+            try OnlineBootstrap.observeForQuit(local, pending: pending, readPending: { pending },
+                observeInstalled: { value in
+                    installed.append(value)
+                    return try self.snapshot(value, state: value == running ? "running" : "stopped")
+                }, observeRemoval: { value in
+                    XCTAssertEqual(value, pending); removals += 1
+                    return try RemovalResult(data: removalResult(), root: removalRoot)
+                })
+        }
+        XCTAssertNil(results[0]); XCTAssertTrue(results[1]?.ready == true); XCTAssertTrue(results[2]?.stopped == true)
+        XCTAssertEqual(installed, [running, stopped]); XCTAssertEqual(removals, 1)
+    }
+    func testQuitRefusesUnknownRemovalWrongRootAndObservationFailure() throws {
+        let (_, pending) = try pendingRemoval()
+        for outcome in ["unknown", "wrong-root", "refused"] {
+            XCTAssertThrowsError(try OnlineBootstrap.observeForQuit(pending.installation, pending: pending,
+                readPending: { pending },
+                observeInstalled: { _ in XCTFail("Never fall back from a pending removal"); throw BootstrapFrame.invalid },
+                observeRemoval: { _ in
+                    if outcome == "refused" { throw BootstrapFrame.invalid }
+                    let root = outcome == "wrong-root" ? "/Users/person/Other" : removalRoot
+                    var changes: [String: Any] = ["root": root, "operation": ["id": String(repeating: "c", count: 32), "root": root]]
+                    if outcome == "unknown" { changes.merge(["ok": false, "status": "unknown", "softwareRemoved": false]) { _, new in new } }
+                    return try RemovalResult(data: removalResult(changes), root: root)
+                }), outcome)
+        }
+    }
+    func testQuitRefusesChangedHandoffBeforeAndAfterEitherObservation() throws {
+        let (_, pending) = try pendingRemoval()
+        var current: InstalledAppHandoff? = nil, calls = 0
+        XCTAssertThrowsError(try OnlineBootstrap.observeForQuit(pending.installation, pending: pending,
+            readPending: { current },
+            observeInstalled: { _ in calls += 1; throw BootstrapFrame.invalid },
+            observeRemoval: { _ in calls += 1; throw BootstrapFrame.invalid }))
+        XCTAssertEqual(calls, 0)
+        current = pending
+        XCTAssertThrowsError(try OnlineBootstrap.observeForQuit(pending.installation, pending: pending,
+            readPending: { current }, observeInstalled: { _ in throw BootstrapFrame.invalid },
+            observeRemoval: { _ in current = nil; return try RemovalResult(data: removalResult(), root: removalRoot) }))
+        let ordinary = InstalledAppHandoff(pending.installation)
+        current = ordinary
+        XCTAssertThrowsError(try OnlineBootstrap.observeForQuit(ordinary.installation, pending: ordinary,
+            readPending: { current },
+            observeInstalled: { local in current = pending; return try self.snapshot(local, state: "stopped") },
+            observeRemoval: { _ in XCTFail("An ordinary setup handoff is not a removal"); throw BootstrapFrame.invalid }))
+    }
+    func testQuitStillRefusesMissingLauncherWithoutRemovalAndUnknownOrChangedHost() throws {
+        let local = try installation()
+        for outcome in ["missing", "unknown", "changed", "stopped"] {
+            let call = {
+                try OnlineBootstrap.observeForQuit(local, pending: nil, readPending: { nil },
+                    observeInstalled: { value in
+                        if outcome == "missing" { throw HostSetupError.invalidPackage }
+                        let selected = outcome == "changed"
+                            ? try ManagedLocalInstallation(root: value.root, home: "/Users/person/Other/data", origin: value.origin) : value
+                        return try self.snapshot(selected, state: outcome == "unknown" ? "unknown" : "stopped")
+                    }, observeRemoval: { _ in XCTFail("Missing software is not completed removal"); throw BootstrapFrame.invalid })
+            }
+            if outcome == "stopped" { XCTAssertTrue(try call()?.stopped == true) }
+            else { XCTAssertThrowsError(try call(), outcome) }
+        }
+    }
     func testEntryWitnessAndPassiveRequestCannotSmuggleInstallAuthority() throws {
         let local = try installation(), witness = RemovalWitness(local)
         XCTAssertEqual(try RemovalWitness(data: Data(witness.argument().utf8)), witness)
