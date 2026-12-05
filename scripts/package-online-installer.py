@@ -12,6 +12,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -223,6 +224,61 @@ exec "$resources/Amplifier Installer.app/Contents/MacOS/AmplifierPackageInstalle
     path = directory / 'postinstall'; path.write_text(postinstall); path.chmod(0o755)
 
 
+def removal_component(directory, version, run):
+    """Archive root-owned resources without changing installed or source files."""
+    directory = Path(directory)
+    if directory.name != 'removal-scripts' or directory.is_symlink() or directory.parent.is_symlink():
+        raise ValueError('Use the newly staged private removal scripts tree')
+    directory = directory.resolve(strict=True)
+    parent, original = directory.parent.stat(), directory.lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid()
+            or stat.S_IMODE(parent.st_mode) != 0o700
+            or not stat.S_ISDIR(original.st_mode) or original.st_uid != os.getuid()
+            or original.st_gid != parent.st_gid
+            or {path.name for path in directory.iterdir()} != {'postinstall', APP}):
+        raise ValueError('Use the newly staged private removal scripts tree')
+    for path in [directory, *directory.rglob('*')]:
+        value = path.lstat()
+        if ((value.st_uid, value.st_gid) != (original.st_uid, original.st_gid)
+                or not (stat.S_ISDIR(value.st_mode) or stat.S_ISREG(value.st_mode))
+                or (stat.S_ISREG(value.st_mode) and value.st_nlink != 1)
+                or stat.S_IMODE(value.st_mode) not in (0o600, 0o644, 0o700, 0o755)
+                or (stat.S_ISDIR(value.st_mode) and stat.S_IMODE(value.st_mode) not in (0o700, 0o755))):
+            raise ValueError('Removal script resources must be owned plain directories and single-link files')
+    component = directory.parent / 'removal-component.pkg'
+    if component.exists() or component.is_symlink():
+        raise ValueError('Preserve the previous removal component')
+    # pkgbuild documents --ownership for its payload, not Scripts. Normalize
+    # only this private generated tree, whose original metadata is uniform.
+    # Restore it even after a partial chown/pkgbuild failure so ordinary temp
+    # cleanup never needs a privileged recursive delete.
+    try:
+        run('/usr/bin/sudo', '-n', '/usr/sbin/chown', '-R', '-P', '0:0', directory)
+        # Keep a restrictive caller umask intact: root reads root-owned 0700
+        # script directories; only this unsigned component uses root authority.
+        run('/usr/bin/sudo', '-n', '/usr/bin/pkgbuild', '--nopayload', '--identifier', REMOVAL_IDENTIFIER,
+            '--version', version, '--scripts', directory, component)
+    finally:
+        current = directory.lstat()
+        if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+            raise ValueError('Removal scripts staging identity changed; preserve it for inspection')
+        try:
+            run('/usr/bin/sudo', '-n', '/usr/sbin/chown', '-R', '-P',
+                f'{original.st_uid}:{original.st_gid}', directory)
+        finally:
+            # pkgbuild also creates its single component as root, including a
+            # possible partial output on failure. Return that exact plain file
+            # even if tree restoration failed, never through an output link.
+            if component.exists() or component.is_symlink():
+                value = component.lstat()
+                if (not stat.S_ISREG(value.st_mode) or value.st_nlink != 1
+                        or value.st_uid not in (0, original.st_uid)):
+                    raise ValueError('Removal component output changed; preserve it for inspection')
+                run('/usr/bin/sudo', '-n', '/usr/sbin/chown',
+                    f'{original.st_uid}:{original.st_gid}', component)
+    return component
+
+
 def distribution(version, *, removal=False):
     app_info = plistlib.loads((ROOT / 'Info.plist').read_bytes())
     minimum = app_info['LSMinimumSystemVersion']
@@ -361,9 +417,7 @@ def main():
         shutil.move(removal_helper, resource_helper)
         run('codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', application, resource_helper)
         run('codesign', '--verify', '--deep', '--strict', resource_helper)
-        run('pkgbuild', '--nopayload', '--identifier', REMOVAL_IDENTIFIER,
-            '--version', info['CFBundleShortVersionString'], '--scripts', removal_script_dir,
-            temporary / 'removal-component.pkg')
+        removal_component(removal_script_dir, info['CFBundleShortVersionString'], run)
         (temporary / 'RemovalDistribution.xml').write_bytes(distribution(info['CFBundleShortVersionString'], removal=True))
         removal_resources = temporary / 'removal-resources'; removal_resources.mkdir()
         (removal_resources / 'welcome.html').write_text('<html><head><meta charset="utf-8"></head><body><h1>Remove Amplifier</h1><p>This removes Amplifier and its Installer from this Mac for every account. Other accounts’ chats, settings, credentials, services and running work are kept.</p><p>Removal asks for confirmation and refuses while Amplifier or its Installer is in use. No other account’s apps are closed. Shared certificate trust is kept.</p></body></html>', encoding='utf-8')

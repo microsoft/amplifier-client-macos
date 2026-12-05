@@ -66,17 +66,42 @@ with tempfile.TemporaryDirectory(prefix='amplifier-package-tools-') as temporary
         bootstrap=bootstrap, config={'fixture': 'never executed'}, version='0.0.0', build='0',
         native_source=native_source, removal_resource=True)
     shutil.move(removal_helper, removal_scripts / owner.APP)
-    subprocess.run(['pkgbuild', '--nopayload', '--identifier', owner.REMOVAL_IDENTIFIER,
-                    '--version', '0.0.0', '--scripts', str(removal_scripts),
-                    str(root / 'removal-component.pkg')], check=True)
+    owner.removal_component(removal_scripts, '0.0.0',
+                            lambda *command: subprocess.run([str(value) for value in command], check=True))
     (root / 'RemovalDistribution.xml').write_bytes(owner.distribution('0.0.0', removal=True))
     subprocess.run(['productbuild', '--distribution', str(root / 'RemovalDistribution.xml'),
                     '--resources', str(resources), '--package-path', str(root), str(root / 'removal-fixture.pkg')], check=True)
-    subprocess.run(['pkgutil', '--expand-full', str(root / 'removal-fixture.pkg'), str(root / 'removal-expanded')], check=True)
-    removal_component = root / 'removal-expanded/removal-component.pkg'
+    # A non-root expansion cannot establish archived ownership. Root expansion
+    # restores that metadata but executes no scripts and installs no payload.
+    expanded = root / 'removal-expanded'
+    try:
+        subprocess.run(['/usr/bin/sudo', '-n', '/usr/sbin/pkgutil', '--expand-full',
+                        str(root / 'removal-fixture.pkg'), str(expanded)], check=True)
+        # A restrictive builder umask can leave archived directories 0700.
+        # Inspect metadata before restoration, without widening those modes.
+        subprocess.run(['/usr/bin/sudo', '-n', sys.executable, '-I', '-S', '-c', '''
+from pathlib import Path
+import stat
+import sys
+scripts = Path(sys.argv[1]) / 'removal-component.pkg/Scripts'
+entries = [scripts, *scripts.rglob('*')]
+for path in entries:
+    value = path.lstat()
+    assert value.st_uid == 0 and value.st_gid == 0, 'Archived removal resources are not root:wheel'
+    assert stat.S_ISDIR(value.st_mode) or stat.S_ISREG(value.st_mode)
+    assert not value.st_mode & 0o022, 'Archived removal resources are writable by other accounts'
+    assert not stat.S_ISREG(value.st_mode) or value.st_nlink == 1
+print(f'Archived Uninstaller ownership passed for {len(entries)} entries.')
+''', str(expanded)], check=True)
+    finally:
+        if expanded.exists():
+            subprocess.run(['/usr/bin/sudo', '-n', '/usr/sbin/chown', '-R', '-P',
+                            f'{os.getuid()}:{os.getgid()}', str(expanded)], check=True)
+    removal_component = expanded / 'removal-component.pkg'
     payload = removal_component / 'Payload'
     assert not payload.exists() or (payload.is_dir() and not any(payload.iterdir()))
-    copied_helper = removal_component / 'Scripts' / owner.APP
+    scripts = removal_component / 'Scripts'
+    copied_helper = scripts / owner.APP
     copied_executable = copied_helper / 'Contents/MacOS/AmplifierPackageInstaller'
     assert hashlib.sha256(copied_executable.read_bytes()).digest() == hashlib.sha256(
         (binaries / 'AmplifierPackageInstaller').read_bytes()).digest()
@@ -85,5 +110,5 @@ with tempfile.TemporaryDirectory(prefix='amplifier-package-tools-') as temporary
     assert removal_info['AmplifierRemovalSource'] == native_source
     assert removal_info['AmplifierSoftwareRemovalAdmission'] == 'executable-flock-v1'
     assert not (copied_helper / 'Contents/Resources' / owner.REMOVAL_ASSET).exists()
-    assert (removal_component / 'Scripts/postinstall').read_bytes() == (removal_scripts / 'postinstall').read_bytes()
-print('Native app, Installer and no-payload Uninstaller layouts passed; no package installed, no trust changed, no signing claim.')
+    assert (scripts / 'postinstall').read_bytes() == (removal_scripts / 'postinstall').read_bytes()
+print('Native app, Installer and root-owned no-payload Uninstaller layouts passed; no package installed, no trust changed, no signing claim.')
