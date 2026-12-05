@@ -101,6 +101,120 @@ package's canonical default; no hostname alias or directory scan selects an owne
 
 ## Current client
 
+### Shared software removal
+
+The separate **Remove Amplifier from This Mac…** entry opens the exact
+`Amplifier-Uninstaller.pkg` embedded in the installed helper. The helper's code
+signature covers a manifest binding package bytes, native source, version and
+build. Both fixed installed bundles must match the signing team and build and
+carry `AmplifierSoftwareRemovalAdmission = executable-flock-v1`. Older unmarked
+bundles require a matching signed Installer update before this path is available.
+
+The ordinary universal build first signs a fixed-role helper resource and builds
+and notarizes a no-payload removal PKG. It embeds that package and its hash
+manifest before signing the final installed helper and composing the normal
+Installer. The same original artifact retains both packages and their separate
+notarization receipts; native publication offers the remover alongside the
+existing paired-Installer link. There is no recursive package or new downloader.
+The separately downloaded signed remover remains usable to observe the original
+root receipt after the installed bundles are absent; it does not reinstall them.
+
+Apple Installer owns administrator approval. Its extracted signed helper runs
+outside the two deletion targets, confirms the active account, and uses the
+existing private root receipt owner. It records the original operation before
+launching the installed app's closed same-user confirmation role. That child
+finishes and exits before exclusive executable admission. Current app/helper or
+bootstrap activity, changed identities and unsupported access refuse removal;
+no other account or host is stopped. Advisory executable leases fence the marked
+entrypoints, not older code or arbitrary Installer replacement. Live process
+checks and exact identity checks remain necessary at each destructive boundary.
+
+The read-only scanner normally classifies the kernel executable path. A missing
+path (`ENOENT`) with a confirmed same-live BSD identity is still unknown, not
+absence. Only that boundary may use positive kernel code-signing evidence:
+Apple platform binary, signed and currently valid, never debugged. Platform-by-path
+or a filename is insufficient. This distinguishes platform code from our
+Developer-ID app/helper images, including an older image whose inode was replaced.
+The original PID/UID/start time and kernel unique ID/exec version must stay equal
+across the supplemental reads; reuse, exec, unsupported reads and uncertain
+identity refuse removal. The ordinary pathname API never fabricates a path.
+
+Argument inspection remains limited to readable Python interpreter paths and this
+exceptional positively identified platform image. Both must exclude the exact
+installed bootstrap argument using the existing bounded argument reader; platform
+code alone cannot exclude an interpreter running that bootstrap. The reader checks
+every declared argument, never interprets environment entries, and returns only a
+match/refusal. Arguments, raw signing flags and process identities are not logged
+or retained. The 1 MiB argument, 65,536-process and five-second scan bounds remain.
+Any incomplete/nonplatform evidence remains refused, including a live missing path
+that the supplemental evidence cannot classify. Existing executable leases and
+signed-pair checks remain separate admission requirements.
+
+The ordinary root-authority check qualifies known executable app/helper use and
+unrelatedness. Its separate ambient all-process observation may refuse an opaque
+live process on a hosted runner; it does not assume that runner-wide absence is
+provable or turn that refusal into absence. Native tests also exercise actual
+unlinked-process/bootstrap identity and the Swift refusal boundary. Signed,
+installed all-accounts removal remains a distinct required acceptance result;
+source checks or a successful package build cannot replace it.
+
+Removal walks only the two signed fixed bundle roots through retained directory
+descriptors, with bounded depth/count, no-follow opens and no symbolic-link
+traversal. Only the fixed `/Applications` ancestor may retain its ordinary
+root-owned, actual `admin`-group write permission; world-write, writable other
+ancestors and writable selected bundles are refused. Other accounts' data, host services, credentials and all certificate
+trust remain. The original root receipt records each removed bundle. Uncertain
+cleanup or admitted deletion is observation-only. A completed keep-settings child
+followed by a known admission refusal records unchanged, permitting a new explicit
+review when the actual blocker ends; the earlier receipt is retained.
+
+After ordinary signed Installer replacement, a fresh removal may target the new
+matching pair only when **both** fixed bundle roots have different device/inode
+identities from the earlier uncertain operation. A version or code-hash change
+alone is insufficient. The existing root receipt owner preserves the old unknown
+receipt's exact private-file bytes before the new confirmation; a preexisting
+archive must match those bytes. It is never marked recovered. Same, partly replaced, missing
+or unproved software remains refused. The new same-account child takes the
+existing state lock, validates current pending work and obtains new consent;
+historical cleanup uncertainty does not replace those current guards or replay
+an earlier cleanup command.
+
+Optional current-account settings cleanup runs as the installed app so Keychain,
+SMAppService and WebKit retain their normal identity. It shares ordinary startup's
+private folder and `client.lock`, including first launch, and checks file identity
+and absence witnesses after awaited work. Pending/unconfirmed native replies,
+drafts, pending dismissals and Installer handoffs prevent this option. Accepted
+terminal native reply records may be cleared under that explicit consent; host
+history is never deleted. Only the native Keychain service, native preference
+domain, known native records, login item and this app's named WebKit profiles are
+cleared. The native data folder/lock, other browsers, downloads, remote grants and
+unknown files remain. WebKit enumeration includes forgotten named profiles,
+releases retained pages, refuses active downloads and requires empty readback;
+it makes no claim about default, external or former-bundle stores.
+
+The existing `WorkspaceWindows` fetch holds a public nonpersistent WebKit store
+through each enumeration, including first use in a cold cleanup process. This
+is compatibility context, not a documented caller prerequisite or proof of a
+particular crash cause. At the inspected WebKit revision, the public factory's
+[API object initialization](https://github.com/WebKit/WebKit/blob/8ef35992003753e9c2c546fb355f35a8c5f1ffdb/Source/WebKit/Shared/API/APIObject.cpp#L52)
+reaches the framework's one-time main-run-loop initialization. The context is
+memory-only: our code creates no default or named persistent profile, page,
+navigation, network destination, permission request or policy change. Framework
+allocation, managed-policy IPC and brokered process/session initialization may
+still occur; releasing this store does not prove brokered-process termination.
+The mandatory direct cold check uses this same product fetch for parent and
+seed-child inventories, retains its exact two-profile deletion scope, and checks
+that unrelated identifiers remain. Debugger observations do not qualify it.
+
+The initiating app keeps its existing workspace windows until Launch Services
+accepts the ordinary Installer open. A known rejected open restores that same
+workspace owner; it neither closes windows nor enters Quit or host stop. An
+accepted open is not replayed if a late download prevents closure. After a
+successful handoff the initiating app exits without the ordinary Quit action's
+host stop. This
+source and its tests still require native CI, signed packaging and actual
+installed removal/OS-consent qualification.
+
 The Swift package separates the shared client, native app and setup presentation. `ClientCore` owns endpoint validation,
 restricted device pairing, compact host observation, URL routing and durable
 reply intent. `AmplifierApp` owns AppKit, UserNotifications, Keychain, login

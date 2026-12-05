@@ -1,5 +1,8 @@
 import AppKit
 import Darwin
+import WebKit
+import ClientCore
+@testable import WorkspaceKit
 
 private enum ProgressCheckFailure: Error { case expected, stalled }
 private final class InvocationCount: @unchecked Sendable {
@@ -9,9 +12,378 @@ private final class InvocationCount: @unchecked Sendable {
     var value: Int { lock.lock(); defer { lock.unlock() }; return count }
 }
 
+// This separate role uses the same check executable for parent and seed child.
+// XCTest and installed/signed-app qualification remain separate scopes.
+@MainActor private enum WebKitProfileCheck {
+    static let mode = "--webkit-profile-removal-check"
+    static let requestVariable = "AMPLIFIER_WEBKIT_SEED_REQUEST"
+    static let checkpointStages: Set<String> = ["child-entry", "appkit-ready", "request-validated", "initial-inventory",
+                                                "cookie-completion", "seed-readback", "completion-receipt"]
+    static func checkpoint(_ stage: String, parent: Bool = false) {
+        guard checkpointStages.contains(stage) else { return }
+        let marker = parent ? "WEBKIT_PROFILE_CHECK_PARENT" : "WEBKIT_SEED_CHECKPOINT"
+        let bytes = Array("\(marker) stage=\(stage)\n".utf8)
+        bytes.withUnsafeBytes { buffer in
+            _ = Darwin.write(STDERR_FILENO, buffer.baseAddress, buffer.count)
+        }
+    }
+    static func enter() -> Never {
+        let seedChild = ProcessInfo.processInfo.environment[requestVariable] != nil
+        let deadline = DispatchTime.now() + 60
+        DispatchQueue.global().asyncAfter(deadline: deadline) {
+            let bytes = Array("WEBKIT_PROFILE_CHECK_DEADLINE outcome=unconfirmed\n".utf8)
+            bytes.withUnsafeBytes { buffer in
+                _ = Darwin.write(STDERR_FILENO, buffer.baseAddress, buffer.count)
+            }
+            _exit(124)
+        }
+        if seedChild { checkpoint("child-entry") }
+        _ = PackageApplication.shared
+        checkpoint("appkit-ready", parent: !seedChild)
+        Task { @MainActor in
+            do {
+                try await run(deadline: deadline.uptimeNanoseconds)
+                if !seedChild {
+                    print("PASS: cold named WebKit profiles seeded by one settled child, removed once with unrelated profiles retained")
+                }
+                exit(0)
+            } catch {
+                print("WEBKIT_PROFILE_CHECK_FAILED")
+                exit(1)
+            }
+        }
+        NSApplication.shared.run()
+        print("WEBKIT_PROFILE_CHECK_EVENT_LOOP_ENDED outcome=unconfirmed")
+        exit(1)
+    }
+    static func run(deadline: UInt64) async throws {
+        struct SeedRequest: Codable, Equatable {
+            let schemaVersion: Int
+            let nonce: String
+            let uid: UInt32
+            let executable: String
+            let executableDevice: Int64
+            let executableInode: UInt64
+            let identifiers: [UUID]
+        }
+        struct SeedReceipt: Codable, Equatable {
+            let request: SeedRequest
+            let completed: Bool
+        }
+        struct SeedFailure: Codable {
+            let request: SeedRequest
+            let completed: Bool
+            let stage: String
+            let domain: String
+            let code: Int
+        }
+        let requestKeys: Set<String> = ["schemaVersion", "nonce", "uid", "executable", "executableDevice", "executableInode", "identifiers"]
+        let childStages: Set<String> = ["initial-inventory", "cookie-completion", "seed-readback", "completion-receipt"]
+        let diagnosticDomains: Set<String> = ["SyntheticWebKitSeed", NSPOSIXErrorDomain, NSCocoaErrorDomain, "WKWebSiteDataStore", "other"]
+        func refused(_ message: String) -> NSError {
+            NSError(domain: "SyntheticWebKitSeed", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        func diagnostic(_ error: Error) -> (domain: String, code: Int) {
+            let value = error as NSError
+            return (diagnosticDomains.contains(value.domain) ? value.domain : "other",
+                    (-1_000_000...1_000_000).contains(value.code) ? value.code : 0)
+        }
+        let account = try PackageAccount.current()
+        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath(),
+              executable.isFileURL, executable.path.hasPrefix("/"),
+              FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw refused("The current check executable was not established")
+        }
+        let executableFD = open(executable.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard executableFD >= 0 else { throw refused("Could not pin the check executable") }
+        defer { close(executableFD) }
+        func executableInfo() throws -> stat {
+            var held = stat(), named = stat()
+            guard fstat(executableFD, &held) == 0, lstat(executable.path, &named) == 0,
+                  held.st_dev == named.st_dev, held.st_ino == named.st_ino,
+                  held.st_uid == getuid(), held.st_mode & S_IFMT == S_IFREG,
+                  held.st_nlink == 1, held.st_mode & 0o022 == 0, held.st_mode & 0o100 != 0 else {
+                throw refused("The check executable changed identity or ownership")
+            }
+            return held
+        }
+        let executableIdentity = try executableInfo()
+        func directory(_ url: URL) throws -> Int32 {
+            let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw refused("Could not open the private seed directory") }
+            var held = stat(), named = stat()
+            guard fstat(fd, &held) == 0, lstat(url.path, &named) == 0,
+                  held.st_dev == named.st_dev, held.st_ino == named.st_ino,
+                  held.st_uid == getuid(), held.st_mode & S_IFMT == S_IFDIR,
+                  held.st_mode & 0o777 == 0o700 else {
+                close(fd); throw refused("The seed directory identity or ownership changed")
+            }
+            return fd
+        }
+        func fileInfo(_ fd: Int32, name: String, root: Int32) throws -> stat {
+            var held = stat(), named = stat()
+            guard fstat(fd, &held) == 0, fstatat(root, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+                  held.st_dev == named.st_dev, held.st_ino == named.st_ino,
+                  held.st_uid == getuid(), held.st_mode & S_IFMT == S_IFREG,
+                  held.st_nlink == 1, held.st_mode & 0o777 == 0o600 else {
+                throw refused("A private seed file changed identity or ownership")
+            }
+            return held
+        }
+        func file(_ name: String, root: Int32, create: Bool) throws -> Int32 {
+            let flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC | (create ? O_CREAT | O_EXCL : 0)
+            let fd = openat(root, name, flags, 0o600)
+            guard fd >= 0 else { throw refused("Could not open the exact seed file") }
+            do { _ = try fileInfo(fd, name: name, root: root); return fd }
+            catch { close(fd); throw error }
+        }
+        func read(_ fd: Int32, name: String, root: Int32) throws -> Data {
+            let before = try fileInfo(fd, name: name, root: root)
+            guard before.st_size >= 0, before.st_size <= 8192 else { throw refused("Seed record exceeds its bound") }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try handle.seek(toOffset: 0)
+            let data = try handle.read(upToCount: 8193) ?? Data()
+            let after = try fileInfo(fd, name: name, root: root)
+            guard data.count == Int(before.st_size), after.st_size == before.st_size else {
+                throw refused("Seed record changed while being read")
+            }
+            return data
+        }
+        func write(_ data: Data, fd: Int32, name: String, root: Int32) throws {
+            guard data.count <= 8192, try fileInfo(fd, name: name, root: root).st_size == 0 else {
+                throw refused("Seed output is not the original empty record")
+            }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try handle.write(contentsOf: data); try handle.synchronize()
+            guard try read(fd, name: name, root: root) == data else { throw refused("Seed output readback differs") }
+        }
+        func request(_ data: Data) throws -> SeedRequest {
+            guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Set(fields.keys) == requestKeys else { throw refused("Seed request has unexpected fields") }
+            let value = try JSONDecoder().decode(SeedRequest.self, from: data)
+            guard value.schemaVersion == 1, value.uid == account.uid, value.uid == getuid(), getuid() == geteuid(),
+                  value.executable == executable.path,
+                  value.executableDevice == Int64(executableIdentity.st_dev),
+                  value.executableInode == UInt64(executableIdentity.st_ino),
+                  UUID(uuidString: value.nonce)?.uuidString == value.nonce,
+                  value.identifiers.count == 2, Set(value.identifiers).count == 2 else {
+                throw refused("Seed request does not bind this account, check executable and exact two identifiers")
+            }
+            _ = try executableInfo()
+            return value
+        }
+        let inventory = WorkspaceWindows()
+        if let path = ProcessInfo.processInfo.environment[requestVariable] {
+            // Only this selected check mode runs in the contained seed child.
+            // Normal exit releases child-owned objects, not necessarily
+            // brokered WebKit owners; parent deletion and readback prove removal.
+            let requestURL = URL(fileURLWithPath: path)
+            guard requestURL.path == requestURL.resolvingSymlinksInPath().path,
+                  requestURL.lastPathComponent == "request.json" else { throw refused("Invalid seed request path") }
+            let rootURL = requestURL.deletingLastPathComponent()
+            let root = try directory(rootURL); defer { close(root) }
+            let input = try file("request.json", root: root, create: false); defer { close(input) }
+            let output = try file("receipt.json", root: root, create: false); defer { close(output) }
+            let original = try read(input, name: "request.json", root: root)
+            let selected = try request(original)
+            guard rootURL.lastPathComponent == "Amplifier-webkit-seed-" + selected.nonce,
+                  try fileInfo(output, name: "receipt.json", root: root).st_size == 0 else {
+                throw refused("Seed request is not bound to its original empty exchange")
+            }
+            checkpoint("request-validated")
+            var stage = "initial-inventory"
+            do {
+                checkpoint(stage)
+                let before = Set(await inventory.fetchProfileIdentifiers())
+                guard Set(selected.identifiers).isDisjoint(with: before) else { throw refused("Seed identifiers already exist") }
+                stage = "cookie-completion"
+                checkpoint(stage)
+                for identifier in selected.identifiers {
+                    let store = WKWebsiteDataStore(forIdentifier: identifier)
+                    guard let cookie = HTTPCookie(properties: [.domain: "workspace.example.test", .path: "/",
+                        .name: "synthetic-profile", .value: selected.nonce]) else {
+                        throw refused("Could not construct the synthetic cookie")
+                    }
+                    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                        store.httpCookieStore.setCookie(cookie) { done.resume() }
+                    }
+                }
+                stage = "seed-readback"
+                checkpoint(stage)
+                let after = Set(await inventory.fetchProfileIdentifiers())
+                guard Set(selected.identifiers).isSubset(of: after), before.isSubset(of: after),
+                      try read(input, name: "request.json", root: root) == original else {
+                    throw refused("The child did not retain the exact seeded identifiers and request")
+                }
+                stage = "completion-receipt"
+                checkpoint(stage)
+                try write(JSONEncoder().encode(SeedReceipt(request: selected, completed: true)),
+                          fd: output, name: "receipt.json", root: root)
+            } catch {
+                let detail = diagnostic(error)
+                do {
+                    try write(JSONEncoder().encode(SeedFailure(request: selected, completed: false, stage: stage,
+                        domain: detail.domain, code: detail.code)), fd: output, name: "receipt.json", root: root)
+                } catch { /* A partial or unavailable receipt never becomes successful completion. */ }
+                throw error
+            }
+            return
+        }
+
+        var service = try RegisteredService(address: "https://workspace.example.test:8941", name: "Test computer")
+        service.hostIdentity = "synthetic-host"
+        let target = try WorkspaceDestination(service: service)
+        let owned = Set([WorkspaceWindow.profileIdentifier(target), UUID()])
+        checkpoint("initial-inventory", parent: true)
+        let preexisting = Set(await inventory.fetchProfileIdentifiers())
+        guard owned.count == 2, owned.isDisjoint(with: preexisting) else {
+            throw refused("The exact two unused identifiers were not established")
+        }
+        let selected = SeedRequest(schemaVersion: 1, nonce: UUID().uuidString, uid: account.uid,
+                                   executable: executable.path, executableDevice: Int64(executableIdentity.st_dev),
+                                   executableInode: UInt64(executableIdentity.st_ino),
+                                   identifiers: owned.sorted { $0.uuidString < $1.uuidString })
+        let rootURL = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-webkit-seed-" + selected.nonce, isDirectory: true)
+        try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let root = try directory(rootURL); defer { close(root) }
+        let input = try file("request.json", root: root, create: true); defer { close(input) }
+        let output = try file("receipt.json", root: root, create: true); defer { close(output) }
+        let log = try file("seed.log", root: root, create: true); defer { close(log) }
+        let original = try JSONEncoder().encode(selected)
+        try write(original, fd: input, name: "request.json", root: root)
+        var stage = "child-launch"
+        var childStatus: Int32?
+        do {
+            // This owner already bounds and reaps its exact process group. Its
+            // timeout/unknown result is failure, never permission to delete.
+            guard try PackageAccount.current() == account, account.uid == selected.uid else {
+                throw refused("The seed account changed before launch")
+            }
+            _ = try executableInfo()
+            // Leave the existing 30-second child timeout and its settlement
+            // margin entirely inside this mode's overall deadline.
+            guard (DispatchTime.now() + 40).uptimeNanoseconds < deadline else {
+                throw refused("Insufficient remaining time for the contained seed child")
+            }
+            let status = try TransientHelper.run(URL(fileURLWithPath: "/usr/bin/env"),
+                ["-i", "HOME=\(account.home)", "USER=\(account.name)", "LOGNAME=\(account.name)",
+                 "PATH=/usr/bin:/bin:/usr/sbin:/sbin", requestVariable + "=" + rootURL.appendingPathComponent("request.json").path,
+                 executable.path, mode],
+                directory: rootURL, log: rootURL.appendingPathComponent("seed.log"),
+                pidFile: rootURL.appendingPathComponent("seed.pid"), timeout: 30)
+            childStatus = status; stage = "child-exit"
+            // Observe only after the existing helper confirms a settled exit.
+            // A missing or partial checkpoint remains unknown, never completion.
+            do {
+                let before = try fileInfo(log, name: "seed.log", root: root)
+                guard before.st_size >= 0 else { throw refused("Invalid seed log size") }
+                let handle = FileHandle(fileDescriptor: log, closeOnDealloc: false)
+                try handle.seek(toOffset: 0)
+                let prefix = try handle.read(upToCount: 8192) ?? Data()
+                let after = try fileInfo(log, name: "seed.log", root: root)
+                guard after.st_size == before.st_size, prefix.count == Int(min(before.st_size, 8192)) else {
+                    throw refused("Seed log changed while being read")
+                }
+                var observed: [String] = []
+                let marker = "WEBKIT_SEED_CHECKPOINT stage="
+                // Drop the final segment so an unterminated prefix cannot match.
+                for line in prefix.split(separator: 0x0A, omittingEmptySubsequences: false).dropLast() {
+                    guard let text = String(data: Data(line), encoding: .utf8), text.hasPrefix(marker) else { continue }
+                    let value = String(text.dropFirst(marker.count))
+                    if checkpointStages.contains(value), !observed.contains(value) { observed.append(value) }
+                }
+                let stages = observed.isEmpty ? "unknown" : observed.joined(separator: ",")
+                print("WEBKIT_SEED_CHECKPOINTS stages=\(stages) bytes=\(before.st_size) truncated=\(before.st_size > 8192)")
+            } catch {
+                print("WEBKIT_SEED_CHECKPOINTS stages=unknown bytes=unknown truncated=unknown")
+            }
+            if status != 0 {
+                if let bytes = try? read(output, name: "receipt.json", root: root),
+                   let fields = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                   Set(fields.keys) == ["request", "completed", "stage", "domain", "code"],
+                   let requestFields = fields["request"] as? [String: Any], Set(requestFields.keys) == requestKeys,
+                   let failure = try? JSONDecoder().decode(SeedFailure.self, from: bytes),
+                   failure.request == selected, !failure.completed, childStages.contains(failure.stage),
+                   diagnosticDomains.contains(failure.domain), (-1_000_000...1_000_000).contains(failure.code) {
+                    print("WEBKIT_SEED_CHILD_FAILURE stage=\(failure.stage) domain=\(failure.domain) code=\(failure.code)")
+                } else { print("WEBKIT_SEED_CHILD_FAILURE detail=unavailable") }
+                throw refused("The original seed child did not exit successfully")
+            }
+            stage = "completion-receipt"
+            let receiptData = try read(output, name: "receipt.json", root: root)
+            guard let fields = try JSONSerialization.jsonObject(with: receiptData) as? [String: Any],
+                  Set(fields.keys) == ["request", "completed"], let requestFields = fields["request"] as? [String: Any],
+                  Set(requestFields.keys) == requestKeys,
+                  try JSONDecoder().decode(SeedReceipt.self, from: receiptData) == SeedReceipt(request: selected, completed: true),
+                  try read(input, name: "request.json", root: root) == original else {
+                throw refused("The seed completion receipt does not match the original request")
+            }
+            _ = try fileInfo(log, name: "seed.log", root: root)
+            _ = try executableInfo()
+            guard try PackageAccount.current() == account else { throw refused("The seed account changed after child exit") }
+            // A child in a different WebKit namespace must not produce an
+            // empty-input success. The parent never constructs these stores.
+            stage = "parent-inventory"
+            let seeded = Set(await inventory.fetchProfileIdentifiers())
+            guard owned.isSubset(of: seeded), preexisting.isSubset(of: seeded) else {
+                throw refused("The parent cannot observe both seeded identifiers in its unchanged namespace")
+            }
+            var removed: [UUID] = []
+            let manager = WorkspaceWindows(fetchProfileIdentifiers: {
+                let identifiers = await inventory.fetchProfileIdentifiers()
+                return identifiers.filter { owned.contains($0) }
+            }, removeProfile: {
+                guard owned.contains($0), !removed.contains($0) else { throw refused("Removal exceeded the exact seed scope") }
+                removed.append($0)
+                try await WKWebsiteDataStore.remove(forIdentifier: $0)
+            })
+            stage = "profile-removal"
+            try await manager.clearNamedBrowserProfiles()
+            stage = "removal-readback"
+            let after = Set(await inventory.fetchProfileIdentifiers())
+            guard removed.count == 2, Set(removed) == owned, owned.isDisjoint(with: after), preexisting.isSubset(of: after) else {
+                throw refused("Removal did not confirm exactly two owned deletions and retained unrelated identifiers")
+            }
+        } catch {
+            // Keep the first failure and all finite child evidence. Never
+            // repeat deletion after an unknown child or failed removal.
+            if let unconfirmed = error as? TransientHelper.Unconfirmed {
+                print("WEBKIT_SEED_FAILURE stage=\(stage) status=unknown settled=\(unconfirmed.settled) timedOut=\(unconfirmed.timedOut)")
+            } else {
+                let detail = diagnostic(error)
+                let status = childStatus.map { String($0) } ?? "unknown"
+                let settled = childStatus == nil ? "unknown" : "true"
+                let timedOut = childStatus == nil ? "unknown" : "false"
+                print("WEBKIT_SEED_FAILURE stage=\(stage) status=\(status) settled=\(settled) timedOut=\(timedOut) domain=\(detail.domain) code=\(detail.code)")
+            }
+            print("WEBKIT_SEED_EVIDENCE_RETAINED")
+            throw error
+        }
+        do {
+            let current = try directory(rootURL); defer { close(current) }
+            var held = stat(), named = stat()
+            guard fstat(root, &held) == 0, fstat(current, &named) == 0,
+                  held.st_dev == named.st_dev, held.st_ino == named.st_ino else { throw refused("Seed cleanup directory changed") }
+            try FileManager.default.removeItem(at: rootURL)
+        } catch {
+            let detail = diagnostic(error)
+            print("WEBKIT_SEED_EXCHANGE_CLEANUP_FAILED domain=\(detail.domain) code=\(detail.code)")
+            throw error
+        }
+    }
+}
+
 // AppKit launch is process-global. Other tests construct windows, so exercise
 // this lifecycle in its own process, like the existing native editing checks.
 MainActor.assumeIsolated {
+    if Array(CommandLine.arguments.dropFirst()) == [WebKitProfileCheck.mode] {
+        WebKitProfileCheck.enter()
+    }
+    guard CommandLine.arguments.count == 1,
+          ProcessInfo.processInfo.environment[WebKitProfileCheck.requestVariable] == nil else {
+        fputs("Unknown native check mode.\n", stderr); exit(2)
+    }
     let application = NSApplication.shared
     var launchNotifications = 0
     let observer = NotificationCenter.default.addObserver(
@@ -480,6 +852,96 @@ MainActor.assumeIsolated {
         timer.invalidate(); progressIsClosed()
     }
 
+    // Exercise only the real app-owned confirmations. These synthetic offers
+    // invoke no software removal, settings cleanup, OS approval or service.
+    let softwareOffer = try! SoftwareRemovalOffer(token: String(repeating: "d", count: 32), uid: 501)
+    for scenario in ["cancel", "checked-cancel", "abort", "keep", "toggle-off", "cleanup-unavailable",
+                     "clear-cancel", "clear-abort", "clear-confirm"] {
+        let canClearNativeSettings = scenario != "cleanup-unavailable"
+        var firstShown = 0, secondShown = 0, timedOut = false
+        let deadline = Date(timeIntervalSinceNow: 5)
+        let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                if Date() >= deadline { timedOut = true; application.abortModal(); return }
+                guard let window = application.modalWindow else { return }
+                let dialogKind: String
+                switch window.identifier?.rawValue {
+                case "sharedSoftwareRemoval": dialogKind = "shared-software"
+                case "sharedSoftwareRemovalSettingsConfirmation": dialogKind = "clear-native-settings"
+                default: preconditionFailure("Unexpected modal in the shared software removal check")
+                }
+                let views = descendants(window.contentView!)
+                let buttons = views.compactMap { $0 as? NSButton }
+                let texts = views.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: "\n")
+                let cancel = buttons.first { $0.title == "Cancel" }!
+                let equivalent = cancel.keyEquivalent
+                let facts: [String: Any] = ["dialogKind": dialogKind, "scenario": scenario,
+                    "defaultCellRelation": window.defaultButtonCell == nil ? "none"
+                        : window.defaultButtonCell === cancel.cell ? "cancel" : "other",
+                    "cancelEnabled": cancel.isEnabled,
+                    "cancelKeyEquivalent": equivalent.isEmpty ? "none" : equivalent == "\r" ? "return"
+                        : equivalent == "\u{1b}" ? "escape" : "other"]
+                let record = try! JSONSerialization.data(withJSONObject: facts, options: .sortedKeys)
+                FileHandle.standardError.write(Data("SOFTWARE_REMOVAL_MODAL_CONFIGURATION: ".utf8) + record + Data("\n".utf8))
+                precondition(window.defaultButtonCell != nil && window.defaultButtonCell === cancel.cell && cancel.isEnabled,
+                             "Both shared removal choices must retain the displayed enabled Cancel default cell")
+                if window.identifier?.rawValue == "sharedSoftwareRemoval" {
+                    firstShown += 1
+                    precondition(firstShown == 1 && secondShown == 0)
+                    let remove = buttons.first { $0.title == "Remove for All Accounts" }!
+                    let clear = buttons.first { $0.identifier?.rawValue == "sharedSoftwareRemovalSettings" }!
+                    precondition(clear.state == .off && clear.isEnabled == canClearNativeSettings && remove.isEnabled
+                        && window.defaultButtonCell !== remove.cell && remove.keyEquivalent.isEmpty,
+                        "Native settings cleanup must begin unchecked; removal cannot become the default")
+                    precondition(Set(buttons.filter { !$0.isHidden }.map(\.title)) == [
+                        "Cancel", "Remove for All Accounts", "Also clear my native app settings and browser sign-ins"
+                    ], "The displayed decision must not add an undisclosed acknowledgment control")
+                    precondition(texts.contains("for every account") && texts.contains("Shared certificate trust stays")
+                        && texts.contains("does not remove your host or its chats"))
+                    if !canClearNativeSettings {
+                        precondition(texts.contains("Pending or unconfirmed native messages")
+                            && texts.contains("Native settings will stay in this account"))
+                        clear.performClick(nil)
+                        precondition(clear.state == .off && application.modalWindow === window,
+                                     "Unavailable cleanup cannot be selected or block software-only removal")
+                    }
+                    if scenario.hasPrefix("clear-") || scenario == "checked-cancel" || scenario == "toggle-off" {
+                        clear.performClick(nil)
+                        precondition(clear.state == .on && application.modalWindow === window,
+                                     "Checking the optional setting is not confirmation")
+                    }
+                    if scenario == "toggle-off" {
+                        clear.performClick(nil)
+                        precondition(clear.state == .off && application.modalWindow === window)
+                    }
+                    if scenario == "abort" { application.abortModal() }
+                    else if scenario == "cancel" || scenario == "checked-cancel" { cancel.performClick(nil) }
+                    else { remove.performClick(nil) }
+                } else if window.identifier?.rawValue == "sharedSoftwareRemovalSettingsConfirmation" {
+                    secondShown += 1
+                    precondition(firstShown == 1 && secondShown == 1 && scenario.hasPrefix("clear-"))
+                    let clear = buttons.first { $0.title == "Clear My Settings and Remove" }!
+                    precondition(clear.isEnabled && window.defaultButtonCell !== clear.cell && clear.keyEquivalent.isEmpty)
+                    precondition(Set(buttons.filter { !$0.isHidden }.map(\.title)) == ["Cancel", "Clear My Settings and Remove"])
+                    precondition(texts.contains("for this account") && texts.contains("Pending or unconfirmed native messages and drafts prevent this option")
+                        && texts.contains("Accepted native reply records may be cleared")
+                        && texts.contains("host chats, workspaces, downloads, other browsers, remote grants and other accounts stay"))
+                    if scenario == "clear-abort" { application.abortModal() }
+                    else if scenario == "clear-confirm" { clear.performClick(nil) }
+                    else { cancel.performClick(nil) }
+                } else { preconditionFailure("Unexpected modal in the shared software removal check") }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        let answer = PackageApplication.confirmSoftwareRemoval(softwareOffer, canClearNativeSettings: canClearNativeSettings)
+        timer.invalidate()
+        let confirmed = ["keep", "toggle-off", "cleanup-unavailable", "clear-confirm"].contains(scenario)
+        precondition(!timedOut && firstShown == 1 && secondShown == (scenario.hasPrefix("clear-") ? 1 : 0)
+            && application.modalWindow == nil && answer.schemaVersion == 1 && answer.token == softwareOffer.token)
+        precondition(answer.removeForAllAccounts == confirmed && answer.clearNativeSettings == (scenario == "clear-confirm"),
+                     "Only both actual confirmations can authorize native settings cleanup; cancellation carries no consent")
+    }
+
     let unavailablePlan = plan(action: nil, channel: .recommended, version: "1.2.3",
                                installedVersion: nil, token: String(repeating: "d", count: 32))
     do {
@@ -488,5 +950,5 @@ MainActor.assumeIsolated {
     } catch { }
     progressIsClosed()
     precondition(launchNotifications == 1)
-    print("PASS: package launch, native default-button configuration/action and decision handler, canonical action/channel confirmation, offered folder consent, same-operation channel re-plan/cancellation and responsive progress with cleanup; physical Return/Enter delivery and foreground keyboard admission not exercised")
+    print("PASS: package launch, native default-button configuration/action and decision handler, canonical action/channel confirmation, offered folder consent, shared software removal and separate unchecked native settings confirmations, same-operation channel re-plan/cancellation and responsive progress with cleanup; physical Return/Enter delivery and foreground keyboard admission not exercised")
 }

@@ -1,0 +1,221 @@
+#if os(macOS)
+import Foundation
+import Security
+import Darwin
+
+public enum SoftwareRemoval {
+    public static let application = URL(fileURLWithPath: "/Applications/Amplifier.app")
+    public static let helper = OnlineBootstrap.installedInstaller
+    public static let package = helper.appendingPathComponent("Contents/Resources/Amplifier-Uninstaller.pkg")
+    static let receiptName = "software-removal.json"
+    static let directory = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Trust")
+    static var refused: PackageFailure { .refused("Shared software removal could not confirm the signed apps or current activity. Remaining files are kept.") }
+    struct BundleIdentity: Codable, Equatable {
+        let path, identifier, team, codeHash, version, build: String
+        let device, inode: UInt64
+    }
+    struct Receipt: Codable, Equatable {
+        let schemaVersion: Int
+        let kind, id: String
+        let uid: UInt32
+        let bundles: [BundleIdentity]
+        var phase: String
+        var clearNativeSettings: Bool?
+        var settingsCleared: Bool
+        var removed: [String]
+    }
+    static func signature(_ url: URL, identifier: String) throws -> (String, String) {
+        var code: SecStaticCode?, requirement: SecRequirement?, information: CFDictionary?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
+              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), requirement) == errSecSuccess,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
+              let values = information as? [String: Any], values[kSecCodeInfoIdentifier as String] as? String == identifier,
+              let team = values[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil,
+              let digest = values[kSecCodeInfoUnique as String] as? Data else { throw refused }
+        return (team, digest.map { String(format: "%02x", $0) }.joined())
+    }
+    static func identity(_ url: URL, identifier: String, team: String) throws -> BundleIdentity {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_uid == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_mode & 0o022 == 0, let bundle = Bundle(url: url), bundle.bundleIdentifier == identifier,
+              bundle.object(forInfoDictionaryKey: "AmplifierSoftwareRemovalAdmission") as? String == "executable-flock-v1",
+              let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String else {
+            throw PackageFailure.refused("This app and Installer do not support this removal path. Update the matching pair using the signed Amplifier Installer first.")
+        }
+        let signed = try signature(url, identifier: identifier)
+        guard signed.0 == team else { throw refused }
+        return BundleIdentity(path: url.path, identifier: identifier, team: team, codeHash: signed.1,
+                              version: version, build: build, device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
+    }
+    static func packageAuthority() throws -> String {
+        guard geteuid() == 0, getuid() == 0,
+              Bundle.main.bundleIdentifier == "com.microsoft.amplifier.online-installer",
+              Bundle.main.object(forInfoDictionaryKey: "AmplifierRemovalPackageResource") as? Bool == true,
+              Bundle.main.bundleURL != helper else { throw refused }
+        // Apple Installer may launch through /tmp or /var aliases. Resolve only
+        // this signed extracted resource's OS path, never a deletion target.
+        var current = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        while current.path != "/" {
+            var info = stat()
+            guard lstat(current.path, &info) == 0, info.st_uid == 0, info.st_mode & S_IFMT == S_IFDIR,
+                  info.st_mode & 0o022 == 0 || (current.path == "/private/tmp" && info.st_mode & S_ISVTX != 0) else { throw refused }
+            current.deleteLastPathComponent()
+        }
+        return try signature(Bundle.main.bundleURL, identifier: "com.microsoft.amplifier.online-installer").0
+    }
+    static func openRootDirectory(_ url: URL) throws -> Int32 {
+        guard url.isFileURL, url.standardizedFileURL.path == url.path else { throw refused }
+        var current = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard current >= 0 else { throw refused }
+        do {
+            var path = URL(fileURLWithPath: "/")
+            for name in url.pathComponents.dropFirst() {
+                let next = openat(current, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard next >= 0 else { throw refused }
+                close(current); current = next
+                path.appendPathComponent(name)
+                var info = stat()
+                guard fstat(current, &info) == 0, rootDirectoryAllowed(info, at: path.path) else { throw refused }
+            }
+            return current
+        } catch { close(current); throw error }
+    }
+    static func rootDirectoryAllowed(_ info: stat, at path: String) -> Bool {
+        guard info.st_uid == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_mode & 0o7002 == 0 else { return false }
+        if info.st_mode & 0o020 == 0 { return true }
+        // macOS' fixed Applications directory normally permits administrators
+        // to install apps. This is not an allowance for any other ancestor or
+        // for writable target bundles; those retain their stricter checks.
+        guard path == "/Applications", let admin = getgrnam("admin") else { return false }
+        return info.st_gid == admin.pointee.gr_gid
+    }
+    public static func run() throws {
+        let team = try packageAuthority()
+        let fence = try AccountFence(); try fence.check()
+        let store = try RootReceiptStore(directory: directory)
+        let previous: Receipt? = try store.read(receiptName)
+        if let previous {
+            guard previous.schemaVersion == 1, previous.kind == "shared-software-removal",
+                  previous.bundles.map(\.path) == [application.path, helper.path], previous.id.utf8.count == 32,
+                  previous.id.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil else { throw refused }
+            if previous.phase == "removed" && previous.removed == [application.path, helper.path] &&
+                previous.bundles.allSatisfy({ var value = stat(); return lstat($0.path, &value) != 0 && errno == ENOENT }) {
+                print(completion(settingsCleared: previous.settingsCleared)); return
+            }
+        }
+        let app = try identity(application, identifier: "com.microsoft.amplifier.macos", team: team)
+        let installer = try identity(helper, identifier: "com.microsoft.amplifier.online-installer", team: team)
+        guard app.version == installer.version, app.build == installer.build,
+              Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == app.version,
+              Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String == app.build,
+              let source = Bundle.main.object(forInfoDictionaryKey: "AmplifierRemovalSource") as? String,
+              source.utf8.count == 40,
+              Bundle(url: helper)?.object(forInfoDictionaryKey: "AmplifierRemovalSource") as? String == source else { throw refused }
+        if let previous, !mayBeginAgain(previous: previous, current: [app, installer]) {
+            throw PackageFailure.refused("The earlier removal is partial or unconfirmed for this software. Its original receipt and remaining files are kept. Opening this package does not repeat it. A new removal requires both apps to have been replaced by a matching signed Installer.")
+        }
+        try SoftwareUse.requireNoActiveConsumers()
+        var saved = Receipt(schemaVersion: 1, kind: "shared-software-removal", id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                            uid: fence.account.uid, bundles: [app, installer], phase: "confirming", clearNativeSettings: nil,
+                            settingsCleared: false, removed: [])
+        let offer = try SoftwareRemovalOffer(token: saved.id, uid: saved.uid)
+        var admitted = false
+        var confirmedWithoutCleanup = false
+        var removalAdmitted = false
+        do {
+            var choice: SoftwareRemovalDecision?
+            let (_, status) = try PackageProcess.exchange("/bin/launchctl", userArguments(fence.account),
+                log: directory.appendingPathComponent("software-" + saved.id + ".log"), timeout: 900,
+                beforeLaunch: {
+                    try fence.check()
+                    if let previous {
+                        try store.preserve(previous, from: receiptName, as: previous.id + ".json")
+                    }
+                    admitted = true; try store.write(saved, name: receiptName)
+                }) { input, output, deadline, _ in
+                    try PackageProcess.send(offer, to: input)
+                    let decision = try SoftwareRemovalDecision(data: PackageProcess.readLine(output, maximum: 8192, deadline: deadline), offer: offer)
+                    choice = decision; try fence.check()
+                    if !decision.removeForAllAccounts { return }
+                    saved.phase = decision.clearNativeSettings ? "cleaning" : "confirmed"
+                    saved.clearNativeSettings = decision.clearNativeSettings
+                    try store.write(saved, name: receiptName)
+                    var permission = try decision.permission(); permission.append(10); try input.write(contentsOf: permission)
+                    let result = try SoftwareRemovalUserResult(data: PackageProcess.readLine(output, maximum: 8192, deadline: deadline), offer: offer, decision: decision)
+                    saved.settingsCleared = result.settingsCleared
+                }
+            guard let choice else { throw refused }
+            if !choice.removeForAllAccounts {
+                guard status == PackageFailure.cancelledExitStatus else { throw refused }
+                saved.phase = "cancelled"; try store.write(saved, name: receiptName); throw PackageFailure.cancelled
+            }
+            guard status == 0 else { throw refused }
+            confirmedWithoutCleanup = !choice.clearNativeSettings
+            try fence.check()
+            let leases = try SoftwareUse.exclusiveAdmissionForRemoval()
+            try withExtendedLifetime(leases) {
+                for bundle in saved.bundles {
+                    try fence.check(); try SoftwareUse.requireNoActiveConsumers()
+                    // A successfully removed earlier target is no longer at its
+                    // old name; its open lease remains held until both finish.
+                    for lease in leases where !saved.removed.contains(where: { lease.executable.path.hasPrefix($0 + "/") }) {
+                        try lease.verifyUnchanged()
+                    }
+                    guard try identity(URL(fileURLWithPath: bundle.path), identifier: bundle.identifier, team: team) == bundle else { throw refused }
+                    // Durable intent immediately precedes the first destructive
+                    // participant. Admission refusal above has no bundle effect.
+                    removalAdmitted = true
+                    saved.phase = "removing"; try store.write(saved, name: receiptName)
+                    try SoftwareRemovalTree.remove(bundle)
+                    saved.removed.append(bundle.path); try store.write(saved, name: receiptName)
+                }
+            }
+            saved.phase = "removed"; try store.write(saved, name: receiptName)
+            print(completion(settingsCleared: saved.settingsCleared))
+        } catch PackageFailure.cancelled { throw PackageFailure.cancelled }
+        catch {
+            if admitted {
+                saved.phase = interruptionPhase(confirmedWithoutCleanup: confirmedWithoutCleanup, removalAdmitted: removalAdmitted)
+                try? store.write(saved, name: receiptName)
+            }
+            if saved.phase == "unchanged" {
+                throw PackageFailure.refused("The apps are still in use or their identity changed. Software and native settings were not removed. Close the active app or Installer, then review a new removal. The earlier result is kept.")
+            }
+            if !admitted { throw PackageFailure.refused("Removal did not start. Software and native settings are unchanged. Review a new attempt after the current blocker ends.") }
+            throw PackageFailure.refused("Removal is partial or unconfirmed, including any selected native-settings cleanup. The original receipt and remaining files are kept. Host chats, other accounts’ data and certificate trust were not removed. No operation was repeated.")
+        }
+    }
+    static func completion(settingsCleared: Bool) -> String {
+        "Amplifier and Installer were removed for all accounts. " +
+        (settingsCleared ? "This account’s selected native settings were cleared. " : "Native settings were kept. ") +
+        "Host services, chats, other accounts’ data and certificate trust were retained."
+    }
+    static func interruptionPhase(confirmedWithoutCleanup: Bool, removalAdmitted: Bool) -> String {
+        confirmedWithoutCleanup && !removalAdmitted ? "unchanged" : "unknown"
+    }
+    static func mayBeginAgain(phase: String) -> Bool { ["cancelled", "unchanged", "removed"].contains(phase) }
+    /// The caller has validated both current signed bundles against the
+    /// extracted remover. A new pair is a new intent, never a retry of the
+    /// earlier unknown operation. Version/CDHash alone proves no replacement.
+    static func mayBeginAgain(previous: Receipt, current: [BundleIdentity]) -> Bool {
+        let paths = [application.path, helper.path]
+        guard previous.schemaVersion == 1, previous.kind == "shared-software-removal",
+              previous.bundles.map(\.path) == paths, current.map(\.path) == paths else { return false }
+        if mayBeginAgain(phase: previous.phase) { return true }
+        guard ["confirming", "confirmed", "cleaning", "removing", "unknown"].contains(previous.phase) else { return false }
+        return zip(previous.bundles, current).allSatisfy { prior, selected in
+            prior.identifier == selected.identifier &&
+                (prior.device != selected.device || prior.inode != selected.inode)
+        }
+    }
+    static func userArguments(_ account: IntendedAccount) -> [String] {
+        ["asuser", String(account.uid), "/usr/bin/sudo", "-n", "-H", "-u", "#\(account.uid)", "--", "/usr/bin/env", "-i",
+         "HOME=\(account.home)", "USER=\(account.name)", "LOGNAME=\(account.name)", "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+         application.appendingPathComponent("Contents/MacOS/Amplifier").path, "--software-removal-user"]
+    }
+}
+#endif

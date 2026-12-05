@@ -185,6 +185,10 @@ private func privilegedInstall(channel: ReleaseChannel?) throws {
 
 @MainActor private func main() throws {
     let arguments = Array(CommandLine.arguments.dropFirst())
+    if arguments == ["remove-software"] {
+        try SoftwareRemoval.run()
+        return
+    }
     if arguments.count == 2, arguments[0] == "continue-setup" {
         try userContinueInstallation(RemovalWitness(data: Data(arguments[1].utf8)))
         return
@@ -217,7 +221,10 @@ private func privilegedInstall(channel: ReleaseChannel?) throws {
     }
 }
 MainActor.assumeIsolated {
-    do { try main() }
+    do {
+        let lease = try SoftwareUse.sharedAdmissionForCurrentExecutable()
+        try withExtendedLifetime(lease) { try main() }
+    }
     catch PackageFailure.cancelled {
         // Apple package scripts have no cancelled result. Keep a distinct
         // non-success exit and fixed explanation; never claim host readiness or

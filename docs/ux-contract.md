@@ -255,6 +255,26 @@ outside the removed runtime; background launch does not display recovery or
 start another host. A deliberate reinstall is a new confirmed Setup operation,
 never an inferred response to missing software or an old error.
 
+**Remove Amplifier from This Mac…** is distinct from removing this account's
+host. Normal Apple Installer approval and a separate impact confirmation name
+the shared app and Installer and their removal for **all accounts**. Cancel is
+the default. Other accounts' data, credentials, drafts, services and work stay;
+active native/helper operations cause a refusal, never a forced quit. The
+initiating app preserves its draft and exits without stopping its managed host.
+Shared certificate trust stays explicitly.
+
+An unchecked separate choice can clear this account's saved native connections,
+credentials, preferences, login startup and named embedded-browser profiles.
+It does not clear host history, workspaces, downloaded files, another browser,
+remote grants or another account. Pending or unconfirmed native messages and
+drafts prevent this optional cleanup; keep them and remove software instead.
+Accepted terminal native reply records may be cleared under this explicit choice;
+host chat history stays. Unknown access/setup
+operations remain recorded. Cancellation, partial cleanup and unknown outcomes
+must not be called complete removal. The signed removal package can inspect its
+original result after the installed helper is gone; opening it never silently
+repeats deletion or reinstalls the software.
+
 At fresh setup completion, **Use this Mac’s browser and apps** starts checked.
 Open or Done saves the person's current choice; only a later deliberate Open
 can continue it through the canonical Computers owner. Done never starts the

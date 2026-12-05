@@ -213,6 +213,17 @@ class PairedInstallerOfferTests(unittest.TestCase):
         (self.package_dir / 'NOTARY.json').write_bytes(self.json_bytes(self.notary))
         (self.evidence_dir / 'selected-original.json').write_bytes(self.json_bytes(self.bootstrap))
 
+    def add_removal(self):
+        self.native['AmplifierSoftwareRemovalAdmission'] = 'executable-flock-v1'
+        package = self.package_dir / publisher.REMOVAL_NAME
+        package.write_bytes(b'synthetic original no-payload signed removal package')
+        self.receipt['removalAsset'] = {'name': publisher.REMOVAL_NAME, 'sha256': publisher.digest(package),
+                                        'size': package.stat().st_size}
+        self.receipt['removalNotaryRequest'] = 'synthetic-removal-notary-id'
+        (self.package_dir / publisher.REMOVAL_NOTARY).write_bytes(self.json_bytes(
+            {'status': 'Accepted', 'id': self.receipt['removalNotaryRequest']}))
+        self.write_original()
+
     def prepare(self):
         self.counter += 1
         output = self.root / f'offer-{self.counter}'
@@ -311,6 +322,7 @@ class PairedInstallerOfferTests(unittest.TestCase):
                          {*publisher.PAIRED_RECEIPTS, 'BUILD-INFO.json', 'SHA256SUMS', 'appcast.xml'})
         info = json.loads((output / 'BUILD-INFO.json').read_bytes())
         self.assertEqual(info['originalProducer'], self.producer)
+        self.assertNotIn('softwareRemoval', info)
         self.assertEqual(info['pairedInstaller'], {'url': self.url, 'releaseTag': 'v0.141.45',
                          'assetId': 501, 'sha256': self.package_hash, 'size': len(self.package)})
         item = ET.fromstring((output / 'appcast.xml').read_bytes()).find('./channel/item')
@@ -320,6 +332,115 @@ class PairedInstallerOfferTests(unittest.TestCase):
         self.assertEqual(item.findtext('link'), self.url)
         self.assertIsNotNone(item.find(publisher.SPARKLE + 'informationalUpdate'))
         self.assertEqual(item.findall('enclosure'), [])
+
+    def test_same_original_removal_package_is_published_without_rebuilding_or_changing_installer_link(self):
+        self.add_removal()
+        before = {path.relative_to(self.original): path.read_bytes()
+                  for path in self.original.rglob('*') if path.is_file()}
+        output = self.offer()
+        self.assertEqual(publisher.validate(output, self.tag, self.revision), 20)
+        self.assertEqual(before, {path.relative_to(self.original): path.read_bytes()
+                                  for path in self.original.rglob('*') if path.is_file()})
+        info = json.loads((output / 'BUILD-INFO.json').read_bytes())
+        self.assertEqual(info['softwareRemoval'], {'url': publisher.ROOT + '/download/' + self.tag + '/'
+                                                   + publisher.REMOVAL_NAME, **self.receipt['removalAsset']})
+        self.assertEqual((output / publisher.REMOVAL_NAME).read_bytes(),
+                         (self.package_dir / publisher.REMOVAL_NAME).read_bytes())
+        self.assertEqual(info['pairedInstaller']['url'], self.url)
+        sums = {row.split()[1]: row.split()[0] for row in (output / 'SHA256SUMS').read_text().splitlines()}
+        self.assertEqual(set(sums), {*publisher.PAIRED_RECEIPTS, publisher.REMOVAL_NAME, publisher.REMOVAL_NOTARY})
+        self.assertEqual(sums[publisher.REMOVAL_NAME], self.receipt['removalAsset']['sha256'])
+        gh = self.publication(output, [{'private': False}, {'sha': self.revision}, [],
+                              self.public_release, {'sha': self.bootstrap_source}, '', ''])
+        create = gh.call_args_list[-2].args
+        self.assertIn(str(output / publisher.REMOVAL_NAME), create)
+        self.assertIn(str(output / publisher.REMOVAL_NOTARY), create)
+        self.assertNotIn(str(output / publisher.INSTALLER_NAME), create)
+
+    def test_native_removal_marker_cannot_ship_without_complete_original_remover(self):
+        self.native['AmplifierSoftwareRemovalAdmission'] = 'executable-flock-v1'
+        with self.assertRaises(ValueError):
+            self.prepare()
+        self.add_removal()
+        for marker in (None, 'unrecognized-protocol'):
+            with self.subTest(marker=marker):
+                if marker is None:
+                    self.native.pop('AmplifierSoftwareRemovalAdmission')
+                else:
+                    self.native['AmplifierSoftwareRemovalAdmission'] = marker
+                with self.assertRaises(ValueError):
+                    self.prepare()
+
+    def test_partial_removal_receipts_or_unrecognized_asset_fields_fail_closed(self):
+        self.add_removal()
+        original = copy.deepcopy(self.receipt)
+        for field in ('removalAsset', 'removalNotaryRequest'):
+            with self.subTest(missing=field):
+                self.receipt = copy.deepcopy(original)
+                del self.receipt[field]
+                self.write_original()
+                with self.assertRaises(ValueError):
+                    self.prepare()
+        changes = [('name', '../Other.pkg'), ('size', True), ('size', 0),
+                   ('sha256', 'latest'), ('url', 'https://example.invalid/Other.pkg')]
+        for field, value in changes:
+            with self.subTest(field=field, value=value):
+                self.receipt = copy.deepcopy(original)
+                self.receipt['removalAsset'][field] = value
+                self.write_original()
+                with self.assertRaises(ValueError):
+                    self.prepare()
+
+    def test_removal_requires_its_own_accepted_notary_and_unmodified_original_bytes(self):
+        self.add_removal()
+        path = self.package_dir / publisher.REMOVAL_NOTARY
+        notary = path.read_bytes()
+        for value in ({'status': 'Invalid', 'id': self.receipt['removalNotaryRequest']},
+                      {'status': 'Accepted', 'id': 'other-request'},
+                      {'status': 'Accepted', 'id': ['not-a-string']}, {'status': 'Accepted'}):
+            with self.subTest(notary=value):
+                path.write_bytes(self.json_bytes(value))
+                with self.assertRaises(ValueError):
+                    self.prepare()
+        self.receipt['removalNotaryRequest'] = self.receipt['notaryRequest']
+        self.write_original()
+        path.write_bytes(self.json_bytes(self.notary))
+        with self.assertRaises(ValueError):
+            self.prepare()
+        self.receipt['removalNotaryRequest'] = 'synthetic-removal-notary-id'
+        self.write_original(); path.write_bytes(notary)
+        package = self.package_dir / publisher.REMOVAL_NAME
+        original = package.read_bytes()
+        package.write_bytes(b'x' * len(original))
+        with self.assertRaises(ValueError):
+            self.prepare()
+        package.unlink()
+        alias = self.root / 'elsewhere.pkg'; alias.write_bytes(original)
+        package.symlink_to(alias)
+        with self.assertRaises(ValueError):
+            self.prepare()
+
+    def test_retained_removal_package_notary_checksums_and_url_cannot_change_before_publication(self):
+        self.add_removal()
+        output = self.offer()
+        for name in (publisher.REMOVAL_NAME, publisher.REMOVAL_NOTARY):
+            with self.subTest(name=name):
+                path = output / name
+                original = path.read_bytes(); path.write_bytes(original + b' ')
+                with self.assertRaises(ValueError):
+                    publisher.validate(output, self.tag, self.revision)
+                path.write_bytes(original)
+        path = output / 'BUILD-INFO.json'; original = json.loads(path.read_bytes())
+        for change in (None, {'url': 'https://example.invalid/Uninstaller.pkg'}, {'size': 1}):
+            with self.subTest(change=change):
+                info = copy.deepcopy(original)
+                if change is None:
+                    del info['softwareRemoval']
+                else:
+                    info['softwareRemoval'].update(change)
+                path.write_bytes(self.json_bytes(info))
+                with self.assertRaises(ValueError):
+                    publisher.validate(output, self.tag, self.revision)
 
     def test_app_helper_source_build_and_universal_identity_must_match_tag(self):
         original = copy.deepcopy(self.receipt)
@@ -532,6 +653,8 @@ class PairedInstallerOfferTests(unittest.TestCase):
         self.assertIn('prepare-paired', paired)
         self.assertIn('generate-appcast.sh --paired-installer-offer', paired)
         self.assertIn('spctl --assess --type install', paired)
+        self.assertIn('spctl --assess --type install --verbose=2 dist/Amplifier-Uninstaller.pkg', paired)
+        self.assertIn('dist/NOTARY-UNINSTALLER.json', paired)
         for command in ('build-app.sh', 'swift build', 'package-online-installer.py',
                         'package-full-release.py', 'sign-app.sh', 'notarize-app.sh'):
             with self.subTest(command=command):

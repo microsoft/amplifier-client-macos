@@ -10,14 +10,16 @@
     <string>Amplifier.icns</string>
     <key>CFBundleIdentifier</key>
     <string>com.microsoft.amplifier.macos</string>
+    <key>AmplifierSoftwareRemovalAdmission</key>
+    <string>executable-flock-v1</string>
     <key>CFBundleName</key>
     <string>Amplifier</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.19</string>
+    <string>0.1.20</string>
     <key>CFBundleVersion</key>
-    <string>20</string>
+    <string>21</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>

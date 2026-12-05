@@ -96,7 +96,7 @@ jobs:
           AMPLIFIER_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.AMPLIFIER_INSTALLER_CERTIFICATE_PASSWORD }}
           AMPLIFIER_INSTALLER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_INSTALLER_SIGNING_IDENTITY }}
         run: python3 scripts/ci-signing.py
-      - name: Build, sign and notarize one universal online installer
+      - name: Build one universal app and sign and notarize its Installer and Uninstaller
         env:
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
           AMPLIFIER_INSTALLER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_INSTALLER_SIGNING_IDENTITY }}
@@ -118,7 +118,9 @@ jobs:
           name: amplifier-online-installer-macos
           path: |
             dist/online-installer/Amplifier-Installer.pkg
+            dist/online-installer/Amplifier-Uninstaller.pkg
             dist/online-installer/ONLINE-INSTALLER.json
             dist/online-installer/NOTARY.json
+            dist/online-installer/NOTARY-UNINSTALLER.json
             dist/online-installer-evidence/selected-original.json
           if-no-files-found: warn

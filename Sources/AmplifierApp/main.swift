@@ -31,6 +31,21 @@ enum Keychain {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
     }
+    static func removeNativeCredentials() throws {
+        let scope: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.microsoft.amplifier.macos"]
+        let status = SecItemDelete(scope as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
+        var readback = scope
+        readback[kSecReturnAttributes as String] = true
+        readback[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(readback as CFDictionary, &result) == errSecItemNotFound else {
+            throw CompanionError.uncertain
+        }
+    }
     static func save(_ token: String, for account: String) throws {
         let q = query(account), data = Data(token.utf8)
         var status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
@@ -50,6 +65,7 @@ enum Keychain {
     private var localOperation = false
     private var startupWindow: WorkspaceStartupWindow?
     private var quitting = false
+    private var exitingForSoftwareRemoval = false
     private let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Amplifier for Mac/journal.json")
     private var journal = Journal()
@@ -57,7 +73,7 @@ enum Keychain {
     private var syncingDismissals = Set<String>()
     private var dismissalURL: URL { journalURL.deletingLastPathComponent().appendingPathComponent("dismissals.json") }
     private var storageReady = false
-    private var journalLock: Int32 = -1
+    private var clientStore: NativeClientStore?
     private var registry = ServiceRegistry()
     private var registryReady = false
     private var connections: [String: ServiceConnection] = [:]
@@ -90,18 +106,13 @@ enum Keychain {
     private var bubblesOpen = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        ClientFirstRun.apply(defaults, existingFiles: FileManager.default.fileExists(atPath: journalURL.path))
         NSApp.setActivationPolicy(.regular)
         installApplicationMenu()
         workspaces.manageConnections = { [weak self] in self?.showServiceSettings() }
         do {
-            try FileManager.default.createDirectory(at: journalURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            journalLock = Darwin.open(journalURL.deletingLastPathComponent().appendingPathComponent("client.lock").path,
-                                     O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
-            guard journalLock >= 0, flock(journalLock, LOCK_EX | LOCK_NB) == 0 else {
-                NSApp.terminate(nil); return
-            }
+            do { clientStore = try NativeClientStore(folder: journalURL.deletingLastPathComponent()) }
+            catch { NSApp.terminate(nil); return }
+            ClientFirstRun.apply(defaults, existingFiles: FileManager.default.fileExists(atPath: journalURL.path))
             journal = try Journal.load(from: journalURL)
             dismissals = try SharedDismissals.load(from: dismissalURL); storageReady = true
         }
@@ -227,6 +238,7 @@ enum Keychain {
         file.addItem(withTitle: "Repair This Mac…", action: #selector(repairThisMac), keyEquivalent: "").target = self
         file.addItem(withTitle: "Reset This Mac…", action: #selector(resetThisMac), keyEquivalent: "").target = self
         file.addItem(withTitle: "Remove This Account’s Host…", action: #selector(removeThisMacHost), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Remove Amplifier from This Mac…", action: #selector(removeSharedSoftware), keyEquivalent: "").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = section("Edit")
@@ -250,7 +262,7 @@ enum Keychain {
     }
     func applicationWillTerminate(_ notification: Notification) {
         for connection in orderedConnections { connection.stop() }
-        if journalLock >= 0 { Darwin.close(journalLock) }
+        clientStore = nil
     }
     @objc private func wake() { connect() }
     private func persist() throws {
@@ -1160,9 +1172,34 @@ enum Keychain {
             } catch { showLocalError(error) }
         }
     }
+    @objc private func removeSharedSoftware() {
+        guard !quitting, !localOperation, sends.isEmpty, syncingDismissals.isEmpty,
+              notificationWaits.isEmpty, storageReady, registryReady else {
+            showLocalError(PackageFailure.refused("Finish the current native action before removing Amplifier. No work was stopped.")); return
+        }
+        do {
+            try preserveComposerDraft()
+            let package = try SoftwareRemoval.installedPackage()
+            let alert = NSAlert(); alert.messageText = "Open Amplifier Uninstaller?"
+            alert.informativeText = "Amplifier will close without stopping work on this Mac or other computers. Apple Installer will ask for administrator approval, then confirm removal of the shared app and Installer for all accounts. Chats and host services are kept."
+            alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Open Uninstaller")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            guard !localOperation, sends.isEmpty, syncingDismissals.isEmpty, notificationWaits.isEmpty else { throw CompanionError.uncertain }
+            try preserveComposerDraft()
+            // No download is cancelled and no host receives stop. The later
+            // signed same-user child alone presents optional native cleanup.
+            guard try workspaces.openSoftwareRemover(using: { NSWorkspace.shared.open(package) }) else {
+                throw PackageFailure.refused("Apple Installer did not open. Your workspace windows and work are unchanged. You can continue using Amplifier.")
+            }
+            quitting = true
+            exitingForSoftwareRemoval = true
+            NSApp.terminate(nil)
+        } catch { showLocalError(error) }
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         do { try preserveComposerDraft() }
         catch { showLocalError(error); return .terminateCancel }
+        if exitingForSoftwareRemoval { return .terminateNow }
         let installations = registry.services.compactMap(\.managedLocal)
         guard !installations.isEmpty else { return .terminateNow }
         guard !quitting, !localOperation else { return .terminateCancel }
@@ -1336,10 +1373,33 @@ enum Keychain {
 }
 
 MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    let controller = AppController()
-    app.delegate = controller
-    withExtendedLifetime(controller) { app.run() }
+    do {
+        let lease = try SoftwareUse.sharedAdmissionForCurrentExecutable()
+        withExtendedLifetime(lease) {
+            if Array(CommandLine.arguments.dropFirst()) == [NativeSettingsRemoval.argument] {
+                _ = PackageApplication.shared
+                Task { @MainActor in
+                    do { exit(try await NativeSettingsRemoval.run()) }
+                    catch {
+                        let alert = NSAlert(); alert.messageText = "Removal needs attention"
+                        alert.informativeText = "Native cleanup was not confirmed. Remaining software and data are kept. Check the original Installer result before another attempt."
+                        alert.addButton(withTitle: "OK"); _ = PackageApplication.present(alert)
+                        exit(1)
+                    }
+                }
+                NSApplication.shared.run()
+            } else {
+                let app = NSApplication.shared
+                let controller = AppController()
+                app.delegate = controller
+                withExtendedLifetime(controller) { app.run() }
+            }
+        }
+    } catch {
+        let alert = NSAlert(); alert.messageText = "Amplifier could not open"
+        alert.informativeText = "The installed app is being removed or its identity could not be confirmed. No host or saved data was changed."
+        alert.addButton(withTitle: "OK"); _ = alert.runModal()
+    }
 }
 #else
 print("Amplifier for Mac requires macOS 26 or later.")

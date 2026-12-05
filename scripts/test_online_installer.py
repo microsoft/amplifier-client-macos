@@ -53,11 +53,15 @@ class OnlineInstallerTests(unittest.TestCase):
         executable = self.root / 'native'; executable.write_bytes(b'synthetic native code')
         config = MODULE.configuration(self.bootstrap, self.checksum, self.pins)
         stage = self.root / 'staging'
-        app = MODULE.stage(stage, executable=executable, bootstrap=self.bootstrap, config=config, version='1.2.3', build='42')
+        app = MODULE.stage(stage, executable=executable, bootstrap=self.bootstrap, config=config,
+                           version='1.2.3', build='42', native_source='b' * 40)
         info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
         self.assertEqual(info['CFBundleIdentifier'], MODULE.IDENTIFIER)
         self.assertEqual(info['CFBundleExecutable'], 'AmplifierPackageInstaller')
         self.assertEqual(info['CFBundleIconFile'], 'Amplifier.icns')
+        self.assertEqual(info['AmplifierSoftwareRemovalAdmission'], 'executable-flock-v1')
+        self.assertEqual(info['AmplifierRemovalSource'], 'b' * 40)
+        self.assertNotIn('AmplifierRemovalPackageResource', info)
         files = {str(path.relative_to(app)): path for path in app.rglob('*') if path.is_file()}
         self.assertEqual(set(files), {'Contents/Info.plist', 'Contents/MacOS/AmplifierPackageInstaller',
                                      'Contents/Resources/amplifier-unified-bootstrap.pyz', 'Contents/Resources/bootstrap.json',
@@ -71,7 +75,8 @@ class OnlineInstallerTests(unittest.TestCase):
         self.assertEqual(files['Contents/MacOS/AmplifierPackageInstaller'].stat().st_mode & 0o777, 0o755)
         self.assertEqual(json.loads(files['Contents/Resources/bootstrap.json'].read_bytes()), config)
         with self.assertRaises(ValueError):
-            MODULE.stage(stage, executable=executable, bootstrap=self.bootstrap, config=config, version='1.2.3', build='42')
+            MODULE.stage(stage, executable=executable, bootstrap=self.bootstrap, config=config,
+                         version='1.2.3', build='42', native_source='b' * 40)
         self.assertEqual(MODULE.digest(files['Contents/Resources/amplifier-unified-bootstrap.pyz']), self.checksum)
 
     def test_apple_installer_requires_local_system_domain_without_restart(self):
@@ -99,6 +104,46 @@ class OnlineInstallerTests(unittest.TestCase):
         # setup. The fixed installed path cannot be redirected by the caller.
         result = subprocess.run(['/bin/sh', str(scripts / 'preinstall'), 'unused', '/tmp', '/Volumes/Other'], capture_output=True)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_removal_package_never_closes_apps_and_runs_only_its_resource_helper_on_root_volume(self):
+        document = ET.fromstring(MODULE.distribution('1.2.3', removal=True))
+        self.assertEqual(document.find('title').text, 'Remove Amplifier')
+        self.assertEqual(document.find('options').get('rootVolumeOnly'), 'true')
+        self.assertEqual(document.find('domains').get('enable_currentUserHome'), 'false')
+        self.assertEqual(document.findall('.//must-close'), [])
+        self.assertEqual(document.findall('pkg-ref')[0].text, 'removal-component.pkg')
+        self.assertEqual(document.findall('pkg-ref')[0].get('id'), MODULE.REMOVAL_IDENTIFIER)
+        scripts = self.root / 'removal-scripts'; MODULE.removal_scripts(scripts)
+        script = scripts / 'postinstall'
+        subprocess.run(['/bin/sh', '-n', str(script)], check=True)
+        result = subprocess.run(['/bin/sh', str(script), 'unused', '/tmp', '/Volumes/Other'], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        # A synthetic resource helper proves the fixed script-relative dispatch;
+        # the caller's working directory and package arguments cannot redirect it.
+        executable = scripts / MODULE.APP / 'Contents/MacOS/AmplifierPackageInstaller'
+        executable.parent.mkdir(parents=True)
+        executable.write_text('#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = remove-software ]\n')
+        executable.chmod(0o755)
+        result = subprocess.run(['/bin/sh', str(script), 'untrusted', '/elsewhere', '/'],
+                                cwd=self.root, capture_output=True)
+        self.assertEqual(result.returncode, 0)
+
+    def test_rejected_or_missing_notary_identity_preserves_original_result_without_stapling(self):
+        package = self.root / MODULE.REMOVAL_ASSET; package.write_bytes(b'synthetic package')
+        for index, (status, result) in enumerate([(1, {'status': 'Accepted', 'id': 'id'}),
+                                                (0, {'status': 'Invalid', 'id': 'id'}),
+                                                (0, {'status': 'Accepted', 'id': ['not-a-string']}),
+                                                (0, {'status': 'Accepted'})]):
+            with self.subTest(status=status, result=result):
+                notary = self.root / f'notary-{index}.json'
+                def submit(command, **kwargs):
+                    kwargs['stdout'].write(json.dumps(result))
+                    return subprocess.CompletedProcess(command, status)
+                with patch('subprocess.run', side_effect=submit), self.assertRaises(ValueError):
+                    run = Mock()
+                    MODULE.notarize(package, notary, 'synthetic-profile', run)
+                run.assert_not_called()
+                self.assertEqual(json.loads(notary.read_bytes()), result)
 
     def test_online_bundles_have_fixed_installer_and_app_locations(self):
         root = self.root / 'payload'
@@ -274,10 +319,27 @@ class OnlineInstallerTests(unittest.TestCase):
                         app = Path(command[-1])
                         self.assertEqual((app / 'Contents/Resources/Python Notices/darwin-aarch64/NOTICE').read_text(),
                                          notice.read_text())
+                        helper_info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+                        self.assertEqual(helper_info['AmplifierRemovalSource'], 'b' * 40)
+                        self.assertEqual(helper_info['AmplifierSoftwareRemovalAdmission'], 'executable-flock-v1')
+                        embedded = app / 'Contents/Resources' / MODULE.REMOVAL_ASSET
+                        manifest = app / 'Contents/Resources/software-removal-package.json'
+                        if helper_info.get('AmplifierRemovalPackageResource'):
+                            self.assertEqual(app.parent.name, 'removal-scripts')
+                            self.assertFalse(embedded.exists())
+                            self.assertFalse(manifest.exists())
+                        else:
+                            self.assertEqual(embedded.read_bytes(), (destination / MODULE.REMOVAL_ASSET).read_bytes())
+                            self.assertEqual(json.loads(manifest.read_bytes()), {
+                                'schemaVersion': 1, 'asset': MODULE.REMOVAL_ASSET,
+                                'sha256': MODULE.digest(embedded), 'size': embedded.stat().st_size,
+                                'version': helper_info['CFBundleShortVersionString'],
+                                'build': helper_info['CFBundleVersion'], 'nativeSource': 'b' * 40})
                     if command[0] == 'productbuild':
-                        Path(command[-1]).write_bytes(b'synthetic signed package')
+                        Path(command[-1]).write_bytes(('synthetic signed ' + Path(command[-1]).name).encode())
                     if command[:3] == ['xcrun', 'notarytool', 'submit']:
-                        kwargs['stdout'].write(json.dumps({'status': 'Accepted', 'id': 'test-notary-request'}))
+                        request = 'removal-notary-request' if Path(command[3]).name == MODULE.REMOVAL_ASSET else 'test-notary-request'
+                        kwargs['stdout'].write(json.dumps({'status': 'Accepted', 'id': request}))
                     return subprocess.CompletedProcess(command, 0)
                 arguments = ['package-online-installer.py', '--bootstrap', str(self.bootstrap),
                     '--bootstrap-sha256', self.checksum, '--bootstrap-source', source,
@@ -295,6 +357,12 @@ class OnlineInstallerTests(unittest.TestCase):
                 receipt = json.loads((destination / 'ONLINE-INSTALLER.json').read_text())
                 self.assertEqual(receipt['notaryRequest'], 'test-notary-request')
                 self.assertEqual(receipt['asset']['sha256'], MODULE.digest(destination / 'Amplifier-Installer.pkg'))
+                self.assertEqual(receipt['removalAsset'], {'name': MODULE.REMOVAL_ASSET,
+                    'sha256': MODULE.digest(destination / MODULE.REMOVAL_ASSET),
+                    'size': (destination / MODULE.REMOVAL_ASSET).stat().st_size})
+                self.assertEqual(receipt['removalNotaryRequest'], 'removal-notary-request')
+                self.assertEqual(json.loads((destination / 'NOTARY-UNINSTALLER.json').read_bytes())['id'],
+                                 receipt['removalNotaryRequest'])
                 self.assertFalse(receipt['nativeInstallerTested'])
                 self.assertFalse(receipt['publicRelease'])
                 self.assertEqual(receipt['workspaceApplication'], '/Applications/Amplifier.app')
@@ -305,13 +373,25 @@ class OnlineInstallerTests(unittest.TestCase):
                 sign = [c for c in commands if len(c) > 1 and str(c[1]).endswith('/sign-app.sh')]
                 self.assertEqual(len(sign), 1)
                 self.assertTrue(str(sign[0][-1]).endswith('/root/Applications/Amplifier.app'))
-                pkgbuild = next(c for c in commands if c[0] == 'pkgbuild')
+                pkgbuild = next(c for c in commands if c[0] == 'pkgbuild' and '--root' in c)
                 self.assertIn('--component-plist', pkgbuild)
+                no_payload = next(c for c in commands if c[0] == 'pkgbuild' and '--nopayload' in c)
+                self.assertNotIn('--root', no_payload)
+                self.assertNotIn('--component', no_payload)
+                self.assertEqual(no_payload[no_payload.index('--identifier') + 1], MODULE.REMOVAL_IDENTIFIER)
                 icon_index = next(i for i, command in enumerate(commands)
                                   if len(command) > 1 and command[1] == str(MODULE.ROOT / 'scripts/package-app-icon.py'))
                 signing_index = next(i for i, command in enumerate(commands) if command[0] == 'codesign')
                 self.assertLess(icon_index, signing_index)
-                self.assertEqual(len([c for c in commands if c[:3] == ['xcrun', 'notarytool', 'submit']]), 1)
+                submissions = [c for c in commands if c[:3] == ['xcrun', 'notarytool', 'submit']]
+                self.assertEqual([Path(c[3]).name for c in submissions],
+                                 [MODULE.REMOVAL_ASSET, 'Amplifier-Installer.pkg'])
+                self.assertEqual(len([c for c in commands if c[:2] == ['swift', 'build']]), 1)
+                installed_sign = next(i for i, c in enumerate(commands) if c[0] == 'codesign'
+                                      and '--sign' in c and '/root/' in c[-1])
+                removal_assessment = next(i for i, c in enumerate(commands)
+                                          if c[0] == 'spctl' and Path(c[-1]).name == MODULE.REMOVAL_ASSET)
+                self.assertLess(removal_assessment, installed_sign)
                 if include_original:
                     self.assertEqual(receipt['bootstrapOriginal'], selected)
                     self.assertEqual(receipt['bootstrapOriginalSHA256'], MODULE.digest(original))

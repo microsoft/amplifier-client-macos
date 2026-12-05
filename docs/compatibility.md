@@ -38,12 +38,16 @@ and inert for the replacement operation.
 
 This wire removes **this account's host**, not the shared Mac application.
 Native credentials/preferences, login items, certificate trust and the fixed
-Application/Installer bundles remain. A signed no-payload Apple Installer
-package could provide privilege for shared removal, but existing owners do not
-prove that other accounts no longer depend on these shared resources. No such
-package, account inventory, privilege helper or trust-deletion bypass is added.
-Full Mac uninstall therefore remains a separate unresolved scope, not a claimed
-outcome of this adapter.
+Application/Installer bundles remain. The separately approved shared-software
+slice uses administrator-confirmed removal for all accounts through a signed
+no-payload package. Other accounts' possible future use is not an exclusive-use
+requirement; current native/helper activity still refuses removal and no host
+or other user's process is stopped. The signed admission marker requires the
+matching current app/helper pair. Optional same-user native settings cleanup
+has a separate confirmation; shared/unproved trust is retained. See
+[shared removal architecture](architecture.md#shared-software-removal).
+Source, native CI, paired signing and actual installed removal remain distinct;
+the earlier per-user host result does not qualify shared software deletion.
 
 ## Paired-installer update offer candidate
 

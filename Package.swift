@@ -16,7 +16,7 @@ let package = Package(
         .target(name: "ClientCore"),
         .target(name: "WorkspaceKit", dependencies: ["ClientCore"]),
         .target(name: "HostProcess"),
-        .target(name: "PackageInstallerKit", dependencies: ["HostSetupKit", "ClientCore"]),
+        .target(name: "PackageInstallerKit", dependencies: ["HostSetupKit", "ClientCore", "HostProcess"]),
         .executableTarget(name: "PackageInstaller", dependencies: ["PackageInstallerKit"]),
         .target(name: "HostSetupKit", dependencies: ["ClientCore", "HostProcess"]),
         .executableTarget(name: "HostSetupApp", dependencies: ["HostSetupKit", "ClientCore"]),
