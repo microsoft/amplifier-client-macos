@@ -1209,6 +1209,7 @@ enum Keychain {
             defer { quitting = false; sender.reply(toApplicationShouldTerminate: confirmed) }
             do {
                 let pending = try InstalledAppHandoff.pending()
+                @MainActor
                 func unchanged() throws {
                     guard registryReady, registry.services.compactMap(\.managedLocal) == installations,
                           try InstalledAppHandoff.pending() == pending else { throw CompanionError.changedService }
