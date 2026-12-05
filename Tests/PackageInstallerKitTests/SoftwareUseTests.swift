@@ -158,58 +158,87 @@ final class SoftwareUseTests: XCTestCase {
         XCTAssertEqual(amplifier_software_same_execution(&original, nil), 0)
     }
 
-    func testActualUnlinkedAppleShellRequiresPlatformProofAndStillFindsBootstrap() throws {
+    func testActualUnlinkedAppleProcessKeepsKernelIdentityAndBootstrapExclusion() throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-platform-use-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
         var rootMayBeRemoved = true
         defer { if rootMayBeRemoved { try? FileManager.default.removeItem(at: root) } }
-        let shell = root.appendingPathComponent("owned-shell")
-        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sh"), to: shell)
+        // The existing readable-path branch inspects Python-named interpreters.
+        // This copied Apple executable makes that branch testable without an
+        // installed Python dependency or any bootstrap code execution.
+        let executable = root.appendingPathComponent("python3.13")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/cat"), to: executable)
         let marker = root.appendingPathComponent("synthetic-bootstrap.pyz").path
-        let child = Process(), input = Pipe(), output = Pipe()
-        child.executableURL = shell
-        // Builtins only: one owned direct process, held on this exact input pipe.
-        // The synthetic marker is argv[0] for -c, never opened or executed.
-        child.arguments = ["-c", "printf R; IFS= read -r owned_input", marker]
+        guard mkfifo(marker, 0o600) == 0 else { XCTFail("Could not create owned input FIFO"); return }
+        let input = open(marker, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+        guard input >= 0 else { XCTFail("Could not open owned input FIFO"); return }
+        var inputOpen = true
+        defer { if inputOpen { close(input) } }
+        let child = Process(), output = Pipe()
+        child.executableURL = executable
+        // One owned direct process reads a synthetic FIFO, not a .pyz program.
+        child.arguments = [marker]
         child.environment = ["PATH": "/usr/bin:/bin", "LC_ALL": "C"]
-        child.standardInput = input; child.standardOutput = output
+        child.standardInput = FileHandle.nullDevice; child.standardOutput = output
         child.standardError = FileHandle.nullDevice
         try child.run()
         rootMayBeRemoved = false
         defer {
-            try? input.fileHandleForWriting.close() // Normal EOF ends the builtin read.
+            close(input); inputOpen = false // Normal EOF ends this exact cat.
             let deadline = Date().addingTimeInterval(5)
             while child.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
             XCTAssertFalse(child.isRunning, "Owned native fixture did not settle after input EOF")
             rootMayBeRemoved = !child.isRunning
-            try? input.fileHandleForReading.close()
             try? output.fileHandleForReading.close(); try? output.fileHandleForWriting.close()
         }
+        var byte: UInt8 = 82
+        guard write(input, &byte, 1) == 1 else { XCTFail("Owned input readiness write failed"); return }
         var ready = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
         guard poll(&ready, 1, 5_000) == 1,
               try output.fileHandleForReading.read(upToCount: 1) == Data([82]) else {
-            XCTFail("Owned Apple shell did not reach its input wait"); return
+            XCTFail("Owned Apple process did not read its synthetic input"); return
         }
         XCTAssertTrue(child.isRunning)
-        try FileManager.default.removeItem(at: shell) // Only this task-owned copy.
+        try FileManager.default.removeItem(at: executable) // Only this task-owned copy.
         var path = [CChar](repeating: 0, count: 4096), identity = amplifier_software_use()
         let capacity = UInt32(path.count)
-        XCTAssertEqual(amplifier_process_identity(child.processIdentifier, &path, capacity, &identity), ENOENT)
-        XCTAssertEqual(path[0], 0) // Generic identity never invents a pathname.
-        XCTAssertEqual(identity.refusal.origin.path_recheck, Int32(AMPLIFIER_RECHECK_SAME_LIVE.rawValue))
+        let pathStatus = amplifier_process_identity(child.processIdentifier, &path, capacity, &identity)
+        guard pathStatus == 0 || pathStatus == ENOENT else {
+            XCTFail("Owned process identity refused at a different boundary"); return
+        }
+        if pathStatus == 0 {
+            // This runner can still return a valid kernel pathname after unlink.
+            // Do not manufacture an ENOENT or claim the exceptional path ran.
+            XCTAssertEqual(String(cString: path), executable.path)
+            print("SOFTWARE_USE_UNLINKED_PATH route=readable-path")
+        } else {
+            XCTAssertEqual(path[0], 0) // Generic identity never invents a pathname.
+            XCTAssertEqual(identity.refusal.origin.path_recheck, Int32(AMPLIFIER_RECHECK_SAME_LIVE.rawValue))
+            print("SOFTWARE_USE_UNLINKED_PATH route=missing-path")
+        }
         for (bootstrap, expected) in [(marker + "-other", Int32(0)), (marker, Int32(3))] {
             var observed = amplifier_software_use()
             let status = amplifier_process_software_use(child.processIdentifier,
                 "/nonexistent-app", "/nonexistent-installer", bootstrap, &observed)
-            XCTAssertEqual(status, 0, "Native opaque-platform classification refused")
+            XCTAssertEqual(status, 0, "Native process/bootstrap classification refused")
             XCTAssertEqual(observed.use, expected)
             XCTAssertEqual(observed.pid, child.processIdentifier)
             XCTAssertEqual(observed.uid, getuid())
-            XCTAssertEqual(observed.refusal.origin.error, ENOENT)
             XCTAssertEqual(observed.refusal.supplemental.site, Int32(AMPLIFIER_SCAN_NONE.rawValue))
-            XCTAssertEqual(observed.refusal.final_identity, Int32(AMPLIFIER_RECHECK_SAME_LIVE.rawValue))
+            if observed.refusal.origin.error == ENOENT {
+                XCTAssertTrue([Int32(AMPLIFIER_SCAN_FIRST_PATH.rawValue), Int32(AMPLIFIER_SCAN_SECOND_PATH.rawValue)]
+                    .contains(observed.refusal.origin.site))
+                XCTAssertEqual(observed.refusal.origin.path_recheck, Int32(AMPLIFIER_RECHECK_SAME_LIVE.rawValue))
+                XCTAssertEqual(observed.refusal.final_identity, Int32(AMPLIFIER_RECHECK_SAME_LIVE.rawValue))
+                print("SOFTWARE_USE_BOOTSTRAP route=missing-path expectedUse=\(expected)")
+            } else {
+                XCTAssertEqual(observed.refusal.origin.site, Int32(AMPLIFIER_SCAN_NONE.rawValue))
+                XCTAssertEqual(observed.refusal.origin.error, 0)
+                XCTAssertEqual(observed.refusal.final_identity, Int32(AMPLIFIER_RECHECK_NONE.rawValue))
+                print("SOFTWARE_USE_BOOTSTRAP route=readable-path expectedUse=\(expected)")
+            }
         }
     }
 
