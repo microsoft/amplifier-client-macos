@@ -60,6 +60,30 @@ const char *amplifier_software_recheck_name(int32_t recheck) {
     }
 }
 
+const char *amplifier_software_platform_phase_name(int32_t phase) {
+    switch (phase) {
+    case AMPLIFIER_PLATFORM_NONE: return "none";
+    case AMPLIFIER_PLATFORM_BEFORE_ARGUMENTS: return "before-arguments";
+    case AMPLIFIER_PLATFORM_AFTER_ARGUMENTS: return "after-arguments";
+    default: return "other";
+    }
+}
+
+const char *amplifier_software_predicate_name(int32_t observed, int32_t value) {
+    if (observed == 0) return "unobserved";
+    if (observed != 1) return "other";
+    return value == 0 ? "false" : value == 1 ? "true" : "other";
+}
+
+void amplifier_software_platform_observation(uint32_t flags, int32_t phase,
+                                             amplifier_software_platform_facts *facts) {
+    *facts = (amplifier_software_platform_facts) {
+        .phase = phase, .observed = 1,
+        .platform_binary = !!(flags & 0x04000000U), .signed_code = !!(flags & 0x20000000U),
+        .valid = !!(flags & 0x00000001U), .debugged = !!(flags & 0x10000000U)
+    };
+}
+
 int amplifier_software_read_status(int32_t error, int32_t identity_status) {
     if (identity_status == ESRCH) return ESRCH;
     return error == ESRCH ? EIO : error;
@@ -367,13 +391,20 @@ done: {
     }
 }
 
-static int platform_status(pid_t pid, amplifier_software_use *result) {
+static int platform_status(pid_t pid, int phase, amplifier_software_use *result) {
     uint32_t flags = 0;
     errno = 0;
-    if (csops(pid, 0, &flags, sizeof(flags)) != 0)
-        return refusal(result, AMPLIFIER_SCAN_PLATFORM_READ, errno ? errno : EIO);
+    if (csops(pid, 0, &flags, sizeof(flags)) != 0) {
+        int error = refusal(result, AMPLIFIER_SCAN_PLATFORM_READ, errno ? errno : EIO);
+        result->refusal.platform.phase = phase;
+        return error;
+    }
     int error = amplifier_software_platform_status(flags);
-    return error ? refusal(result, AMPLIFIER_SCAN_PLATFORM_ADMISSION, error) : 0;
+    if (error) {
+        refusal(result, AMPLIFIER_SCAN_PLATFORM_ADMISSION, error);
+        amplifier_software_platform_observation(flags, phase, &result->refusal.platform);
+    }
+    return error;
 }
 
 /* ENOENT did not classify this process. Positive kernel platform-code status
@@ -392,10 +423,11 @@ static int opaque_platform_use(pid_t pid, const char *bootstrap,
         return error ? error : EAGAIN;
     }
     int matches = 0;
-    error = platform_status(pid, &proof);
+    error = platform_status(pid, AMPLIFIER_PLATFORM_BEFORE_ARGUMENTS, &proof);
     if (!error) error = bootstrap_argument(pid, bootstrap, &matches, &proof);
-    if (!error) error = platform_status(pid, &proof);
+    if (!error) error = platform_status(pid, AMPLIFIER_PLATFORM_AFTER_ARGUMENTS, &proof);
     result->refusal.supplemental = proof.refusal.origin;
+    result->refusal.platform = proof.refusal.platform;
     int observed = execution_info(pid, &after, NULL);
     int same = !observed && amplifier_software_same_execution(original, &after);
     result->refusal.final_identity = recheck_outcome(observed, same);

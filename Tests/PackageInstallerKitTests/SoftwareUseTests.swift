@@ -131,6 +131,34 @@ final class SoftwareUseTests: XCTestCase {
         }
     }
 
+    func testPlatformFailureProjectionSeparatesAllPredicatesAndBothReadPhases() {
+        let bits: [UInt32] = [0x04000000, 0x20000000, 0x1, 0x10000000]
+        for combination in 0..<16 {
+            let expected = (0..<4).map { Int32((combination >> $0) & 1) }
+            let flags = zip(bits, expected).reduce(UInt32(0)) { $0 | ($1.1 == 1 ? $1.0 : 0) }
+            let before = amplifier_software_platform_status(flags)
+            for phase in [AMPLIFIER_PLATFORM_BEFORE_ARGUMENTS, AMPLIFIER_PLATFORM_AFTER_ARGUMENTS] {
+                var facts = amplifier_software_platform_facts()
+                amplifier_software_platform_observation(flags, Int32(phase.rawValue), &facts)
+                XCTAssertEqual(facts.phase, Int32(phase.rawValue)); XCTAssertEqual(facts.observed, 1)
+                XCTAssertEqual([facts.platform_binary, facts.signed_code, facts.valid, facts.debugged], expected)
+                XCTAssertEqual(amplifier_software_platform_status(flags), before)
+            }
+        }
+        XCTAssertEqual(String(cString: amplifier_software_platform_phase_name(Int32(AMPLIFIER_PLATFORM_NONE.rawValue))), "none")
+        XCTAssertEqual(String(cString: amplifier_software_platform_phase_name(Int32(AMPLIFIER_PLATFORM_BEFORE_ARGUMENTS.rawValue))), "before-arguments")
+        XCTAssertEqual(String(cString: amplifier_software_platform_phase_name(Int32(AMPLIFIER_PLATFORM_AFTER_ARGUMENTS.rawValue))), "after-arguments")
+        for unknown in [Int32.min, -1, Int32.max] {
+            XCTAssertEqual(String(cString: amplifier_software_platform_phase_name(unknown)), "other")
+            XCTAssertEqual(String(cString: amplifier_software_predicate_name(unknown, 0)), "other")
+            XCTAssertEqual(String(cString: amplifier_software_predicate_name(1, unknown)), "other")
+        }
+        XCTAssertEqual(String(cString: amplifier_software_predicate_name(0, 0)), "unobserved")
+        XCTAssertEqual(String(cString: amplifier_software_predicate_name(0, Int32.max)), "unobserved")
+        XCTAssertEqual(String(cString: amplifier_software_predicate_name(1, 0)), "false")
+        XCTAssertEqual(String(cString: amplifier_software_predicate_name(1, 1)), "true")
+    }
+
     func testExecutionWitnessRefusesExecReuseAndEveryChangedIdentityField() {
         var original = amplifier_software_execution()
         original.pid = 42; original.uid = 501; original.start_seconds = 123

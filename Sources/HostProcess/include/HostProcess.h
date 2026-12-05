@@ -28,6 +28,13 @@ enum amplifier_software_recheck {
     AMPLIFIER_RECHECK_NONE, AMPLIFIER_RECHECK_SAME_LIVE, AMPLIFIER_RECHECK_GONE,
     AMPLIFIER_RECHECK_CHANGED, AMPLIFIER_RECHECK_REFUSED
 };
+enum amplifier_software_platform_phase {
+    AMPLIFIER_PLATFORM_NONE, AMPLIFIER_PLATFORM_BEFORE_ARGUMENTS, AMPLIFIER_PLATFORM_AFTER_ARGUMENTS
+};
+typedef struct {
+    int32_t phase, observed;
+    int32_t platform_binary, signed_code, valid, debugged;
+} amplifier_software_platform_facts;
 typedef struct {
     /* Error is an allowlisted errno, 0 for none or -1 for other. */
     int32_t site, error;
@@ -40,10 +47,16 @@ typedef struct {
     int32_t final_identity;
     /* Exceptional opaque-platform proof; the original path refusal remains. */
     amplifier_software_read_refusal supplemental;
+    amplifier_software_platform_facts platform;
 } amplifier_software_scan_refusal;
 const char *amplifier_software_site_name(int32_t site);
 const char *amplifier_software_errno_name(int32_t error);
 const char *amplifier_software_recheck_name(int32_t recheck);
+const char *amplifier_software_platform_phase_name(int32_t phase);
+const char *amplifier_software_predicate_name(int32_t observed, int32_t value);
+/* Fixed projection of an already-read status; no read or admission decision. */
+void amplifier_software_platform_observation(uint32_t flags, int32_t phase,
+                                             amplifier_software_platform_facts *facts);
 /* A path/argument ESRCH is not exit proof. Use only an already-read BSD
  * identity status; callers retain precedence for other final-read failures. */
 int amplifier_software_read_status(int32_t error, int32_t identity_status);
