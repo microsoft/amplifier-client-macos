@@ -133,6 +133,38 @@ final class LegacyConnectionTests: XCTestCase {
         XCTAssertThrowsError(try RepairWitness(data: Data(repeating: 32, count: 16_385)))
         XCTAssertThrowsError(try OnlineBootstrap.repairResources(bundle: URL(fileURLWithPath: "/other/Amplifier Installer.app")))
     }
+    func testRepairBundleAdmitsExactFoundationExecutableButRefusesOtherURIs() throws {
+        let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-repair-bundle-" + UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        let app = folder.appendingPathComponent("Amplifier Installer.app", isDirectory: true)
+        let macOS = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        let binary = macOS.appendingPathComponent("AmplifierPackageInstaller", isDirectory: false)
+        try Data("synthetic executable, never launched".utf8).write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        let metadata = ["CFBundleIdentifier": "com.microsoft.amplifier.online-installer",
+                        "CFBundleExecutable": "AmplifierPackageInstaller", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        let helper = try XCTUnwrap(Bundle(url: app)), resolved = try XCTUnwrap(helper.executableURL)
+        // Use actual Bundle resolution, including its URL representation, not
+        // a mocked equality result. The caller separately verifies root ownership.
+        XCTAssertEqual(resolved.absoluteString, binary.absoluteString)
+        for expected in [binary, try XCTUnwrap(URL(string: binary.absoluteString)),
+                         try XCTUnwrap(URL(string: "AmplifierPackageInstaller", relativeTo: macOS))] {
+            try OnlineBootstrap.validateRepairBundle(helper, executable: expected)
+        }
+        for changed in [binary.deletingLastPathComponent().appendingPathComponent("Other"),
+                        try XCTUnwrap(URL(string: binary.absoluteString + "?query")),
+                        try XCTUnwrap(URL(string: binary.absoluteString + "#fragment")),
+                        try XCTUnwrap(URL(string: binary.absoluteString.replacingOccurrences(of: "file:///", with: "file://localhost/"))),
+                        try XCTUnwrap(URL(string: "https://example.invalid/AmplifierPackageInstaller"))] {
+            XCTAssertThrowsError(try OnlineBootstrap.validateRepairBundle(helper, executable: changed))
+        }
+        XCTAssertThrowsError(try OnlineBootstrap.validateRepairBundle(Bundle.module, executable: binary))
+    }
     func testRepairChecksCapturedIdentityAfterEachConfirmNotOnCancelOrChannelChoice() throws {
         let result = try installed(), snapshot = try observed(result)
         let witness = try OnlineBootstrap.repairWitness(for: snapshot.installation, observed: snapshot,
