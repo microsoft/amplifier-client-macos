@@ -8,6 +8,50 @@ import ClientCore
 /// Exercises protocol completion and the real executable lease on owned files.
 /// It never calls the root removal entry point or deletes installed software.
 final class SoftwareRemovalAdmissionTests: XCTestCase {
+    func testAdmissionDiagnosticIsClosedBoundedAndKeepsThePublicRefusal() throws {
+        typealias Failure = SoftwareRemoval.AdmissionFailure
+        let publicMessage = "Shared software removal could not confirm the signed apps or current activity. Remaining files are kept."
+        let statuses: [Int32?] = [nil, 0, -67050, 13, Int32.min, Int32.max]
+        for stage in Failure.Stage.allCases {
+            for role in Failure.Role.allCases {
+                for status in statuses {
+                    let error = Failure(stage: stage, role: role, status: status)
+                    let line = try XCTUnwrap(SoftwareRemoval.admissionDiagnostic(error))
+                    XCTAssertEqual(error.localizedDescription, publicMessage)
+                    XCTAssertLessThan(line.utf8.count, 128)
+                    XCTAssertNotNil(line.range(of: "^AmplifierRemovalAdmission stage=[a-zA-Z]+ role=(resource|application|installedHelper)( status=-?[0-9]+)?$", options: .regularExpression))
+                    XCTAssertEqual(line.contains(" status="), status != nil)
+                    XCTAssertFalse(line.contains("\n"))
+                }
+            }
+        }
+    }
+
+    func testAncestorOrdinalsAreBoundedAndMetadataRefusalsHaveNoStatus() throws {
+        typealias Failure = SoftwareRemoval.AdmissionFailure
+        var ancestor = Failure.Ancestor.bundle
+        for expected in ["0", "1", "2", "3", "4", "5", "6", "7", "8plus", "8plus"] {
+            let error = Failure(stage: .ancestorOwner, role: .resource, ancestor: ancestor)
+            XCTAssertEqual(SoftwareRemoval.admissionDiagnostic(error),
+                           "AmplifierRemovalAdmission stage=ancestorOwner role=resource ancestor=" + expected)
+            ancestor = ancestor.next
+        }
+        let failedRead = Failure(stage: .ancestorRead, role: .resource, status: ENOENT, ancestor: .third)
+        XCTAssertEqual(SoftwareRemoval.admissionDiagnostic(failedRead),
+                       "AmplifierRemovalAdmission stage=ancestorRead role=resource status=2 ancestor=3")
+        XCTAssertNotEqual(SoftwareRemoval.admissionDiagnostic(Failure(stage: .realUser, role: .resource)),
+                          SoftwareRemoval.admissionDiagnostic(Failure(stage: .effectiveUser, role: .resource)))
+    }
+
+    func testAdmissionProjectionNeverFallsBackToArbitraryErrorDetails() {
+        let privateText = "/Users/example/private\nteam=PRIVATE token=secret hash=untrusted"
+        let errors: [Error] = [
+            NSError(domain: privateText, code: 13, userInfo: [NSLocalizedDescriptionKey: privateText]),
+            PackageFailure.refused(privateText), PackageFailure.cancelled, SoftwareRemoval.refused
+        ]
+        for error in errors { XCTAssertNil(SoftwareRemoval.admissionDiagnostic(error)) }
+    }
+
     private struct Subject {
         let root, executable, journal: URL
         let executableBytes, journalBytes: Data
