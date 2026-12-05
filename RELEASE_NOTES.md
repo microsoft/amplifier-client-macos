@@ -13,6 +13,8 @@ After removing and reinstalling this account’s host, **Done** leaves it stoppe
 Choose **Open** to start it. Reopening an interrupted operation checks its
 original result without repeating it. If preparation fails before Start is
 sent, you can still choose Open again.
+You can also quit Amplifier normally after this account’s host removal is confirmed.
+Repair and host removal no longer refuse a correctly installed Mac helper.
 
 An interrupted setup window no longer saves the Computer Setup checkbox as
 permission. Access to this Mac’s browser and apps still requires your choice

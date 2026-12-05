@@ -123,10 +123,16 @@ public enum OnlineBootstrap {
                   info.st_mode & S_IFMT == (files.contains(item) ? S_IFREG : S_IFDIR),
                   !files.contains(item) || info.st_nlink == 1 else { throw repairUnavailable }
         }
-        guard FileManager.default.isExecutableFile(atPath: binary.path), let helper = Bundle(url: bundle),
-              helper.bundleIdentifier == "com.microsoft.amplifier.online-installer",
-              helper.executableURL == binary else { throw repairUnavailable }
+        guard FileManager.default.isExecutableFile(atPath: binary.path), let helper = Bundle(url: bundle) else { throw repairUnavailable }
+        try validateRepairBundle(helper, executable: binary)
         return resources
+    }
+    static func validateRepairBundle(_ helper: Bundle, executable: URL) throws {
+        // Foundation can return a differently represented URL for the same
+        // executable. Require its exact absolute spelling, without normalizing
+        // or resolving another location after the fixed-path checks above.
+        guard helper.bundleIdentifier == "com.microsoft.amplifier.online-installer",
+              helper.executableURL?.absoluteString == executable.absoluteString else { throw repairUnavailable }
     }
     public static func repairEntry(for installation: ManagedLocalInstallation) throws -> (application: URL, arguments: [String]) {
         let account = try PackageAccount.current()
