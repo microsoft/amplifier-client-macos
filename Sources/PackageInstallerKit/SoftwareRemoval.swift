@@ -99,25 +99,38 @@ public enum SoftwareRemoval {
         guard Bundle.main.bundleIdentifier == "com.microsoft.amplifier.online-installer" else { throw AdmissionFailure(stage: .bundleIdentifier, role: .resource) }
         guard Bundle.main.object(forInfoDictionaryKey: "AmplifierRemovalPackageResource") as? Bool == true else { throw AdmissionFailure(stage: .resourceMarker, role: .resource) }
         guard Bundle.main.bundleURL != helper else { throw AdmissionFailure(stage: .resourceLocation, role: .resource) }
-        // Apple Installer may launch through /tmp or /var aliases. Resolve only
-        // this signed extracted resource's OS path, never a deletion target.
-        var current = Bundle.main.bundleURL.resolvingSymlinksInPath()
         var ancestor = AdmissionFailure.Ancestor.bundle
-        while current.path != "/" {
+        for current in try packageResourceAncestors(Bundle.main.bundleURL.path) {
             var info = stat()
-            guard lstat(current.path, &info) == 0 else {
+            guard lstat(current, &info) == 0 else {
                 let status = errno
                 throw AdmissionFailure(stage: .ancestorRead, role: .resource, status: status, ancestor: ancestor)
             }
             guard info.st_uid == 0 else { throw AdmissionFailure(stage: .ancestorOwner, role: .resource, ancestor: ancestor) }
             guard info.st_mode & S_IFMT == S_IFDIR else { throw AdmissionFailure(stage: .ancestorType, role: .resource, ancestor: ancestor) }
-            guard info.st_mode & 0o022 == 0 || (current.path == "/private/tmp" && info.st_mode & S_ISVTX != 0) else {
+            guard info.st_mode & 0o022 == 0 || (current == "/private/tmp" && info.st_mode & S_ISVTX != 0) else {
                 throw AdmissionFailure(stage: .ancestorWrite, role: .resource, ancestor: ancestor)
             }
-            current.deleteLastPathComponent()
             ancestor = ancestor.next
         }
         return try signature(Bundle.main.bundleURL, identifier: "com.microsoft.amplifier.online-installer").0
+    }
+    static func packageResourceAncestors(_ path: String) throws -> [String] {
+        // Foundation can shorten resolved /private/tmp back to the /tmp alias.
+        // Resolve only this extracted resource, then keep POSIX path spelling
+        // through lexical parent traversal. Deletion targets never use this.
+        guard let resolved = realpath(path, nil) else {
+            let status = errno
+            throw AdmissionFailure(stage: .ancestorRead, role: .resource, status: status, ancestor: .bundle)
+        }
+        defer { free(resolved) }
+        var current = String(cString: resolved), paths: [String] = []
+        while current != "/" {
+            paths.append(current)
+            let separator = current.lastIndex(of: "/")!
+            current = separator == current.startIndex ? "/" : String(current[..<separator])
+        }
+        return paths
     }
     static func openRootDirectory(_ url: URL) throws -> Int32 {
         guard url.isFileURL, url.standardizedFileURL.path == url.path else { throw refused }
