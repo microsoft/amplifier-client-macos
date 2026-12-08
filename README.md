@@ -6,9 +6,9 @@ computer keeps its own sign-in. Open another window or use your default browser.
 
 ## Get started
 
-[Download Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.0/Amplifier-Installer.pkg).
+[Download Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.5/Amplifier-Installer.pkg).
 This complete, Developer ID signed and Apple notarized package includes native
-app `0.1.20` and its matching Installer helper. It installs **Amplifier.app** in
+app `0.1.21` and its matching Installer helper. It installs **Amplifier.app** in
 **Applications** and sets up, updates or repairs Amplifier on this Mac. An internet
 connection is required; existing chats and settings stay in place.
 
