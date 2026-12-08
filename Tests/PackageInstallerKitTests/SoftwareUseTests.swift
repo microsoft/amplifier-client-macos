@@ -6,6 +6,81 @@ import HostProcess
 @testable import PackageInstallerKit
 
 final class SoftwareUseTests: XCTestCase {
+    private func admissionBundle(executableName: String = "Amplifier",
+                                 marker: Any? = SoftwareUse.admissionValue) throws -> (bundle: Bundle, executable: URL) {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-admission-bundle-" + UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let app = root.appendingPathComponent(executableName == "Amplifier" ? "Amplifier.app" : "Amplifier Installer.app",
+                                              isDirectory: true)
+        let macOS = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        let binary = macOS.appendingPathComponent(executableName, isDirectory: false)
+        try Data("synthetic executable, never launched".utf8).write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: binary.path)
+        var metadata: [String: Any] = ["CFBundleIdentifier": "com.example.software-use",
+                                      "CFBundleExecutable": executableName, "CFBundlePackageType": "APPL"]
+        if let marker { metadata[SoftwareUse.admissionKey] = marker }
+        try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        return (try XCTUnwrap(Bundle(url: app)), binary)
+    }
+
+    func testAdmissionBundleAcceptsExactAbsoluteExecutableAcrossFoundationRepresentations() throws {
+        for name in ["Amplifier", "AmplifierPackageInstaller"] {
+            let fixture = try admissionBundle(executableName: name)
+            let observed = try XCTUnwrap(fixture.bundle.executableURL)
+            let relative = try XCTUnwrap(URL(string: name, relativeTo: fixture.executable.deletingLastPathComponent()))
+            XCTAssertNotNil(relative.baseURL)
+            XCTAssertEqual(observed.absoluteString, fixture.executable.absoluteString)
+            // Actual Bundle resolution exercises Foundation's representation;
+            // these synthetic files grant neither signing nor installed-path authority.
+            for expected in [fixture.executable, try XCTUnwrap(URL(string: fixture.executable.absoluteString)), relative] {
+                XCTAssertEqual(expected.absoluteString, observed.absoluteString)
+                try SoftwareUse.validateAdmissionBundle(fixture.bundle, executable: expected)
+            }
+        }
+    }
+
+    func testAdmissionBundleRefusesMissingBundleAndMissingWrongOrNonStringMarker() throws {
+        let fixture = try admissionBundle()
+        let publicMessage = "This installed Amplifier version does not confirm safe shared-software removal. Its software and data were kept."
+        var expectedReads = 0
+        func expected(_ url: URL) -> URL { expectedReads += 1; return url }
+        XCTAssertThrowsError(try SoftwareUse.validateAdmissionBundle(nil, executable: expected(fixture.executable))) { error in
+            XCTAssertTrue(error is PackageFailure)
+            XCTAssertEqual(error.localizedDescription, publicMessage)
+        }
+        // Each Bundle has a distinct path; never rewrite cached bundle metadata.
+        let markers: [Any?] = [nil, "different-admission", true]
+        for marker in markers {
+            let invalid = try admissionBundle(marker: marker)
+            XCTAssertThrowsError(try SoftwareUse.validateAdmissionBundle(invalid.bundle, executable: expected(invalid.executable))) { error in
+                XCTAssertTrue(error is PackageFailure)
+                XCTAssertEqual(error.localizedDescription, publicMessage)
+            }
+        }
+        XCTAssertEqual(expectedReads, 0, "Missing bundles or invalid markers must refuse before evaluating the expected executable")
+    }
+
+    func testAdmissionBundleRefusesOtherExecutableURIsAndSymlinkSpelling() throws {
+        let fixture = try admissionBundle(), binary = fixture.executable
+        let alias = fixture.bundle.bundleURL.deletingLastPathComponent().appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: binary.deletingLastPathComponent())
+        let aliasedExecutable = alias.appendingPathComponent(binary.lastPathComponent)
+        XCTAssertEqual(aliasedExecutable.resolvingSymlinksInPath().path, binary.path)
+        XCTAssertNotEqual(aliasedExecutable.absoluteString, binary.absoluteString)
+        for changed in [binary.deletingLastPathComponent().appendingPathComponent("Other"),
+                        try XCTUnwrap(URL(string: binary.absoluteString + "?query")),
+                        try XCTUnwrap(URL(string: binary.absoluteString + "#fragment")),
+                        try XCTUnwrap(URL(string: binary.absoluteString.replacingOccurrences(of: "file:///", with: "file://localhost/"))),
+                        try XCTUnwrap(URL(string: "https://example.invalid/Amplifier")), aliasedExecutable] {
+            XCTAssertThrowsError(try SoftwareUse.validateAdmissionBundle(fixture.bundle, executable: changed))
+        }
+        XCTAssertEqual(try Data(contentsOf: binary), Data("synthetic executable, never launched".utf8))
+    }
+
     private func executable() throws -> URL {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-software-use-" + UUID().uuidString)
