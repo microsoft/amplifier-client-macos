@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -344,7 +345,8 @@ class SourceBindingTests(unittest.TestCase):
         self.assertLess(workflow.index(' validate-inputs '), workflow.index('Prepare existing Developer ID'))
         self.assertIn('application_args=(--application-checkout "$GITHUB_WORKSPACE/application-unified")', workflow)
         self.assertIn('ref: ${{ inputs.producer_source || inputs.source }}', workflow)
-        for path in ('candidate.json', 'composition', 'inputs/materialization.json', 'inputs/wheel-receipts.json', 'inputs/uv.lock'):
+        for path in ('candidate.json', 'composition', 'inputs/materialization.json', 'inputs/wheel-receipts.json',
+                     'inputs/uv.lock', 'runtime-configuration.json', 'first-chat/configuration-closure-result.json'):
             self.assertIn('${{ runner.temp }}/signed-host/' + path, workflow)
         self.assertLess(workflow.index(' notarize '), workflow.index(' receipt '))
 
@@ -376,6 +378,46 @@ class SourceBindingTests(unittest.TestCase):
                 if configured:
                     self.assertEqual(args[args.index('--configuration') + 1], str(configuration))
                     self.assertEqual(configuration.read_text(), '{"profiles":["work","anchors"]}\n')
+
+    def test_workflow_qualifies_signed_configuration_with_original_digest_under_network_denial(self):
+        workflow = (Path(__file__).parents[1] / '.github/workflows/signed-host-candidate.yml').read_text()
+        step = workflow.split('      - name: Qualify actual signed Work worker with external networking denied\n', 1)[1]
+        script = textwrap.dedent(step.split('      - name:', 1)[0].split('        run: |\n', 1)[1])
+        self.assertEqual(script.count('/usr/bin/sandbox-exec '), 1)
+        script = script.replace('/usr/bin/sandbox-exec ', 'capture_qualification ', 1)
+        workspace = self.root / 'workspace with spaces'; workspace.mkdir()
+        runner = self.root / 'runner temp'
+        output = runner / 'signed-host'
+        payload = output / 'host'; payload.mkdir(parents=True)
+        bundle = payload / 'bundle.json'; bundle.write_text('{"python":"python/bin/python3"}\n')
+        configuration = output / 'runtime-configuration.json'
+        declared = b'{"profiles":["work","anchors"]}\n'
+        original_digest = hashlib.sha256(declared).hexdigest()
+        capture = self.root / 'qualification-arguments'
+        stub = 'python() { "$TEST_PYTHON" "$@"; }\ncapture_qualification() { printf "%s\\0" "$@" > "$CAPTURE"; }\n'
+        for file_present, digest_present in ((False, False), (True, True), (True, False), (False, True)):
+            with self.subTest(file_present=file_present, digest_present=digest_present):
+                configuration.unlink(missing_ok=True)
+                if file_present:
+                    configuration.write_bytes(declared)
+                digest = original_digest if digest_present else None
+                (output / 'producer-inputs.json').write_text(json.dumps({'configurationSha256': digest}))
+                subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', stub + script],
+                    cwd=workspace, check=True, capture_output=True, text=True,
+                    env={'GITHUB_WORKSPACE': str(workspace), 'RUNNER_TEMP': str(runner),
+                         'TEST_PYTHON': sys.executable, 'CAPTURE': str(capture)})
+                args = capture.read_bytes().decode().split('\0')[:-1]
+                self.assertEqual(args[:6], ['-f', str(workspace / 'canonical-unified/tests/fixtures/consumer_loopback_macos.sb'),
+                    str(payload / 'python/bin/python3'), '-B', '-I',
+                    str(workspace / 'canonical-unified/tests/fixtures/consumer_first_chat.py')])
+                self.assertEqual(args[args.index('--payload') + 1], str(payload))
+                self.assertEqual(args[args.index('--manifest-sha256') + 1], hashlib.sha256(bundle.read_bytes()).hexdigest())
+                configured = file_present or digest_present
+                self.assertEqual(args.count('--configuration'), int(configured))
+                self.assertEqual(args.count('--configuration-sha256'), int(configured))
+                if configured:
+                    self.assertEqual(args[args.index('--configuration') + 1], str(configuration))
+                    self.assertEqual(args[args.index('--configuration-sha256') + 1], digest or '')
 
 
 if __name__ == '__main__':

@@ -129,7 +129,12 @@ jobs:
           payload="$RUNNER_TEMP/signed-host/host"
           private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
           manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
-          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/signed-host/first-chat"
+          configuration=()
+          configuration_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"signed-host","producer-inputs.json"))).get("configurationSha256") or "")')"
+          if [[ -n "$configuration_sha" || -f "$RUNNER_TEMP/signed-host/runtime-configuration.json" ]]; then
+            configuration=(--configuration "$RUNNER_TEMP/signed-host/runtime-configuration.json" --configuration-sha256 "$configuration_sha")
+          fi
+          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/signed-host/first-chat" "${configuration[@]}"
       - name: Submit the unchanged canonical host ZIP to the existing notary owner
         run: python scripts/signed-host-candidate.py notarize --checkout canonical-unified --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --target "$TARGET" --native-output "$RUNNER_TEMP/signed-host"
       - name: Verify final signed composition and record the original application handoff
@@ -148,8 +153,10 @@ jobs:
             ${{ runner.temp }}/signed-host/NOTARY-HOST.json
             ${{ runner.temp }}/signed-host/candidate.json
             ${{ runner.temp }}/signed-host/producer-inputs.json
+            ${{ runner.temp }}/signed-host/runtime-configuration.json
             ${{ runner.temp }}/signed-host/inputs/materialization.json
             ${{ runner.temp }}/signed-host/inputs/wheel-receipts.json
             ${{ runner.temp }}/signed-host/inputs/uv.lock
             ${{ runner.temp }}/signed-host/first-chat/first-chat-result.json
+            ${{ runner.temp }}/signed-host/first-chat/configuration-closure-result.json
           if-no-files-found: warn
