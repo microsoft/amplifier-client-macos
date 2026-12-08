@@ -21,7 +21,7 @@ permission. Access to this Mac’s browser and apps still requires your choice
 and normal macOS approval.
 
 Use the matching Amplifier Installer package to update the app and its helper
-together. These lifecycle features require Unified 0.142.0.
+together. These lifecycle features require Unified 0.142.4.
 
 # Amplifier for Mac 0.1.19
 
