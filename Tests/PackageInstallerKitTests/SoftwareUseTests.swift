@@ -6,6 +6,81 @@ import HostProcess
 @testable import PackageInstallerKit
 
 final class SoftwareUseTests: XCTestCase {
+    private func admissionBundle(executableName: String = "Amplifier",
+                                 marker: Any? = SoftwareUse.admissionValue) throws -> (bundle: Bundle, executable: URL) {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-admission-bundle-" + UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let app = root.appendingPathComponent(executableName == "Amplifier" ? "Amplifier.app" : "Amplifier Installer.app",
+                                              isDirectory: true)
+        let macOS = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        let binary = macOS.appendingPathComponent(executableName, isDirectory: false)
+        try Data("synthetic executable, never launched".utf8).write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: binary.path)
+        var metadata: [String: Any] = ["CFBundleIdentifier": "com.example.software-use",
+                                      "CFBundleExecutable": executableName, "CFBundlePackageType": "APPL"]
+        if let marker { metadata[SoftwareUse.admissionKey] = marker }
+        try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        return (try XCTUnwrap(Bundle(url: app)), binary)
+    }
+
+    func testAdmissionBundleAcceptsExactAbsoluteExecutableAcrossFoundationRepresentations() throws {
+        for name in ["Amplifier", "AmplifierPackageInstaller"] {
+            let fixture = try admissionBundle(executableName: name)
+            let observed = try XCTUnwrap(fixture.bundle.executableURL)
+            let relative = try XCTUnwrap(URL(string: name, relativeTo: fixture.executable.deletingLastPathComponent()))
+            XCTAssertNotNil(relative.baseURL)
+            XCTAssertEqual(observed.absoluteString, fixture.executable.absoluteString)
+            // Actual Bundle resolution exercises Foundation's representation;
+            // these synthetic files grant neither signing nor installed-path authority.
+            for expected in [fixture.executable, try XCTUnwrap(URL(string: fixture.executable.absoluteString)), relative] {
+                XCTAssertEqual(expected.absoluteString, observed.absoluteString)
+                try SoftwareUse.validateAdmissionBundle(fixture.bundle, executable: expected)
+            }
+        }
+    }
+
+    func testAdmissionBundleRefusesMissingBundleAndMissingWrongOrNonStringMarker() throws {
+        let fixture = try admissionBundle()
+        let publicMessage = "This installed Amplifier version does not confirm safe shared-software removal. Its software and data were kept."
+        var expectedReads = 0
+        func expected(_ url: URL) -> URL { expectedReads += 1; return url }
+        XCTAssertThrowsError(try SoftwareUse.validateAdmissionBundle(nil, executable: expected(fixture.executable))) { error in
+            XCTAssertTrue(error is PackageFailure)
+            XCTAssertEqual(error.localizedDescription, publicMessage)
+        }
+        // Each Bundle has a distinct path; never rewrite cached bundle metadata.
+        let markers: [Any?] = [nil, "different-admission", true]
+        for marker in markers {
+            let invalid = try admissionBundle(marker: marker)
+            XCTAssertThrowsError(try SoftwareUse.validateAdmissionBundle(invalid.bundle, executable: expected(invalid.executable))) { error in
+                XCTAssertTrue(error is PackageFailure)
+                XCTAssertEqual(error.localizedDescription, publicMessage)
+            }
+        }
+        XCTAssertEqual(expectedReads, 0, "Missing bundles or invalid markers must refuse before evaluating the expected executable")
+    }
+
+    func testAdmissionBundleRefusesOtherExecutableURIsAndSymlinkSpelling() throws {
+        let fixture = try admissionBundle(), binary = fixture.executable
+        let alias = fixture.bundle.bundleURL.deletingLastPathComponent().appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: binary.deletingLastPathComponent())
+        let aliasedExecutable = alias.appendingPathComponent(binary.lastPathComponent)
+        XCTAssertEqual(aliasedExecutable.resolvingSymlinksInPath().path, binary.path)
+        XCTAssertNotEqual(aliasedExecutable.absoluteString, binary.absoluteString)
+        for changed in [binary.deletingLastPathComponent().appendingPathComponent("Other"),
+                        try XCTUnwrap(URL(string: binary.absoluteString + "?query")),
+                        try XCTUnwrap(URL(string: binary.absoluteString + "#fragment")),
+                        try XCTUnwrap(URL(string: binary.absoluteString.replacingOccurrences(of: "file:///", with: "file://localhost/"))),
+                        try XCTUnwrap(URL(string: "https://example.invalid/Amplifier")), aliasedExecutable] {
+            XCTAssertThrowsError(try SoftwareUse.validateAdmissionBundle(fixture.bundle, executable: changed))
+        }
+        XCTAssertEqual(try Data(contentsOf: binary), Data("synthetic executable, never launched".utf8))
+    }
+
     private func executable() throws -> URL {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-software-use-" + UUID().uuidString)
@@ -73,6 +148,38 @@ final class SoftwareUseTests: XCTestCase {
         XCTAssertThrowsError(try ExecutableLease(executable: file, exclusive: false, owner: getuid()))
     }
 
+    func testLeaseFailureObserverNamesTheOriginalOpenMetadataAndBusyRefusalsOnce() throws {
+        let file = try executable()
+        func assertRefusal(_ selected: URL, stage: SoftwareUse.LeaseFailure.Stage,
+                           outcome: SoftwareUse.LeaseFailure.Outcome) {
+            var originalMessage: String?
+            XCTAssertThrowsError(try ExecutableLease(executable: selected, exclusive: true, owner: getuid())) { error in
+                XCTAssertTrue(error is PackageFailure)
+                originalMessage = error.localizedDescription
+            }
+            var observations: [SoftwareUse.LeaseFailure] = []
+            XCTAssertThrowsError(try ExecutableLease(executable: selected, exclusive: true, owner: getuid(),
+                observeFailure: { observations.append($0) })) { error in
+                XCTAssertTrue(error is PackageFailure)
+                XCTAssertEqual(error.localizedDescription, originalMessage)
+                XCTAssertEqual(error.localizedDescription,
+                               outcome == .busy ? SoftwareUse.busy.localizedDescription : SoftwareUse.unavailable.localizedDescription)
+            }
+            XCTAssertEqual(observations.count, 1)
+            XCTAssertEqual(observations.first?.stage, stage)
+            XCTAssertEqual(observations.first?.outcome, outcome)
+            XCTAssertEqual(observations.first?.diagnostic,
+                           "lease-check=\(stage.rawValue) lease-outcome=\(outcome.rawValue)")
+        }
+        assertRefusal(file.appendingPathExtension("missing"), stage: .open, outcome: .unavailable)
+        var consumer: ExecutableLease? = try ExecutableLease(executable: file, exclusive: false, owner: getuid())
+        withExtendedLifetime(consumer) { assertRefusal(file, stage: .lock, outcome: .busy) }
+        consumer = nil
+        try FileManager.default.setAttributes([.posixPermissions: 0o522], ofItemAtPath: file.path)
+        assertRefusal(file, stage: .metadata, outcome: .unavailable)
+        XCTAssertEqual(try Data(contentsOf: file), Data("synthetic executable identity".utf8))
+    }
+
     func testCallerAncestorAliasIsRefusedWhileCanonicalExecutableStillAcquiresLease() throws {
         let file = try executable(), root = file.deletingLastPathComponent()
         let alias = root.appendingPathComponent("ancestor-alias", isDirectory: true)
@@ -99,6 +206,133 @@ final class SoftwareUseTests: XCTestCase {
                 value.pid = 42; value.uid = getuid(); value.start_seconds = 1; value.use = use
                 return EBUSY
             })
+        }
+    }
+
+    func testSuccessfulScanReadsOnceAndDoesNotPublishFailureObservation() throws {
+        var reads = 0, observations = 0
+        try SoftwareUse.requireNoActiveConsumers(inspect: { _ in
+            reads += 1
+            return 0
+        }, observeFailure: { _ in observations += 1 })
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(observations, 0)
+    }
+
+    func testFailureObservationPreservesTheOriginalRefusalWithOneReadAndCallback() {
+        typealias Outcome = SoftwareUse.ScanFailure.Outcome
+        var cases: [(Int32, amplifier_software_use, Outcome)] = []
+        let statuses: [Int32] = [EACCES, EPERM, EIO, ENOENT, ESRCH, EAGAIN, ETIMEDOUT,
+                                 EOVERFLOW, EINVAL, ENOMEM, ENOTSUP, Int32.min, Int32.max]
+        for status in statuses { cases.append((status, amplifier_software_use(), .unavailable)) }
+        let malformedSuccesses: [(inout amplifier_software_use) -> Void] = [
+            { $0.pid = 42 }, { $0.uid = 501 }, { $0.use = 1 },
+            { $0.start_seconds = 123 }, { $0.start_microseconds = 456 }
+        ]
+        for change in malformedSuccesses {
+            var value = amplifier_software_use(); change(&value)
+            cases.append((0, value, .unavailable))
+        }
+        var busy = amplifier_software_use()
+        busy.pid = 42; busy.uid = 501; busy.start_seconds = 123; busy.start_microseconds = 456
+        for use in Int32(1)...Int32(3) {
+            busy.use = use
+            cases.append((EBUSY, busy, .busy))
+        }
+        let malformedConsumers: [(inout amplifier_software_use) -> Void] = [
+            { $0.pid = 0 }, { $0.pid = -1 }, { $0.use = 0 }, { $0.use = 4 },
+            { $0.start_seconds = 0 }, { $0.start_microseconds = 1_000_000 }
+        ]
+        for change in malformedConsumers {
+            var value = busy; change(&value)
+            cases.append((EBUSY, value, .unavailable))
+        }
+        cases.append((EBUSY, amplifier_software_use(), .unavailable))
+
+        for (status, value, expected) in cases {
+            var reads = 0
+            let inspect: (inout amplifier_software_use) -> Int32 = { result in
+                reads += 1; result = value; return status
+            }
+            var originalMessage: String?
+            XCTAssertThrowsError(try SoftwareUse.requireNoActiveConsumers(inspect: inspect)) { error in
+                XCTAssertTrue(error is PackageFailure)
+                originalMessage = error.localizedDescription
+            }
+            XCTAssertEqual(reads, 1)
+            reads = 0
+            var observations: [SoftwareUse.ScanFailure] = []
+            XCTAssertThrowsError(try SoftwareUse.requireNoActiveConsumers(inspect: inspect,
+                observeFailure: { observations.append($0) })) { error in
+                XCTAssertTrue(error is PackageFailure)
+                XCTAssertEqual(error.localizedDescription, originalMessage)
+                XCTAssertEqual(error.localizedDescription,
+                               expected == .busy ? SoftwareUse.busy.localizedDescription : SoftwareUse.unavailable.localizedDescription)
+            }
+            XCTAssertEqual(reads, 1)
+            XCTAssertEqual(observations.count, 1)
+            XCTAssertEqual(observations.first?.outcome, expected)
+        }
+    }
+
+    func testScanFailureProjectionKeepsDistinctClosedRefusalFactsWithoutIdentity() throws {
+        var result = amplifier_software_use()
+        result.pid = 731_947; result.uid = 918_273
+        result.start_seconds = 123_456_789; result.start_microseconds = 654_321
+        result.refusal.origin.site = Int32(AMPLIFIER_SCAN_FIRST_PATH.rawValue)
+        result.refusal.origin.error = ENOENT
+        result.refusal.origin.path_recheck = Int32(AMPLIFIER_RECHECK_SAME_LIVE.rawValue)
+        result.refusal.final_identity = Int32(AMPLIFIER_RECHECK_CHANGED.rawValue)
+        result.refusal.final_read.site = Int32(AMPLIFIER_SCAN_EXECUTION_CHANGED.rawValue)
+        result.refusal.final_read.error = EAGAIN
+        result.refusal.final_read.path_recheck = Int32(AMPLIFIER_RECHECK_REFUSED.rawValue)
+        result.refusal.final_read.path_recheck_error = EACCES
+        result.refusal.supplemental.site = Int32(AMPLIFIER_SCAN_PLATFORM_ADMISSION.rawValue)
+        result.refusal.supplemental.error = EPERM
+        result.refusal.platform.phase = Int32(AMPLIFIER_PLATFORM_BEFORE_ARGUMENTS.rawValue)
+        result.refusal.platform.observed = 1
+        result.refusal.platform.platform_binary = 0; result.refusal.platform.signed_code = 1
+        result.refusal.platform.valid = 1; result.refusal.platform.debugged = 0
+        var captured: SoftwareUse.ScanFailure?
+        XCTAssertThrowsError(try SoftwareUse.requireNoActiveConsumers(inspect: { value in
+            value = result; return EAGAIN
+        }, observeFailure: { captured = $0 }))
+        let line = try XCTUnwrap(captured).diagnostic
+        for field in ["status=EAGAIN", "outcome=unavailable", "origin=first-path/ENOENT",
+                      "path-recheck=same-live/none", "final-identity=changed",
+                      "final-read=execution-changed/EAGAIN", "final-path-recheck=read-refused/EACCES",
+                      "supplemental=platform-admission/EPERM", "platform-phase=before-arguments",
+                      "platform=false", "signed=true", "valid=true", "debugged=false"] {
+            XCTAssertTrue(line.contains(field), "Missing closed observation field: \(field)")
+        }
+        XCTAssertLessThan(line.utf8.count, 1024)
+        XCTAssertFalse(line.contains("\n"))
+        XCTAssertNil(line.rangeOfCharacter(from: .decimalDigits), "Process identities must never reach the projection")
+        for privateField in ["pid=", "uid=", "start", "argv", "/Users/"] { XCTAssertFalse(line.contains(privateField)) }
+    }
+
+    func testScanFailureProjectionMapsExtremeValuesToClosedOtherTokens() {
+        for unknown in [Int32.min, -1, Int32.max] {
+            var refusal = amplifier_software_scan_refusal()
+            refusal.origin.site = unknown; refusal.origin.error = unknown
+            refusal.origin.path_recheck = unknown; refusal.origin.path_recheck_error = unknown
+            refusal.final_identity = unknown
+            refusal.final_read.site = unknown; refusal.final_read.error = unknown
+            refusal.final_read.path_recheck = unknown; refusal.final_read.path_recheck_error = unknown
+            refusal.supplemental.site = unknown; refusal.supplemental.error = unknown
+            refusal.platform.phase = unknown; refusal.platform.observed = unknown
+            refusal.platform.platform_binary = unknown; refusal.platform.signed_code = unknown
+            refusal.platform.valid = unknown; refusal.platform.debugged = unknown
+            let line = SoftwareUse.ScanFailure(outcome: .unavailable, status: unknown, refusal: refusal).diagnostic
+            for field in ["status=other", "origin=other/other", "path-recheck=other/other",
+                          "final-identity=other", "final-read=other/other", "final-path-recheck=other/other",
+                          "supplemental=other/other", "platform-phase=other", "platform=other",
+                          "signed=other", "valid=other", "debugged=other"] {
+                XCTAssertTrue(line.contains(field), "Unknown values must remain closed: \(field)")
+            }
+            XCTAssertLessThan(line.utf8.count, 1024)
+            XCTAssertNil(line.rangeOfCharacter(from: .decimalDigits))
+            XCTAssertFalse(line.contains("\n"))
         }
     }
 

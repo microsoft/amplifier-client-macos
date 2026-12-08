@@ -44,6 +44,28 @@ public enum SoftwareRemoval {
     public static func admissionDiagnostic(_ error: Error) -> String? {
         (error as? AdmissionFailure)?.diagnostic
     }
+    struct GuardDiagnostic {
+        enum Stage: String, CaseIterable {
+            case childExchange, childSettlement, childDecision, childExit
+            case accountFence, exclusiveLeases, consumerScan, leaseIdentity, bundleIdentity
+        }
+        enum Role: String, CaseIterable { case application, installedHelper, pair }
+        let stage: Stage
+        let role: Role
+        var scan: SoftwareUse.ScanFailure? = nil
+        var lease: SoftwareUse.LeaseFailure? = nil
+        var diagnostic: String {
+            let detail: String
+            if stage == .consumerScan, let scan { detail = scan.diagnostic }
+            else if stage == .exclusiveLeases, let lease { detail = "status=refused " + lease.diagnostic }
+            else { detail = "status=refused" }
+            return "AmplifierRemovalAdmission stage=\(stage.rawValue) role=\(role.rawValue) " +
+                detail
+        }
+    }
+    static func admissionDiagnostic(_ error: Error, guardDiagnostic: GuardDiagnostic?) -> String? {
+        admissionDiagnostic(error) ?? guardDiagnostic?.diagnostic
+    }
     private static func admissionRole(_ url: URL) -> AdmissionFailure.Role {
         url == application ? .application : url == helper ? .installedHelper : .resource
     }
@@ -193,12 +215,15 @@ public enum SoftwareRemoval {
         var admitted = false
         var confirmedWithoutCleanup = false
         var removalAdmitted = false
+        var guardDiagnostic: GuardDiagnostic? = .init(stage: .childExchange, role: .application)
         do {
             var choice: SoftwareRemovalDecision?
             let (_, status) = try PackageProcess.exchange("/bin/launchctl", userArguments(fence.account),
                 log: directory.appendingPathComponent("software-" + saved.id + ".log"), timeout: 900,
                 beforeLaunch: {
+                    guardDiagnostic = .init(stage: .accountFence, role: .pair)
                     try fence.check()
+                    guardDiagnostic = .init(stage: .childExchange, role: .application)
                     if let previous {
                         try store.preserve(previous, from: receiptName, as: previous.id + ".json")
                     }
@@ -206,35 +231,60 @@ public enum SoftwareRemoval {
                 }) { input, output, deadline, _ in
                     try PackageProcess.send(offer, to: input)
                     let decision = try SoftwareRemovalDecision(data: PackageProcess.readLine(output, maximum: 8192, deadline: deadline), offer: offer)
-                    choice = decision; try fence.check()
-                    if !decision.removeForAllAccounts { return }
+                    choice = decision
+                    guardDiagnostic = .init(stage: .accountFence, role: .pair)
+                    try fence.check()
+                    guardDiagnostic = .init(stage: .childExchange, role: .application)
+                    if !decision.removeForAllAccounts {
+                        guardDiagnostic = .init(stage: .childSettlement, role: .application)
+                        return
+                    }
                     saved.phase = decision.clearNativeSettings ? "cleaning" : "confirmed"
                     saved.clearNativeSettings = decision.clearNativeSettings
                     try store.write(saved, name: receiptName)
                     var permission = try decision.permission(); permission.append(10); try input.write(contentsOf: permission)
                     let result = try SoftwareRemovalUserResult(data: PackageProcess.readLine(output, maximum: 8192, deadline: deadline), offer: offer, decision: decision)
                     saved.settingsCleared = result.settingsCleared
+                    guardDiagnostic = .init(stage: .childSettlement, role: .application)
                 }
+            guardDiagnostic = .init(stage: .childDecision, role: .application)
             guard let choice else { throw refused }
             if !choice.removeForAllAccounts {
+                guardDiagnostic = .init(stage: .childExit, role: .application)
                 guard status == PackageFailure.cancelledExitStatus else { throw refused }
+                guardDiagnostic = nil
                 saved.phase = "cancelled"; try store.write(saved, name: receiptName); throw PackageFailure.cancelled
             }
+            guardDiagnostic = .init(stage: .childExit, role: .application)
             guard status == 0 else { throw refused }
             confirmedWithoutCleanup = !choice.clearNativeSettings
+            guardDiagnostic = .init(stage: .accountFence, role: .pair)
             try fence.check()
-            let leases = try SoftwareUse.exclusiveAdmissionForRemoval()
+            guardDiagnostic = .init(stage: .exclusiveLeases, role: .pair)
+            let leases = try SoftwareUse.exclusiveAdmissionForRemovalReportingFailure { target, failure in
+                guardDiagnostic = .init(stage: .exclusiveLeases,
+                                        role: target == .application ? .application : .installedHelper,
+                                        lease: failure)
+            }
             try withExtendedLifetime(leases) {
                 for bundle in saved.bundles {
-                    try fence.check(); try SoftwareUse.requireNoActiveConsumers()
+                    guardDiagnostic = .init(stage: .accountFence, role: .pair)
+                    try fence.check()
+                    guardDiagnostic = .init(stage: .consumerScan, role: .pair)
+                    try SoftwareUse.requireNoActiveConsumersReportingFailure { guardDiagnostic?.scan = $0 }
                     // A successfully removed earlier target is no longer at its
                     // old name; its open lease remains held until both finish.
                     for lease in leases where !saved.removed.contains(where: { lease.executable.path.hasPrefix($0 + "/") }) {
+                        guardDiagnostic = .init(stage: .leaseIdentity,
+                                                role: lease.executable == SoftwareUse.Target.application.executable ? .application : .installedHelper)
                         try lease.verifyUnchanged()
                     }
+                    guardDiagnostic = .init(stage: .bundleIdentity,
+                                            role: bundle.path == application.path ? .application : .installedHelper)
                     guard try identity(URL(fileURLWithPath: bundle.path), identifier: bundle.identifier, team: team) == bundle else { throw refused }
                     // Durable intent immediately precedes the first destructive
                     // participant. Admission refusal above has no bundle effect.
+                    guardDiagnostic = nil
                     removalAdmitted = true
                     saved.phase = "removing"; try store.write(saved, name: receiptName)
                     try SoftwareRemovalTree.remove(bundle)
@@ -246,7 +296,7 @@ public enum SoftwareRemoval {
         } catch PackageFailure.cancelled { throw PackageFailure.cancelled }
         catch {
             // Keep the original guard separate from the public outcome below.
-            if let diagnostic = admissionDiagnostic(error) { fputs(diagnostic + "\n", stderr) }
+            if let diagnostic = admissionDiagnostic(error, guardDiagnostic: guardDiagnostic) { fputs(diagnostic + "\n", stderr) }
             if admitted {
                 saved.phase = interruptionPhase(confirmedWithoutCleanup: confirmedWithoutCleanup, removalAdmitted: removalAdmitted)
                 try? store.write(saved, name: receiptName)
