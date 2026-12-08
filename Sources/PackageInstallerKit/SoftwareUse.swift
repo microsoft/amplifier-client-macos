@@ -73,7 +73,7 @@ public enum SoftwareUse {
     public static func sharedAdmissionForCurrentExecutable() throws -> ExecutableLease? {
         guard let target = Target.allCases.first(where: { $0.bundle.path == Bundle.main.bundleURL.path }) else { return nil }
         try requireAdmissionContract(target)
-        guard Bundle.main.executableURL == target.executable else { throw unavailable }
+        guard Bundle.main.executableURL?.absoluteString == target.executable.absoluteString else { throw unavailable }
         return try ExecutableLease(executable: target.executable, exclusive: false, owner: 0)
     }
 
@@ -104,9 +104,14 @@ public enum SoftwareUse {
     }
 
     static func requireAdmissionContract(_ target: Target) throws {
-        guard let bundle = Bundle(url: target.bundle),
+        try validateAdmissionBundle(Bundle(url: target.bundle), executable: target.executable)
+    }
+    static func validateAdmissionBundle(_ bundle: Bundle?, executable: @autoclosure () -> URL) throws {
+        // Bundle may return a base-relative URL for the exact executable. Keep
+        // the repair owner's absolute spelling rule, without resolving aliases.
+        guard let bundle,
               bundle.object(forInfoDictionaryKey: admissionKey) as? String == admissionValue,
-              bundle.executableURL == target.executable else {
+              bundle.executableURL?.absoluteString == executable().absoluteString else {
             throw PackageFailure.refused("This installed Amplifier version does not confirm safe shared-software removal. Its software and data were kept.")
         }
     }
