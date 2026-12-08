@@ -64,6 +64,7 @@ enum Keychain {
     private let workspaces = WorkspaceWindows()
     private var localOperation = false
     private var startupWindow: WorkspaceStartupWindow?
+    private var shutdownWindow: WorkspaceShutdownWindow?
     private var quitting = false
     private var exitingForSoftwareRemoval = false
     private let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -212,6 +213,7 @@ enum Keychain {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !quitting else { shutdownWindow?.show(); return false }
         if consumeInstalledComputer(open: true) { return false }
         if !flag { openHost() }
         return false
@@ -420,7 +422,7 @@ enum Keychain {
                     journal = next
                     if isNew { deliverNotificationReply(entry) }
                 } catch { status = error.localizedDescription; rebuildMenu() }
-            } else if response.actionIdentifier != UNNotificationDismissActionIdentifier {
+            } else if !quitting, response.actionIdentifier != UNNotificationDismissActionIdentifier {
                 if let service = registry.service(address: endpoint), service.hostIdentity == hostID {
                     workspaces.open(service, chat: sessionID)
                 }
@@ -432,6 +434,7 @@ enum Keychain {
         completionHandler([.banner, .list])
     }
     private func deliverNotificationReply(_ entry: PendingReply) {
+        guard !quitting else { status = "Reply saved. Use Retry when you’re ready."; rebuildMenu(); return }
         guard notificationWaits.insert(entry.id).inserted else { return }
         Task { @MainActor in
             defer { notificationWaits.remove(entry.id); rebuildMenu() }
@@ -456,7 +459,8 @@ enum Keychain {
         }
     }
     private func send(_ entry: PendingReply) {
-        guard let state = orderedConnections.first(where: { $0.registration.address == entry.endpoint }),
+        guard !quitting,
+              let state = orderedConnections.first(where: { $0.registration.address == entry.endpoint }),
               state.connected, !state.registration.paused, state.latest?.hostIdentity == entry.hostIdentity,
               let host = state.client, !sends.contains(entry.id), !notificationWaits.contains(entry.id) else { status = "Reply saved. Connect to its host, then use Retry."; rebuildMenu(); return }
         do { try persist() } catch { status = error.localizedDescription; rebuildMenu(); return }
@@ -904,6 +908,7 @@ enum Keychain {
         else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
     }
     private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false, reset: Bool = false) {
+        guard !quitting else { shutdownWindow?.show(); return }
         guard !service.paused else { showServiceSettings(); return }
         if reset && (try? WorkspaceDestination.resetURL(for: service)) == nil { showServiceSettings(); return }
         guard let local = service.managedLocal else { workspaces.open(service, newWindow: newWindow); return }
@@ -1031,8 +1036,8 @@ enum Keychain {
         }
         return true
     }
-    private func showLocalError(_ error: Error) {
-        let alert = NSAlert(); alert.messageText = "Amplifier needs attention"
+    private func showLocalError(_ error: Error, title: String = "Amplifier needs attention") {
+        let alert = NSAlert(); alert.messageText = title
         alert.informativeText = error.localizedDescription; alert.addButton(withTitle: "OK"); alert.runModal()
     }
     @objc private func repairThisMac() {
@@ -1206,7 +1211,10 @@ enum Keychain {
         quitting = true
         Task {
             var confirmed = false
-            defer { quitting = false; sender.reply(toApplicationShouldTerminate: confirmed) }
+            defer {
+                shutdownWindow?.finish(); shutdownWindow = nil
+                quitting = false; sender.reply(toApplicationShouldTerminate: confirmed)
+            }
             do {
                 let pending = try InstalledAppHandoff.pending()
                 @MainActor
@@ -1230,10 +1238,11 @@ enum Keychain {
                     alert.informativeText = "Any work still running on this Mac will be interrupted. Your chats are kept. Other computers keep running."
                     alert.addButton(withTitle: "Keep Running"); alert.addButton(withTitle: "Quit and Stop")
                     guard alert.runModal() == .alertSecondButtonReturn else { return }
+                    let progress = WorkspaceShutdownWindow(); shutdownWindow = progress; progress.show()
                     try preserveComposerDraft()
                     for installation in running {
                         try unchanged()
-                        _ = try await Task.detached { try HostSetupRunner.service(.stop, installation: installation) }.value
+                        try progress.waitForStop { _ = try HostSetupRunner.service(.stop, installation: installation) }
                         try unchanged()
                     }
                 }
@@ -1242,7 +1251,10 @@ enum Keychain {
                 try preserveComposerDraft()
                 try unchanged()
                 confirmed = true
-            } catch { showLocalError(error) }
+            } catch {
+                shutdownWindow?.finish(); shutdownWindow = nil
+                showLocalError(error, title: "Amplifier couldn’t finish shutting down")
+            }
         }
         return .terminateLater
     }
@@ -1284,6 +1296,7 @@ enum Keychain {
     }
     @objc private func showServiceSettings() { showSettings(); settings?.showConnection() }
     @objc private func showSettings() {
+        guard !quitting else { shutdownWindow?.show(); return }
         if settings == nil {
             settings = SettingsWindow(defaults: defaults, recoveryPath: storageReady ? nil : journalURL.path,
                 artwork: { name, palette, finish in

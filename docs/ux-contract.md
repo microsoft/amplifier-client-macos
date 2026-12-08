@@ -25,6 +25,13 @@ notifications and updates belong to Amplifier. Hiding Tempo preserves those
 services. Closing a workspace leaves work running. Quit stops an explicitly
 managed local service after confirmation; remote and separately owned services
 remain running. An old saved local address does not silently gain management.
+After the person confirms **Quit and Stop**, show **Shutting down…** immediately
+in a native app-modal progress window. Keep other windows visibly dimmed and
+unavailable to pointer, keyboard and accessibility interaction while preserving
+their pages and unsent drafts. Do not offer another Stop or imply that closing
+progress can cancel an admitted stop. If shutdown cannot be confirmed, remove
+the busy presentation before showing the failure and keep Amplifier open. A
+notification reply received during quitting stays saved for explicit Retry.
 
 ## Direct choices
 
