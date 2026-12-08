@@ -52,6 +52,47 @@ final class SoftwareRemovalAdmissionTests: XCTestCase {
         for error in errors { XCTAssertNil(SoftwareRemoval.admissionDiagnostic(error)) }
     }
 
+    func testPackageResourceAncestorsKeepTheActualTemporaryDirectorySpelling() throws {
+        var alias = stat()
+        XCTAssertEqual(lstat("/tmp", &alias), 0)
+        XCTAssertEqual(alias.st_mode & S_IFMT, S_IFLNK)
+        let name = "software-removal-resource-" + UUID().uuidString
+        let root = URL(fileURLWithPath: "/tmp/" + name, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                              attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let bundle = root.appendingPathComponent("Scripts/com.example.component/Resource.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true,
+                                              attributes: [.posixPermissions: 0o700])
+
+        let canonicalRoot = "/private/tmp/" + name
+        let paths = try SoftwareRemoval.packageResourceAncestors(bundle.path)
+        XCTAssertEqual(paths, [canonicalRoot + "/Scripts/com.example.component/Resource.app",
+                               canonicalRoot + "/Scripts/com.example.component", canonicalRoot + "/Scripts",
+                               canonicalRoot, "/private/tmp", "/private"])
+        XCTAssertEqual(paths.dropFirst(4).first, "/private/tmp", "The PackageKit-depth ancestor must not become the /tmp symlink")
+        XCTAssertEqual(try SoftwareRemoval.packageResourceAncestors("/tmp"), ["/private/tmp", "/private"])
+        XCTAssertEqual(try SoftwareRemoval.packageResourceAncestors("/private/tmp"), ["/private/tmp", "/private"])
+        for path in paths {
+            var info = stat()
+            XCTAssertEqual(lstat(path, &info), 0)
+            XCTAssertEqual(info.st_mode & S_IFMT, S_IFDIR)
+        }
+    }
+
+    func testPackageResourceAncestorsRefuseAnUnresolvedPath() {
+        let missing = "/tmp/software-removal-missing-" + UUID().uuidString + "/Resource.app"
+        XCTAssertThrowsError(try SoftwareRemoval.packageResourceAncestors(missing)) { error in
+            guard let failure = error as? SoftwareRemoval.AdmissionFailure else {
+                return XCTFail("Expected the existing bounded ancestor-read refusal")
+            }
+            XCTAssertEqual(failure.stage, .ancestorRead)
+            XCTAssertEqual(failure.role, .resource)
+            XCTAssertEqual(failure.status, ENOENT)
+            XCTAssertEqual(failure.ancestor, .bundle)
+        }
+    }
+
     private struct Subject {
         let root, executable, journal: URL
         let executableBytes, journalBytes: Data
