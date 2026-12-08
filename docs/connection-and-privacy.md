@@ -35,11 +35,30 @@ Disconnect pauses the saved connection across restarts; Resume reconnects.
 Forget removes the local host credential after confirmation and keeps saved
 messages/preferences. Host revocation is separate: choose Manage connected devices.
 
-To uninstall, disable Open Amplifier at login, revoke host access if desired,
-Forget the local credential, quit Amplifier and remove Amplifier.app. Preferences
-and saved messages remain in `~/Library/Application Support/Amplifier for Mac` and
-the `com.microsoft.amplifier.macos` defaults domain. The application does not
-remove host or CLI data. Full local-data removal is not currently an in-app action.
+To remove this account’s local host, choose **File → Remove This Account’s Host…**,
+or select the managed local computer in **Settings → Computers** and choose
+**Remove this account’s host…**. Review the listed paths before confirming
+**Remove host**. Local data stays by default. If offered, **Also delete the listed
+local app database and session settings** requires a separate confirmation.
+The shared Mac app, its Installer and other computers remain in place.
+
+To remove the shared Mac app and Installer, choose **File → Remove Amplifier from
+This Mac… → Open Uninstaller**, or download the matching
+[Amplifier Uninstaller (.pkg)](https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.20/Amplifier-Uninstaller.pkg).
+The menu action closes Amplifier without stopping host work. Apple Installer asks
+for administrator approval, then you confirm **Remove for All Accounts**.
+This removes the shared app and Installer for every account; it keeps host
+services, chats, local data, shared certificate trust and other accounts’ settings.
+Remove this account’s host separately if you also want that installation removed.
+
+**Also clear my native app settings and browser sign-ins** starts unchecked.
+If available, it asks for a second confirmation before removing this account’s
+saved native connections and credentials, preferences, login startup and named
+embedded-browser profiles. Accepted native reply records may also be cleared.
+Pending or unconfirmed native messages, drafts, unfinished operations or unreadable
+native state prevent this option. Host chats, workspaces, downloads, other browsers,
+remote access grants and other accounts remain; revoke remote access separately
+through **Manage connected devices…** if desired.
 
 
 ## Multiple services (development successor)
