@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 import zipfile
 from contextlib import contextmanager
@@ -346,6 +347,35 @@ class SourceBindingTests(unittest.TestCase):
         for path in ('candidate.json', 'composition', 'inputs/materialization.json', 'inputs/wheel-receipts.json', 'inputs/uv.lock'):
             self.assertIn('${{ runner.temp }}/signed-host/' + path, workflow)
         self.assertLess(workflow.index(' notarize '), workflow.index(' receipt '))
+
+    def test_workflow_forwards_original_runtime_configuration_when_present(self):
+        workflow = (Path(__file__).parents[1] / '.github/workflows/signed-host-candidate.yml').read_text()
+        step = workflow.split('      - name: Build native payload with Developer ID before canonical inventory and seal\n', 1)[1]
+        script = textwrap.dedent(step.split('      - name:', 1)[0].split('        run: |\n', 1)[1])
+        workspace = self.root / 'workspace with spaces'
+        frozen = workspace / 'original-inputs/frozen'; frozen.mkdir(parents=True)
+        configuration = frozen / 'runtime-configuration.json'
+        capture = self.root / 'arguments'
+        stub = 'uv() { :; }\npython() { printf "%s\\0" "$@" > "$CAPTURE"; }\n'
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                if configured:
+                    configuration.write_text('{"profiles":["work","anchors"]}\n')
+                subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', stub + script],
+                    cwd=workspace, check=True, capture_output=True, text=True,
+                    env={'GITHUB_WORKSPACE': str(workspace), 'RUNNER_TEMP': str(self.root / 'runner temp'),
+                         'APPLICATION_RUN': '12', 'APPLICATION_SOURCE': self.APPLICATION,
+                         'AMPLIFIER_SIGNING_IDENTITY': 'Developer ID Application: Synthetic Fixture',
+                         'CAPTURE': str(capture)})
+                args = capture.read_bytes().decode().rstrip('\0').split('\0')
+                self.assertEqual(args[:2], ['-B', 'canonical-unified/scripts/build_consumer_candidate.py'])
+                self.assertEqual(args[args.index('--source') + 1], self.APPLICATION)
+                self.assertEqual(args[args.index('--application-checkout') + 1], str(workspace / 'application-unified'))
+                self.assertEqual(args[args.index('--runtime-lock') + 1], str(frozen / 'runtime-seed.lock'))
+                self.assertEqual(args.count('--configuration'), int(configured))
+                if configured:
+                    self.assertEqual(args[args.index('--configuration') + 1], str(configuration))
+                    self.assertEqual(configuration.read_text(), '{"profiles":["work","anchors"]}\n')
 
 
 if __name__ == '__main__':

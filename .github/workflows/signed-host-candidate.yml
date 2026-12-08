@@ -119,7 +119,11 @@ jobs:
           if [ -n "$APPLICATION_RUN" ]; then
             application_args=(--application-checkout "$GITHUB_WORKSPACE/application-unified")
           fi
-          python -B canonical-unified/scripts/build_consumer_candidate.py --source "$APPLICATION_SOURCE" "${application_args[@]}" --distributions "$GITHUB_WORKSPACE/original-inputs/distributions" --host-resolution "$GITHUB_WORKSPACE/original-inputs/host-resolution" --frozen-sources "$GITHUB_WORKSPACE/original-inputs/frozen/frozen-sources.json" --runtime-lock "$GITHUB_WORKSPACE/original-inputs/frozen/runtime-seed.lock" --output "$RUNNER_TEMP/signed-host" --mac-signing-identity "$AMPLIFIER_SIGNING_IDENTITY"
+          configuration_args=()
+          if [[ -f "$GITHUB_WORKSPACE/original-inputs/frozen/runtime-configuration.json" ]]; then
+            configuration_args=(--configuration "$GITHUB_WORKSPACE/original-inputs/frozen/runtime-configuration.json")
+          fi
+          python -B canonical-unified/scripts/build_consumer_candidate.py --source "$APPLICATION_SOURCE" "${application_args[@]}" "${configuration_args[@]}" --distributions "$GITHUB_WORKSPACE/original-inputs/distributions" --host-resolution "$GITHUB_WORKSPACE/original-inputs/host-resolution" --frozen-sources "$GITHUB_WORKSPACE/original-inputs/frozen/frozen-sources.json" --runtime-lock "$GITHUB_WORKSPACE/original-inputs/frozen/runtime-seed.lock" --output "$RUNNER_TEMP/signed-host" --mac-signing-identity "$AMPLIFIER_SIGNING_IDENTITY"
       - name: Qualify actual signed Work worker with external networking denied
         run: |
           payload="$RUNNER_TEMP/signed-host/host"
