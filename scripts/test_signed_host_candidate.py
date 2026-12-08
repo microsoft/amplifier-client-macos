@@ -390,6 +390,11 @@ class SourceBindingTests(unittest.TestCase):
         output = runner / 'signed-host'
         payload = output / 'host'; payload.mkdir(parents=True)
         bundle = payload / 'bundle.json'; bundle.write_text('{"python":"python/bin/python3"}\n')
+        archive = output / 'archive' / f'amplifier-unified-1.2.3-{self.TARGET}.zip'
+        archive.parent.mkdir(); archive.write_bytes(b'original signed archive')
+        archive_digest = producer.sha256(archive)
+        (output / 'candidate.json').write_text(json.dumps({
+            'version': '1.2.3', 'target': self.TARGET, 'sha256': archive_digest}))
         configuration = output / 'runtime-configuration.json'
         declared = b'{"profiles":["work","anchors"]}\n'
         original_digest = hashlib.sha256(declared).hexdigest()
@@ -412,6 +417,11 @@ class SourceBindingTests(unittest.TestCase):
                     str(workspace / 'canonical-unified/tests/fixtures/consumer_first_chat.py')])
                 self.assertEqual(args[args.index('--payload') + 1], str(payload))
                 self.assertEqual(args[args.index('--manifest-sha256') + 1], hashlib.sha256(bundle.read_bytes()).hexdigest())
+                self.assertEqual(args[args.index('--archive') + 1], str(archive))
+                self.assertEqual(args[args.index('--archive-sha256') + 1], archive_digest)
+                self.assertEqual(args[args.index('--output') + 1], str(output / 'first-chat'))
+                self.assertNotIn('--qualified-home', args)
+                self.assertEqual(producer.sha256(archive), archive_digest)
                 configured = file_present or digest_present
                 self.assertEqual(args.count('--configuration'), int(configured))
                 self.assertEqual(args.count('--configuration-sha256'), int(configured))
