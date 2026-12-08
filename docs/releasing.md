@@ -2,7 +2,7 @@
 
 Public native source and signed native release assets live in
 `microsoft/amplifier-client-macos`. The current complete download is
-[Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.45/Amplifier-Installer.pkg),
+[Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.5/Amplifier-Installer.pkg),
 published with Unified. It delivers `Amplifier.app` (bundle ID
 `com.microsoft.amplifier.macos`) and its matching installed Installer helper
 together, with Unified's online setup entry.
