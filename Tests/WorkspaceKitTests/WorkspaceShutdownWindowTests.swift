@@ -55,6 +55,9 @@ import XCTest
         let (workspace, draft) = backgroundWindow(title: "Workspace")
         let (settings, settingsContent) = backgroundWindow(title: "Settings")
         defer { workspace.close(); settings.close() }
+        workspace.setAccessibilityEnabled(true); settings.setAccessibilityEnabled(true)
+        XCTAssertTrue(workspace.isAccessibilityEnabled())
+        XCTAssertTrue(settings.isAccessibilityEnabled())
         settingsContent.alphaValue = 0.8
         let progress = WorkspaceShutdownWindow(); defer { progress.finish() }
         progress.show()
