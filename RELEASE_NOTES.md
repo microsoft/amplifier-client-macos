@@ -1,3 +1,15 @@
+# Amplifier for Mac 0.1.21
+
+After you confirm **Quit and Stop**, Amplifier shows **Shutting down…** with a
+progress indicator. The app content is dimmed and unavailable while shutdown is
+in progress. If stopping fails, the app becomes usable again and explains the
+failure.
+
+Use the matching Amplifier Installer package to update the app and its helper
+together. Unified 0.142.5 also prevents historical background-command outcomes
+from blocking an app update after their owners have settled. Their original
+outcomes remain in diagnostics; saved chats and queued input are preserved.
+
 # Amplifier for Mac 0.1.20
 
 Open Reset from the local computer’s settings to start fresh with settings,
