@@ -1,5 +1,23 @@
 # Mac contract assessment and work derived from gaps
 
+## Confirmed shutdown feedback candidate (2026-12-08)
+
+MP1 and shared CX6 require visible current-operation feedback. Confirmed **Quit
+and Stop** previously awaited the installed service owner with no progress and
+apparently usable workspace windows. The app now presents **Shutting down…**
+through standard AppKit app-modal handling, dims existing contents and exposes
+their disabled state to accessibility. Pages and drafts stay in place. Existing
+identity/handoff rechecks, stop authority and unknown-result handling remain;
+incoming notification replies are journaled without sending, and failure clears
+progress before its error alert instead of claiming a successful shutdown.
+
+Focused native cases cover delayed completion, multiple installed stops sharing
+one window, background keyboard exclusion, workspace/Settings dimming and
+accessibility state, and restoration after an unconfirmed stop. They require the
+existing macOS checks workflow; Linux source inspection does not establish AppKit
+interaction. Native execution, signed delivery and actual installed shutdown
+remain separate results. No host protocol or common promise is changed.
+
 ## Recovery and fresh computer-choice candidate (2026-12-04)
 
 LC7 requires distinct Repair, Reset and removal choices. Reset navigation is

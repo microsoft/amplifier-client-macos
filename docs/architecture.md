@@ -93,6 +93,16 @@ a running managed service rather than claiming it is idle. Unknown outcomes are
 observed without automatic action replay. Workspace JavaScript gets no service
 bridge. Canonical setup owns new-install sign-in defaults; the app does not infer
 a preference from the observation's `requested` field or change existing ones.
+After **Quit and Stop**, `WorkspaceShutdownWindow` shows **Shutting down…**
+while the existing installed owner stops each confirmed local installation.
+Its standard AppKit app-modal loop keeps keyboard and pointer input out of other
+windows; their existing contents are dimmed and marked disabled for accessibility,
+without replacing pages, first responders or drafts. The same window covers every
+stop and cannot cancel or repeat one. Existing `quitting` admission keeps Dock
+reopen/navigation out and saves incoming notification replies in the existing
+journal without sending them. Failure restores presentation before the error
+alert and leaves the app open; only the installed owner's confirmed result allows
+quit. Remote-only quit and the managed identity/handoff rechecks are unchanged.
 For an exact pending per-user removal, Quit uses the existing external
 `remove-observe` transport instead of requiring the deleted launcher. Only the
 canonical owner's fresh confirmed removal leaves that installation out of the
