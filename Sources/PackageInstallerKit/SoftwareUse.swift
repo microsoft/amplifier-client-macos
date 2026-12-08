@@ -28,6 +28,45 @@ public enum SoftwareUse {
         .refused("Amplifier or its Installer is still in use. Close it in the account using it, then review removal again. No other account’s work was stopped.")
     }
 
+    /// A closed projection of the result already read by the admission guard.
+    /// No process identity, arguments or arbitrary error text cross this boundary.
+    struct ScanFailure {
+        enum Outcome: String { case busy, unavailable }
+        let outcome: Outcome
+        let diagnostic: String
+
+        init(outcome: Outcome, status: Int32, refusal: amplifier_software_scan_refusal) {
+            self.outcome = outcome
+            let origin = refusal.origin, finalRead = refusal.final_read
+            let supplemental = refusal.supplemental, platform = refusal.platform
+            diagnostic = [
+                "status=\(String(cString: amplifier_software_errno_name(status)))",
+                "outcome=\(outcome.rawValue)",
+                "origin=\(String(cString: amplifier_software_site_name(origin.site)))/\(String(cString: amplifier_software_errno_name(origin.error)))",
+                "path-recheck=\(String(cString: amplifier_software_recheck_name(origin.path_recheck)))/\(String(cString: amplifier_software_errno_name(origin.path_recheck_error)))",
+                "final-identity=\(String(cString: amplifier_software_recheck_name(refusal.final_identity)))",
+                "final-read=\(String(cString: amplifier_software_site_name(finalRead.site)))/\(String(cString: amplifier_software_errno_name(finalRead.error)))",
+                "final-path-recheck=\(String(cString: amplifier_software_recheck_name(finalRead.path_recheck)))/\(String(cString: amplifier_software_errno_name(finalRead.path_recheck_error)))",
+                "supplemental=\(String(cString: amplifier_software_site_name(supplemental.site)))/\(String(cString: amplifier_software_errno_name(supplemental.error)))",
+                "platform-phase=\(String(cString: amplifier_software_platform_phase_name(platform.phase)))",
+                "platform=\(String(cString: amplifier_software_predicate_name(platform.observed, platform.platform_binary)))",
+                "signed=\(String(cString: amplifier_software_predicate_name(platform.observed, platform.signed_code)))",
+                "valid=\(String(cString: amplifier_software_predicate_name(platform.observed, platform.valid)))",
+                "debugged=\(String(cString: amplifier_software_predicate_name(platform.observed, platform.debugged)))"
+            ].joined(separator: " ")
+        }
+    }
+
+    struct LeaseFailure {
+        enum Stage: String, CaseIterable {
+            case admissionContract, path, open, metadata, kernelPath, kernelPathIdentity, lock, namedIdentity
+        }
+        enum Outcome: String { case busy, unavailable }
+        let stage: Stage
+        let outcome: Outcome
+        var diagnostic: String { "lease-check=\(stage.rawValue) lease-outcome=\(outcome.rawValue)" }
+    }
+
     /// Called at normal app/helper entry and retained until that process exits.
     /// The signed package's extracted remover and development copies are not
     /// consumers of the two installed bundles and acquire no installed lease.
@@ -43,11 +82,23 @@ public enum SoftwareUse {
     /// Keep returned leases through every deletion boundary, rechecking identity
     /// and live consumers before deleting. Old unmarked software is refused.
     public static func exclusiveAdmissionForRemoval(targets: Set<Target> = Set(Target.allCases)) throws -> [ExecutableLease] {
+        try exclusiveAdmissionForRemoval(targets: targets, observeFailure: nil)
+    }
+    static func exclusiveAdmissionForRemovalReportingFailure(_ observeFailure: @escaping (Target, LeaseFailure) -> Void) throws -> [ExecutableLease] {
+        try exclusiveAdmissionForRemoval(targets: Set(Target.allCases), observeFailure: observeFailure)
+    }
+    static func exclusiveAdmissionForRemoval(targets: Set<Target>,
+                                             observeFailure: ((Target, LeaseFailure) -> Void)?) throws -> [ExecutableLease] {
         guard geteuid() == 0, !targets.isEmpty else { throw unavailable }
         var leases: [ExecutableLease] = []
         for target in Target.allCases where targets.contains(target) {
-            try requireAdmissionContract(target)
-            leases.append(try ExecutableLease(executable: target.executable, exclusive: true, owner: 0))
+            do { try requireAdmissionContract(target) }
+            catch {
+                observeFailure?(target, LeaseFailure(stage: .admissionContract, outcome: .unavailable))
+                throw error
+            }
+            leases.append(try ExecutableLease(executable: target.executable, exclusive: true, owner: 0,
+                                              observeFailure: { observeFailure?(target, $0) }))
         }
         return leases
     }
@@ -64,15 +115,30 @@ public enum SoftwareUse {
         try requireNoActiveConsumers { result in amplifier_shared_software_use(&result) }
     }
     static func requireNoActiveConsumers(inspect: (inout amplifier_software_use) -> Int32) throws {
+        try requireNoActiveConsumers(inspect: inspect, observeFailure: nil)
+    }
+    static func requireNoActiveConsumersReportingFailure(_ observeFailure: @escaping (ScanFailure) -> Void) throws {
+        try requireNoActiveConsumers(inspect: { result in amplifier_shared_software_use(&result) },
+                                     observeFailure: observeFailure)
+    }
+    static func requireNoActiveConsumers(inspect: (inout amplifier_software_use) -> Int32,
+                                        observeFailure: ((ScanFailure) -> Void)?) throws {
         var result = amplifier_software_use()
         let status = inspect(&result)
         if status == 0 {
             guard result.pid == 0, result.use == 0, result.uid == 0,
-                  result.start_seconds == 0, result.start_microseconds == 0 else { throw unavailable }
+                  result.start_seconds == 0, result.start_microseconds == 0 else {
+                observeFailure?(ScanFailure(outcome: .unavailable, status: status, refusal: result.refusal))
+                throw unavailable
+            }
             return
         }
         if status == EBUSY, result.pid > 0, (1...3).contains(result.use),
-           result.start_seconds > 0, result.start_microseconds < 1_000_000 { throw busy }
+           result.start_seconds > 0, result.start_microseconds < 1_000_000 {
+            observeFailure?(ScanFailure(outcome: .busy, status: status, refusal: result.refusal))
+            throw busy
+        }
+        observeFailure?(ScanFailure(outcome: .unavailable, status: status, refusal: result.refusal))
         throw unavailable
     }
 }
@@ -87,35 +153,56 @@ public final class ExecutableLease {
     private let inode: ino_t
     private let owner: uid_t
 
-    init(executable: URL, exclusive: Bool, owner: uid_t) throws {
+    init(executable: URL, exclusive: Bool, owner: uid_t,
+         observeFailure: ((SoftwareUse.LeaseFailure) -> Void)? = nil) throws {
         guard executable.isFileURL, executable.path.hasPrefix("/"),
               executable.standardizedFileURL.path == executable.path,
-              executable.resolvingSymlinksInPath().path == executable.path else { throw SoftwareUse.unavailable }
+              executable.resolvingSymlinksInPath().path == executable.path else {
+            observeFailure?(SoftwareUse.LeaseFailure(stage: .path, outcome: .unavailable))
+            throw SoftwareUse.unavailable
+        }
         let fd = open(executable.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw SoftwareUse.unavailable }
+        guard fd >= 0 else {
+            observeFailure?(SoftwareUse.LeaseFailure(stage: .open, outcome: .unavailable))
+            throw SoftwareUse.unavailable
+        }
         var keep = false
         defer { if !keep { close(fd) } }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == owner, info.st_nlink == 1, info.st_mode & 0o022 == 0 else { throw SoftwareUse.unavailable }
+              info.st_uid == owner, info.st_nlink == 1, info.st_mode & 0o022 == 0 else {
+            observeFailure?(SoftwareUse.LeaseFailure(stage: .metadata, outcome: .unavailable))
+            throw SoftwareUse.unavailable
+        }
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard path.withUnsafeMutableBytes({ fcntl(fd, F_GETPATH, $0.baseAddress!) }) == 0,
-              path.contains(0) else { throw SoftwareUse.unavailable }
+              path.contains(0) else {
+            observeFailure?(SoftwareUse.LeaseFailure(stage: .kernelPath, outcome: .unavailable))
+            throw SoftwareUse.unavailable
+        }
         let observed = String(cString: path)
         // Resolve only the kernel's spelling, never a caller's alias. Exact
         // named/opened inode, owner, mode and link checks still bind the lease.
         guard observed.hasPrefix("/"),
               URL(fileURLWithPath: observed).resolvingSymlinksInPath().path == executable.path else {
+            observeFailure?(SoftwareUse.LeaseFailure(stage: .kernelPathIdentity, outcome: .unavailable))
             throw SoftwareUse.unavailable
         }
         guard flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
-            if errno == EWOULDBLOCK || errno == EAGAIN { throw SoftwareUse.busy }
+            if errno == EWOULDBLOCK || errno == EAGAIN {
+                observeFailure?(SoftwareUse.LeaseFailure(stage: .lock, outcome: .busy))
+                throw SoftwareUse.busy
+            }
+            observeFailure?(SoftwareUse.LeaseFailure(stage: .lock, outcome: .unavailable))
             throw SoftwareUse.unavailable
         }
         var named = stat()
         guard lstat(executable.path, &named) == 0, named.st_dev == info.st_dev, named.st_ino == info.st_ino,
               named.st_uid == owner, named.st_nlink == 1, named.st_mode & S_IFMT == S_IFREG,
-              named.st_mode & 0o022 == 0 else { throw SoftwareUse.unavailable }
+              named.st_mode & 0o022 == 0 else {
+            observeFailure?(SoftwareUse.LeaseFailure(stage: .namedIdentity, outcome: .unavailable))
+            throw SoftwareUse.unavailable
+        }
         self.executable = executable; descriptor = fd; device = info.st_dev; inode = info.st_ino; self.owner = owner
         keep = true
     }

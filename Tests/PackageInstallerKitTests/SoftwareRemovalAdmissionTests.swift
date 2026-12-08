@@ -3,6 +3,7 @@ import Foundation
 import Darwin
 import XCTest
 import ClientCore
+import HostProcess
 @testable import PackageInstallerKit
 
 /// Exercises protocol completion and the real executable lease on owned files.
@@ -50,6 +51,99 @@ final class SoftwareRemovalAdmissionTests: XCTestCase {
             PackageFailure.refused(privateText), PackageFailure.cancelled, SoftwareRemoval.refused
         ]
         for error in errors { XCTAssertNil(SoftwareRemoval.admissionDiagnostic(error)) }
+    }
+
+    func testGuardDiagnosticKeepsEveryStageAndRoleClosedWithoutErrorDetails() {
+        typealias Diagnostic = SoftwareRemoval.GuardDiagnostic
+        XCTAssertEqual(Set(Diagnostic.Stage.allCases.map(\.rawValue)),
+                       ["childExchange", "childSettlement", "childDecision", "childExit", "accountFence",
+                        "exclusiveLeases", "consumerScan", "leaseIdentity", "bundleIdentity"])
+        let privateText = "/Users/example/private\nPID=731947 token=secret"
+        let errors: [Error] = [NSError(domain: privateText, code: Int.max,
+                                      userInfo: [NSLocalizedDescriptionKey: privateText]),
+                               PackageFailure.refused(privateText)]
+        for stage in Diagnostic.Stage.allCases {
+            for role in Diagnostic.Role.allCases {
+                let diagnostic = Diagnostic(stage: stage, role: role)
+                let expected = "AmplifierRemovalAdmission stage=\(stage.rawValue) role=\(role.rawValue) status=refused"
+                XCTAssertEqual(diagnostic.diagnostic, expected)
+                XCTAssertLessThan(expected.utf8.count, 128)
+                for error in errors {
+                    XCTAssertEqual(SoftwareRemoval.admissionDiagnostic(error, guardDiagnostic: diagnostic), expected)
+                    XCTAssertEqual(error.localizedDescription, privateText)
+                }
+            }
+        }
+    }
+
+    func testOnlyCurrentConsumerScanStageIncludesScanFacts() {
+        typealias Diagnostic = SoftwareRemoval.GuardDiagnostic
+        var refusal = amplifier_software_scan_refusal()
+        refusal.origin.site = Int32(AMPLIFIER_SCAN_CONSUMER.rawValue)
+        refusal.origin.error = EBUSY
+        let scan = SoftwareUse.ScanFailure(outcome: .busy, status: EBUSY, refusal: refusal)
+        var diagnostic = Diagnostic(stage: .consumerScan, role: .pair)
+        diagnostic.scan = scan
+        XCTAssertEqual(diagnostic.diagnostic,
+                       "AmplifierRemovalAdmission stage=consumerScan role=pair " + scan.diagnostic)
+        for stage in Diagnostic.Stage.allCases where stage != .consumerScan {
+            var later = Diagnostic(stage: stage, role: .application)
+            XCTAssertNil(later.scan, "Replacing the guard must start without facts from an earlier scan")
+            later.scan = scan // Even an incorrectly retained snapshot cannot describe another guard.
+            XCTAssertEqual(later.diagnostic,
+                           "AmplifierRemovalAdmission stage=\(stage.rawValue) role=application status=refused")
+            XCTAssertFalse(later.diagnostic.contains("outcome="))
+        }
+    }
+
+    func testOnlyExclusiveLeaseStageIncludesTheClosedTargetAndLeaseFailure() {
+        typealias Diagnostic = SoftwareRemoval.GuardDiagnostic
+        typealias Failure = SoftwareUse.LeaseFailure
+        XCTAssertEqual(Set(Failure.Stage.allCases.map(\.rawValue)),
+                       ["admissionContract", "path", "open", "metadata", "kernelPath",
+                        "kernelPathIdentity", "lock", "namedIdentity"])
+        for stage in Failure.Stage.allCases {
+            for outcome in [Failure.Outcome.busy, .unavailable] {
+                let failure = Failure(stage: stage, outcome: outcome)
+                let detail = "lease-check=\(stage.rawValue) lease-outcome=\(outcome.rawValue)"
+                XCTAssertEqual(failure.diagnostic, detail)
+                for role in [Diagnostic.Role.application, .installedHelper] {
+                    var diagnostic = Diagnostic(stage: .exclusiveLeases, role: role)
+                    diagnostic.lease = failure
+                    XCTAssertEqual(diagnostic.diagnostic,
+                                   "AmplifierRemovalAdmission stage=exclusiveLeases role=\(role.rawValue) status=refused " + detail)
+                    XCTAssertLessThan(diagnostic.diagnostic.utf8.count, 192)
+                    XCTAssertNil(diagnostic.diagnostic.rangeOfCharacter(from: .decimalDigits))
+                }
+            }
+        }
+        let stale = Failure(stage: .lock, outcome: .busy)
+        for stage in Diagnostic.Stage.allCases where stage != .exclusiveLeases {
+            var diagnostic = Diagnostic(stage: stage, role: .pair)
+            XCTAssertNil(diagnostic.lease)
+            diagnostic.lease = stale
+            XCTAssertEqual(diagnostic.diagnostic,
+                           "AmplifierRemovalAdmission stage=\(stage.rawValue) role=pair status=refused")
+            XCTAssertFalse(diagnostic.diagnostic.contains("lease-"))
+        }
+        var currentScan = Diagnostic(stage: .consumerScan, role: .pair)
+        currentScan.scan = SoftwareUse.ScanFailure(outcome: .unavailable, status: EIO,
+                                                   refusal: amplifier_software_scan_refusal())
+        let scanOnly = currentScan.diagnostic
+        currentScan.lease = stale
+        XCTAssertEqual(currentScan.diagnostic, scanOnly, "An earlier lease must not contaminate the current scan")
+    }
+
+    func testExistingAdmissionFailureTakesPrecedenceAndNilGuardKeepsOldProjection() {
+        let original = SoftwareRemoval.AdmissionFailure(stage: .validity, role: .installedHelper, status: -67050)
+        let guardDiagnostic = SoftwareRemoval.GuardDiagnostic(stage: .bundleIdentity, role: .installedHelper)
+        XCTAssertEqual(SoftwareRemoval.admissionDiagnostic(original, guardDiagnostic: guardDiagnostic),
+                       SoftwareRemoval.admissionDiagnostic(original))
+        XCTAssertEqual(SoftwareRemoval.admissionDiagnostic(original, guardDiagnostic: nil),
+                       SoftwareRemoval.admissionDiagnostic(original))
+        for error in [PackageFailure.refused("private details must not become diagnostics"), .cancelled] {
+            XCTAssertNil(SoftwareRemoval.admissionDiagnostic(error, guardDiagnostic: nil))
+        }
     }
 
     func testPackageResourceAncestorsKeepTheActualTemporaryDirectorySpelling() throws {
