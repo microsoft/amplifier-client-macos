@@ -129,12 +129,14 @@ jobs:
           payload="$RUNNER_TEMP/signed-host/host"
           private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
           manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          archive="$(python -c 'import json,os; from pathlib import Path; p=Path(os.environ["RUNNER_TEMP"])/"signed-host"; c=json.loads((p/"candidate.json").read_bytes()); print(p/"archive"/("amplifier-unified-"+c["version"]+"-"+c["target"]+".zip"))')"
+          archive_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"signed-host","candidate.json")))["sha256"])')"
           configuration=()
           configuration_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"signed-host","producer-inputs.json"))).get("configurationSha256") or "")')"
           if [[ -n "$configuration_sha" || -f "$RUNNER_TEMP/signed-host/runtime-configuration.json" ]]; then
             configuration=(--configuration "$RUNNER_TEMP/signed-host/runtime-configuration.json" --configuration-sha256 "$configuration_sha")
           fi
-          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/signed-host/first-chat" "${configuration[@]}"
+          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/canonical-unified/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --archive "$archive" --archive-sha256 "$archive_sha" --output "$RUNNER_TEMP/signed-host/first-chat" "${configuration[@]}"
       - name: Submit the unchanged canonical host ZIP to the existing notary owner
         run: python scripts/signed-host-candidate.py notarize --checkout canonical-unified --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --target "$TARGET" --native-output "$RUNNER_TEMP/signed-host"
       - name: Verify final signed composition and record the original application handoff
