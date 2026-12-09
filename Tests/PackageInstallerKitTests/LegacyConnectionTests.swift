@@ -62,6 +62,7 @@ final class LegacyConnectionTests: XCTestCase {
     private func report(_ result: HostSetupResult, trusted: Bool = false) throws -> UserInstallReport {
         try OnlineBootstrap.connectionReport(result,
             account: IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person"),
+            existingConnectionTrust: { _, _, _ in false },
             existingBrowserTrust: { ca, leaf, hostname in
                 XCTAssertFalse(ca.isEmpty); XCTAssertFalse(leaf.isEmpty); XCTAssertEqual(hostname, "localhost")
                 return trusted
@@ -254,6 +255,114 @@ final class LegacyConnectionTests: XCTestCase {
         XCTAssertNil(value.trust); XCTAssertNotNil(value.launcher)
         XCTAssertEqual(value.installation?.origin, "https://localhost:8941")
         XCTAssertEqual(value.installation?.launcher.path, value.launcher)
+    }
+    func testPackageRetainedResultReusesExactSystemConnectionWithoutBrowserRuleOrImport() throws {
+        let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+        for kind in ["consumer", "script"] {
+            let result = try installed(kind: kind), home = try XCTUnwrap(result.homeDirectory)
+            let ca = try Data(contentsOf: home.appendingPathComponent("config/tls/ca.crt"))
+            let leaf = try Data(contentsOf: home.appendingPathComponent("config/tls/leaf.crt"))
+            var checks = 0
+            let value = try OnlineBootstrap.connectionReport(result, account: account,
+                existingConnectionTrust: { observedCA, observedLeaf, hostname in
+                    checks += 1
+                    XCTAssertEqual(observedCA, ca); XCTAssertEqual(observedLeaf, leaf)
+                    XCTAssertEqual(hostname, "localhost")
+                    return true
+                }, existingBrowserTrust: { _, _, _ in
+                    XCTFail("A retained trusted connection must not require a broader browser rule")
+                    return false
+                })
+            XCTAssertEqual(checks, 1); XCTAssertTrue(value.ok); XCTAssertTrue(value.ready)
+            XCTAssertFalse(value.stopped); XCTAssertTrue(value.canOpen); XCTAssertNil(value.trust)
+            XCTAssertEqual(value.setupKind, kind); XCTAssertEqual(value.setupOperation, result.operation)
+            XCTAssertEqual(value.installation?.root, result.root)
+            XCTAssertEqual(value.installation?.home, result.home)
+            XCTAssertEqual(value.installation?.origin, result.network?.origin)
+            XCTAssertEqual(value.launcher, result.launcher)
+            let decoded = try JSONDecoder().decode(UserInstallReport.self, from: JSONEncoder().encode(value))
+            try decoded.validate(for: account)
+            XCTAssertNil(decoded.trust, "The package parent receives its ordinary report without a trust request")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: try identity(result).path))
+        }
+    }
+    func testPackageRetainedTrustFailureKeepsExistingRecoveryAndDoesNotHideErrors() throws {
+        let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+        for kind in ["consumer", "script"] {
+            let result = try installed(kind: kind)
+            var checks: [String] = []
+            let value = try OnlineBootstrap.connectionReport(result, account: account,
+                existingConnectionTrust: { _, _, _ in checks.append("effective"); return false },
+                existingBrowserTrust: { _, _, _ in checks.append("browser"); return false })
+            XCTAssertEqual(checks, ["effective", "browser"])
+            XCTAssertTrue(value.ok); XCTAssertFalse(value.ready); XCTAssertFalse(value.canOpen)
+            XCTAssertNil(value.trust); XCTAssertEqual(value.message, HostSetupError.existingBrowserSetup.localizedDescription)
+            XCTAssertThrowsError(try OnlineBootstrap.connectionReport(result, account: account,
+                existingConnectionTrust: { _, _, _ in throw OnlineBootstrap.repairUnavailable },
+                existingBrowserTrust: { _, _, _ in XCTFail("An effective-trust error must remain a refusal"); return true }))
+        }
+    }
+    func testPackageFreshResultNeverUsesRetainedConnectionTrust() throws {
+        let result = try installed(kind: "fresh")
+        try validIdentity.write(to: identity(result))
+        let value = try OnlineBootstrap.connectionReport(result,
+            account: IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person"),
+            existingConnectionTrust: { _, _, _ in XCTFail("Fresh setup must retain its browser-wide trust boundary"); return true },
+            existingBrowserTrust: { _, _, _ in false })
+        XCTAssertTrue(value.ready); XCTAssertNotNil(value.trust)
+        XCTAssertEqual(value.setupKind, "fresh"); XCTAssertTrue(value.canOfferComputerSetup)
+    }
+    func testPackageRetainedResultRejectsMismatchedFingerprintOrMissingOperationBeforeTrust() throws {
+        let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+        for kind in ["consumer", "script"] {
+            let mismatch = try installed(kind: kind, fingerprint: Array(repeating: "00", count: 32).joined(separator: ":"))
+            XCTAssertThrowsError(try OnlineBootstrap.connectionReport(mismatch, account: account,
+                existingConnectionTrust: { _, _, _ in XCTFail("Mismatched CA binding must be refused first"); return true },
+                existingBrowserTrust: { _, _, _ in XCTFail("Mismatched CA binding must not reach browser trust"); return true }))
+            let result = try installed(kind: kind), root = URL(fileURLWithPath: try XCTUnwrap(result.root))
+            let missing = try HostSetupResult(data: JSONSerialization.data(withJSONObject: [
+                "schemaVersion": 1, "ok": true, "status": "ready", "kind": kind, "root": root.path,
+                "home": result.home!, "launcher": result.launcher!,
+                "service": ["requested": true, "registered": true, "ready": true],
+                "network": ["origin": result.network!.origin, "caFingerprint": result.network!.caFingerprint!,
+                            "caCertificate": result.network!.caCertificate!]
+            ]), destination: root)
+            XCTAssertThrowsError(try OnlineBootstrap.connectionReport(missing, account: account,
+                existingConnectionTrust: { _, _, _ in XCTFail("Retained reuse needs a completed original operation"); return true },
+                existingBrowserTrust: { _, _, _ in XCTFail("Missing operation is not fresh setup"); return true }))
+        }
+    }
+    func testPackageRetainedConnectionDoesNotBypassPrivateCertificateReads() throws {
+        let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+        for name in ["ca", "leaf"] {
+            for unsafe in ["symlink", "writable"] {
+                let result = try installed(), tls = try XCTUnwrap(result.homeDirectory).appendingPathComponent("config/tls")
+                let path = tls.appendingPathComponent(name + ".crt")
+                if unsafe == "symlink" {
+                    let other = tls.appendingPathComponent("other.crt")
+                    try FileManager.default.moveItem(at: path, to: other)
+                    try FileManager.default.createSymbolicLink(at: path, withDestinationURL: other)
+                } else {
+                    try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: path.path)
+                }
+                XCTAssertThrowsError(try OnlineBootstrap.connectionReport(result, account: account,
+                    existingConnectionTrust: { _, _, _ in XCTFail("Unsafe private certificate must be refused first"); return true },
+                    existingBrowserTrust: { _, _, _ in XCTFail("Unsafe private certificate must not reach browser trust"); return true }), "\(name): \(unsafe)")
+            }
+        }
+    }
+    func testPackageStoppedRetainedResultKeepsStoppedStateWithoutTrustOrStart() throws {
+        let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+        for kind in ["consumer", "script"] {
+            let result = try installed(kind: kind, stopped: true)
+            let value = try OnlineBootstrap.connectionReport(result, account: account,
+                existingConnectionTrust: { _, _, _ in XCTFail("Stopped completion must not claim ready trust"); return true },
+                existingBrowserTrust: { _, _, _ in XCTFail("Stopped completion must not request browser trust"); return true })
+            XCTAssertTrue(value.ok); XCTAssertFalse(value.ready); XCTAssertTrue(value.stopped)
+            XCTAssertTrue(value.canOpen); XCTAssertNil(value.trust); XCTAssertNil(value.launcher)
+            XCTAssertEqual(value.setupOperation, result.operation)
+            XCTAssertEqual(value.installation?.home, result.home)
+        }
     }
     func testStoppedInstallationStillHandsOffItsExactOwnerWithoutReadinessOrTrust() throws {
         let root = URL(fileURLWithPath: "/example/installed")

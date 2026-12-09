@@ -338,6 +338,7 @@ public enum OnlineBootstrap {
     }
     static func connectionReport(_ installed: HostSetupResult, account: IntendedAccount, existing: RepairWitness? = nil,
         verify: (RepairWitness) throws -> Void = verifyRepair,
+        existingConnectionTrust: (Data, Data, String) throws -> Bool = MachineTrust.existingConnectionTrust,
         existingBrowserTrust: (Data, Data, String) throws -> Bool = HostSetupRunner.existingBrowserTrust) throws -> UserInstallReport {
         guard let root = installed.root, let home = installed.homeDirectory, let origin = installed.network?.origin,
               installed.launcher == URL(fileURLWithPath: root).appendingPathComponent("bin/amplifier-unified").path else {
@@ -356,7 +357,8 @@ public enum OnlineBootstrap {
                     installed.message ?? "Amplifier is installed and stopped. Start it normally when you are ready.",
                 trust: nil, launcher: installed.ready ? installed.launcher : nil)
         } else {
-            report = try browserReport(installed, account: account, existingBrowserTrust: existingBrowserTrust)
+            report = try browserReport(installed, account: account,
+                existingConnectionTrust: existingConnectionTrust, existingBrowserTrust: existingBrowserTrust)
         }
         report.installation = installation
         report.setupKind = installed.kind?.rawValue
@@ -367,6 +369,7 @@ public enum OnlineBootstrap {
         return report
     }
     private static func browserReport(_ installed: HostSetupResult, account: IntendedAccount,
+        existingConnectionTrust: (Data, Data, String) throws -> Bool,
         existingBrowserTrust: (Data, Data, String) throws -> Bool) throws -> UserInstallReport {
         guard installed.ready else {
             return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: false,
@@ -389,6 +392,16 @@ public enum OnlineBootstrap {
         let actualFingerprint = MachineTrust.digest(caDER).uppercased().enumerated()
             .map { ($0.offset > 0 && $0.offset % 2 == 0 ? ":" : "") + String($0.element) }.joined()
         guard fingerprint == actualFingerprint else { throw DER.invalid }
+        if installed.kind == .consumer || installed.kind == .script {
+            // The canonical completed operation, not a native registration or
+            // a plan's action label, identifies the retained connection. Its
+            // owner preserves network settings while replacing program files.
+            guard installed.operation != nil else { throw DER.invalid }
+            if try existingConnectionTrust(ca, leaf, hostname) {
+                return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: true,
+                    message: "Amplifier is ready with its existing secure connection.", trust: nil, launcher: launcher)
+            }
+        }
         if try existingBrowserTrust(ca, leaf, hostname) {
             return UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: true,
                 message: "Amplifier is ready with its existing secure connection.", trust: nil, launcher: launcher)

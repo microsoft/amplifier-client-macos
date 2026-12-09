@@ -1,5 +1,30 @@
 # Mac contract assessment and work derived from gaps
 
+## Existing-connection package completion candidate (2026-12-09)
+
+MR4 requires paired package updates to preserve the approved connection. The
+`0.1.22` correction covered explicit menu Repair, but ordinary Apple Installer
+still completed through the browser-wide trust check. It could refuse a working
+hostname-scoped connection or request broader trust after the host operation.
+The signed `0.1.22` pair passed its original native CI and signing/notarization
+checks and was held before publication or installation when this gap was found.
+
+The `0.1.23` source correction stays in the existing result/trust owner. Only a
+canonical completed `consumer` or `script` result may reuse effective macOS SSL
+trust after private certificate, exact hostname and returned fingerprint checks.
+It returns no new trust request and keeps Apple Installer's parent result
+exchange. Unified retains discovery, confirmation, network preservation and
+operation authority. Explicit menu Repair retains its pre-effect and final
+witness checks; fresh/browser-wide trust and stopped-installation meanings stay
+unchanged. No native registry discovery or new trust mechanism is introduced.
+
+Affected cases cover both retained kinds, exact certificate/hostname inputs,
+fresh exclusion, failed trust, changed fingerprint, unsafe files and stopped
+completion. Unchanged `0.1.22` evaluator tests retain their native passing
+evidence; this correction's native CI, signed delivery and actual installed
+package adoption are pending. Native TLS acceptance does not prove browser
+sign-in or a successful user installation.
+
 ## Confirmed shutdown feedback candidate (2026-12-08)
 
 MP1 and shared CX6 require visible current-operation feedback. Confirmed **Quit
