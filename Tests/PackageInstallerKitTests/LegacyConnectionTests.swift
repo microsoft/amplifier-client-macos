@@ -343,7 +343,7 @@ final class LegacyConnectionTests: XCTestCase {
                     try FileManager.default.moveItem(at: path, to: other)
                     try FileManager.default.createSymbolicLink(at: path, withDestinationURL: other)
                 } else {
-                    try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: path)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: path.path)
                 }
                 XCTAssertThrowsError(try OnlineBootstrap.connectionReport(result, account: account,
                     existingConnectionTrust: { _, _, _ in XCTFail("Unsafe private certificate must be refused first"); return true },
