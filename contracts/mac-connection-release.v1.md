@@ -71,7 +71,10 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
    installed host retains its own update authority.
    A standard online package may obtain that complete payload through Unified's
    public channel owner. Recommended is the new-install default; repair preserves
-   the saved channel and update preferences unless explicitly changed. Installer
+   the saved channel and update preferences unless explicitly changed. Same-account
+   Repair preserves the exact existing secure connection when normal macOS SSL
+   evaluation accepts its hostname and certificate chain. It neither widens trust
+   nor requires a new browser-wide rule for that retained connection. Installer
    may establish machine-wide SSL trust only for the exact validated, constrained
    installation CA under administrator approval. User data, private keys and
    service ownership remain with the confirmed intended account.

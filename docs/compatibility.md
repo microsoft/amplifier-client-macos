@@ -91,6 +91,11 @@ The existing installed Installer gains an explicit same-account Repair role,
 sharing the canonical confirmation flow and read-only effective trust check.
 The app captures a freshly observed managed local identity and certificate
 witness; the helper revalidates it after each confirmation and at completion.
+For that same connection, Repair uses normal macOS SSL hostname evaluation with
+default system anchors and matches the evaluated leaf and terminal CA to the
+captured certificates. Existing hostname-scoped trust is sufficient; no trust
+setting is imported or widened. Fresh setup and browser-wide readiness retain
+their separate stricter checks. Native TLS success alone is not browser sign-in.
 It consumes the shared bootstrap's restrictive `--existing-home` option with
 `--repair --adopt-existing`, preserving canonical target/selection authority.
 The matching common bootstrap is required; no older command fallback exists.
@@ -101,6 +106,9 @@ The retained helper must be delivered by the paired package; native-only Sparkle
 delivery cannot update it. Native menu/local Settings are the entry points;
 the presentation bridge grants no web Repair action. Source tests, native CI,
 signing, paired Repair and kept-device adoption are distinct evidence.
+The effective-trust correction's focused cases use synthetic certificates and
+in-memory test anchors without changing OS trust. Native CI, signed delivery and
+the actual retained-connection Repair remain separately pending.
 
 ## Native unsent-draft candidate (2026-12-03)
 

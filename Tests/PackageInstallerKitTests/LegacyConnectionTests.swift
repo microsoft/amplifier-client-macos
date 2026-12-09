@@ -32,7 +32,7 @@ final class LegacyConnectionTests: XCTestCase {
         }
     }
 
-    private func installed(kind: String? = "consumer", fingerprint: String? = nil) throws -> HostSetupResult {
+    private func installed(kind: String? = "consumer", fingerprint: String? = nil, stopped: Bool = false) throws -> HostSetupResult {
         let base = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-legacy-connection-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false,
@@ -50,10 +50,10 @@ final class LegacyConnectionTests: XCTestCase {
         let (_, der) = try MachineTrust.certificate(ca)
         let digest = MachineTrust.digest(der).uppercased().enumerated()
             .map { ($0.offset > 0 && $0.offset % 2 == 0 ? ":" : "") + String($0.element) }.joined()
-        var value: [String: Any] = ["schemaVersion": 1, "ok": true, "status": "ready", "root": root.path,
+        var value: [String: Any] = ["schemaVersion": 1, "ok": true, "status": stopped ? "installed" : "ready", "root": root.path,
             "home": home.path, "launcher": root.appendingPathComponent("bin/amplifier-unified").path,
             "operation": ["id": String(repeating: "d", count: 32), "root": root.path],
-            "service": ["requested": true, "registered": true, "ready": true],
+            "service": ["requested": !stopped, "registered": true, "ready": !stopped],
             "network": ["origin": "https://localhost:8941", "caFingerprint": fingerprint ?? digest,
                         "caCertificate": tls.appendingPathComponent("ca.crt").path]]
         if let kind { value["kind"] = kind }
@@ -87,25 +87,25 @@ final class LegacyConnectionTests: XCTestCase {
     func testSameAccountRepairWitnessRequiresObservedOwnerAndExistingTrust() throws {
         let result = try installed(), snapshot = try observed(result)
         let expected = try OnlineBootstrap.repairWitness(for: snapshot.installation, observed: snapshot,
-            existingBrowserTrust: { _, _, hostname in XCTAssertEqual(hostname, "localhost"); return true })
+            existingConnectionTrust: { _, _, hostname in XCTAssertEqual(hostname, "localhost"); return true })
         XCTAssertEqual(expected.installation, snapshot.installation)
         XCTAssertEqual(try RepairWitness(data: Data(expected.argument().utf8)), expected)
         XCTAssertEqual(try OnlineBootstrap.repairWitness(for: snapshot.installation, observed: observed(result, stopped: true),
-            existingBrowserTrust: { _, _, _ in true }), expected, "Stopped setup keeps the same connection, not a new Start decision")
+            existingConnectionTrust: { _, _, _ in true }), expected, "Stopped setup keeps the same connection, not a new Start decision")
         XCTAssertThrowsError(try OnlineBootstrap.repairWitness(for: snapshot.installation, observed: snapshot,
-            existingBrowserTrust: { _, _, _ in false }))
+            existingConnectionTrust: { _, _, _ in false }))
         for altered in [
             try ManagedLocalInstallation(root: "/another/root", home: snapshot.installation.home, origin: snapshot.installation.origin),
             try ManagedLocalInstallation(root: snapshot.installation.root, home: "/another/home", origin: snapshot.installation.origin),
             try ManagedLocalInstallation(root: snapshot.installation.root, home: snapshot.installation.home, origin: "https://localhost:8942")
         ] {
             XCTAssertThrowsError(try OnlineBootstrap.repairWitness(for: altered, observed: snapshot,
-                existingBrowserTrust: { _, _, _ in XCTFail("A different target must be refused before trust checking"); return true }))
+                existingConnectionTrust: { _, _, _ in XCTFail("A different target must be refused before trust checking"); return true }))
         }
         let leaf = URL(fileURLWithPath: snapshot.installation.home).appendingPathComponent("config/tls/leaf.crt")
         var bytes = try Data(contentsOf: leaf); bytes.append(10); try bytes.write(to: leaf)
         let changed = try OnlineBootstrap.repairWitness(for: snapshot.installation, observed: snapshot,
-            existingBrowserTrust: { _, _, _ in true })
+            existingConnectionTrust: { _, _, _ in true })
         XCTAssertNotEqual(changed, expected, "Even still-trusted changed leaf material cannot satisfy the captured witness")
         XCTAssertEqual(changed.caSHA256, expected.caSHA256)
         XCTAssertNotEqual(changed.leafSHA256, expected.leafSHA256)
@@ -115,10 +115,45 @@ final class LegacyConnectionTests: XCTestCase {
         XCTAssertEqual(Array(args.suffix(5)), ["--adopt-existing", "--existing-home", snapshot.installation.home, "--destination", snapshot.installation.root])
         XCTAssertFalse(args.contains("--yes")); XCTAssertFalse(args.contains("--channel"))
     }
+    func testRepairCompletionRechecksExistingConnectionWithoutRequestingBroaderBrowserTrust() throws {
+        for stopped in [false, true] {
+            let result = try installed(stopped: stopped), snapshot = try observed(result, stopped: stopped)
+            let expected = try OnlineBootstrap.repairWitness(for: snapshot.installation, observed: snapshot,
+                existingConnectionTrust: { ca, leaf, hostname in
+                    XCTAssertEqual(ca, try Data(contentsOf: URL(fileURLWithPath: result.network!.caCertificate!)))
+                    XCTAssertEqual(leaf, try Data(contentsOf: URL(fileURLWithPath: snapshot.installation.home)
+                        .appendingPathComponent("config/tls/leaf.crt")))
+                    XCTAssertEqual(hostname, "localhost"); return true
+                })
+            let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
+            var rechecks = 0
+            let report = try OnlineBootstrap.connectionReport(result, account: account, existing: expected,
+                verify: { witness in rechecks += 1; XCTAssertEqual(witness, expected) },
+                existingBrowserTrust: { _, _, _ in
+                    XCTFail("Same-connection Repair must not require a broader browser rule or import"); return false
+                })
+            XCTAssertEqual(rechecks, 1); XCTAssertTrue(report.ok); XCTAssertTrue(report.canOpen)
+            XCTAssertEqual(report.ready, !stopped); XCTAssertEqual(report.stopped, stopped)
+            XCTAssertNil(report.trust); XCTAssertEqual(report.installation, snapshot.installation)
+            XCTAssertFalse(report.canOfferComputerSetup)
+            XCTAssertThrowsError(try OnlineBootstrap.connectionReport(result, account: account, existing: expected,
+                verify: { _ in throw OnlineBootstrap.repairUnavailable }))
+            let changedFingerprint = RepairWitness(installation: expected.installation,
+                caFingerprint: Array(repeating: "00", count: 32).joined(separator: ":"),
+                caSHA256: expected.caSHA256, leafSHA256: expected.leafSHA256)
+            let changedInstallation = RepairWitness(installation: try ManagedLocalInstallation(
+                root: expected.installation.root, home: expected.installation.home, origin: "https://localhost:8942"),
+                caFingerprint: expected.caFingerprint, caSHA256: expected.caSHA256, leafSHA256: expected.leafSHA256)
+            for changed in [changedFingerprint, changedInstallation] {
+                XCTAssertThrowsError(try OnlineBootstrap.connectionReport(result, account: account, existing: changed,
+                    verify: { _ in XCTFail("A changed result binding must be refused before rechecking") }))
+            }
+        }
+    }
     func testRepairRequestRefusesExtraAuthorityOrMalformedIdentity() throws {
         let result = try installed(), snapshot = try observed(result)
         let expected = try OnlineBootstrap.repairWitness(for: snapshot.installation, observed: snapshot,
-            existingBrowserTrust: { _, _, _ in true })
+            existingConnectionTrust: { _, _, _ in true })
         let original = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(expected.argument().utf8)) as? [String: Any])
         let changes: [[String: Any]] = [["schemaVersion": true], ["schemaVersion": 2], ["channel": "experimental"],
                                       ["resources": "/other"], ["caSHA256": "short"], ["leafSHA256": NSNull()],
@@ -168,7 +203,7 @@ final class LegacyConnectionTests: XCTestCase {
     func testRepairChecksCapturedIdentityAfterEachConfirmNotOnCancelOrChannelChoice() throws {
         let result = try installed(), snapshot = try observed(result)
         let witness = try OnlineBootstrap.repairWitness(for: snapshot.installation, observed: snapshot,
-            existingBrowserTrust: { _, _, _ in true })
+            existingConnectionTrust: { _, _, _ in true })
         let plan = try BootstrapPlan(data: JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "event": "plan", "token": String(repeating: "a", count: 32),
             "action": "repair", "channel": "recommended", "version": "1.2.3", "installedVersion": "1.2.3",
             "canConfirm": true, "requiresPrivateFolder": false, "message": "Repair Amplifier."]))

@@ -49,15 +49,35 @@ public enum MachineTrust {
         }
         return rows
     }
-    public static func verifyInstalled(_ request: PublicTrustRequest) throws -> Bool {
-        let hostname = try request.hostname()
-        let (leaf, _) = try certificate(request.leafPEM)
+    static func systemSSLTrust(_ certificates: [SecCertificate], hostname: String) throws -> SecTrust {
         var trust: SecTrust?
-        guard SecTrustCreateWithCertificates(leaf, SecPolicyCreateSSL(true, hostname as CFString), &trust) == errSecSuccess,
+        guard SecTrustCreateWithCertificates(certificates as CFArray, SecPolicyCreateSSL(true, hostname as CFString), &trust) == errSecSuccess,
               let trust, SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess else { throw DER.invalid }
         // No supplied anchors: this checks the user's effective OS trust, which
         // can override the admin rule. Browser sign-in is qualified separately.
-        return SecTrustEvaluateWithError(trust, nil)
+        return trust
+    }
+    public static func verifyInstalled(_ request: PublicTrustRequest) throws -> Bool {
+        let hostname = try request.hostname()
+        let (leaf, _) = try certificate(request.leafPEM)
+        return SecTrustEvaluateWithError(try systemSSLTrust([leaf], hostname: hostname), nil)
+    }
+    static func existingConnectionTrust(_ ca: Data, _ leaf: Data, _ hostname: String) throws -> Bool {
+        try existingConnectionTrust(ca, leaf, hostname, evaluate: { SecTrustEvaluateWithError($0, nil) })
+    }
+    static func existingConnectionTrust(_ ca: Data, _ leaf: Data, _ hostname: String,
+        evaluate: (SecTrust) -> Bool) throws -> Bool {
+        guard let caPEM = String(data: ca, encoding: .ascii),
+              let leafPEM = String(data: leaf, encoding: .ascii) else { throw DER.invalid }
+        let (rootCertificate, rootDER) = try certificate(caPEM)
+        let (leafCertificate, leafDER) = try certificate(leafPEM)
+        // These are chain-building inputs, never trusted anchors. Effective
+        // system trust must accept this exact hostname before its chain binds
+        // the retained connection. A failed evaluation can also expose a chain.
+        let trust = try systemSSLTrust([leafCertificate, rootCertificate], hostname: hostname)
+        guard evaluate(trust), let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              chain.count > 1, let first = chain.first, let last = chain.last else { return false }
+        return SecCertificateCopyData(first) as Data == leafDER && SecCertificateCopyData(last) as Data == rootDER
     }
     static func exactRule(_ rows: [[String: Any]]) -> Bool {
         guard rows.count == 1 else { return false }
