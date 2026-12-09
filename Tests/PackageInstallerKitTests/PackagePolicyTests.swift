@@ -124,6 +124,53 @@ final class MachineTrustTests: XCTestCase {
         _ = try MachineTrust.validate(request(origin: "https://127.0.0.1:8941"), now: date)
         _ = try MachineTrust.validate(request(origin: "https://[::1]:8941"), now: date)
     }
+    private func evaluateFixture(_ trust: SecTrust, anchor: SecCertificate, at date: Date) -> Bool {
+        // Assert production supplied no trusted anchors before using this
+        // in-memory test root. This never changes a keychain or trust setting.
+        var supplied: CFArray?
+        XCTAssertEqual(SecTrustCopyCustomAnchorCertificates(trust, &supplied), errSecSuccess)
+        XCTAssertNil(supplied)
+        XCTAssertEqual(SecTrustSetAnchorCertificates(trust, [anchor] as CFArray), errSecSuccess)
+        XCTAssertEqual(SecTrustSetAnchorCertificatesOnly(trust, true), errSecSuccess)
+        XCTAssertEqual(SecTrustSetVerifyDate(trust, date as CFDate), errSecSuccess)
+        return SecTrustEvaluateWithError(trust, nil)
+    }
+    func testExistingConnectionRequiresDefaultSystemTrustRatherThanItsSuppliedCA() throws {
+        let root = Data(try fixture("root").utf8), leaf = Data(try fixture("leaf").utf8)
+        XCTAssertFalse(try MachineTrust.existingConnectionTrust(root, leaf, "localhost"),
+                       "An untrusted synthetic CA is only chain material, never permission to trust it")
+        XCTAssertFalse(try MachineTrust.verifyInstalled(request()))
+    }
+    func testExistingConnectionBindsEvaluatedHostnameLeafAndTerminalCA() throws {
+        let root = Data(try fixture("root").utf8), leaf = Data(try fixture("leaf").utf8)
+        let (anchor, _) = try MachineTrust.certificate(fixture("root"))
+        for hostname in ["localhost", "127.0.0.1", "::1"] {
+            XCTAssertTrue(try MachineTrust.existingConnectionTrust(root, leaf, hostname) {
+                self.evaluateFixture($0, anchor: anchor, at: self.date)
+            })
+        }
+        XCTAssertFalse(try MachineTrust.existingConnectionTrust(root, leaf, "other.example") {
+            self.evaluateFixture($0, anchor: anchor, at: self.date)
+        }, "A valid chain cannot substitute another hostname")
+        XCTAssertFalse(try MachineTrust.existingConnectionTrust(root, leaf, "localhost") {
+            self.evaluateFixture($0, anchor: anchor, at: Date(timeIntervalSince1970: 0))
+        }, "An invalid date cannot reuse an otherwise valid chain")
+        let other = Data(try fixture("other-namespace").utf8)
+        XCTAssertFalse(try MachineTrust.existingConnectionTrust(other, leaf, "localhost") { trust in
+            let accepted = self.evaluateFixture(trust, anchor: anchor, at: self.date)
+            XCTAssertTrue(accepted, "The leaf remains trusted through the original root")
+            return accepted
+        }, "Even a trusted leaf must end at the exact captured CA, not a supplied decoy")
+        XCTAssertFalse(try MachineTrust.existingConnectionTrust(root, leaf, "localhost") { trust in
+            XCTAssertTrue(self.evaluateFixture(trust, anchor: anchor, at: self.date))
+            return false
+        }, "An exposed chain cannot override a refused effective-trust evaluation")
+        for (ca, certificate) in [(Data("not a CA".utf8), leaf), (root, Data("not a leaf".utf8))] {
+            XCTAssertThrowsError(try MachineTrust.existingConnectionTrust(ca, certificate, "localhost") { _ in
+                XCTFail("Malformed material must be refused before evaluation"); return true
+            })
+        }
+    }
     func testAnotherNamespaceFingerprintAndHostnameCannotAcquireTrust() throws {
         XCTAssertThrowsError(try MachineTrust.validate(request(root: fixture("other-namespace")), now: date))
         XCTAssertThrowsError(try MachineTrust.validate(request(origin: "https://example.com:8941"), now: date))

@@ -146,7 +146,7 @@ public enum OnlineBootstrap {
         catch { throw repairUnavailable }
     }
     static func repairWitness(for installation: ManagedLocalInstallation, observed: InstalledHostSnapshot,
-        existingBrowserTrust: (Data, Data, String) throws -> Bool = HostSetupRunner.existingBrowserTrust) throws -> RepairWitness {
+        existingConnectionTrust: (Data, Data, String) throws -> Bool = MachineTrust.existingConnectionTrust) throws -> RepairWitness {
         guard observed.installation == installation, observed.registered, observed.ready || observed.stopped,
               let origin = URLComponents(string: installation.origin), origin.scheme == "https", let hostname = origin.host,
               let fingerprint = observed.caFingerprint,
@@ -159,7 +159,7 @@ public enum OnlineBootstrap {
         let actual = MachineTrust.digest(der).uppercased().enumerated()
             .map { ($0.offset > 0 && $0.offset % 2 == 0 ? ":" : "") + String($0.element) }.joined()
         let host = hostname.hasPrefix("[") && hostname.hasSuffix("]") ? String(hostname.dropFirst().dropLast()) : hostname
-        guard actual == fingerprint, try existingBrowserTrust(ca, leaf, host) else { throw repairUnavailable }
+        guard actual == fingerprint, try existingConnectionTrust(ca, leaf, host) else { throw repairUnavailable }
         return RepairWitness(installation: installation, caFingerprint: fingerprint,
                              caSHA256: MachineTrust.digest(ca), leafSHA256: MachineTrust.digest(leaf))
     }
@@ -260,11 +260,7 @@ public enum OnlineBootstrap {
         // Share the native setup decoder's root, home, readiness, operation and
         // network validation. Extra online release fields do not weaken it.
         let installed = try HostSetupResult(data: data, destination: URL(fileURLWithPath: root))
-        var report = try connectionReport(installed, account: account)
-        if let existing {
-            guard report.installation == existing.installation, report.trust == nil else { throw repairUnavailable }
-            try verifyRepair(existing)
-        }
+        var report = try connectionReport(installed, account: account, existing: existing)
         if let priorRemoval {
             guard report.installation == priorRemoval.installation, let operation = installed.operation else { throw DER.invalid }
             guard try PackageAccount.current() == account else { throw DER.invalid }
@@ -340,14 +336,29 @@ public enum OnlineBootstrap {
         guard status == expected else { throw BootstrapFrame.invalid }
         return result
     }
-    static func connectionReport(_ installed: HostSetupResult, account: IntendedAccount,
+    static func connectionReport(_ installed: HostSetupResult, account: IntendedAccount, existing: RepairWitness? = nil,
+        verify: (RepairWitness) throws -> Void = verifyRepair,
         existingBrowserTrust: (Data, Data, String) throws -> Bool = HostSetupRunner.existingBrowserTrust) throws -> UserInstallReport {
-        var report = try browserReport(installed, account: account, existingBrowserTrust: existingBrowserTrust)
         guard let root = installed.root, let home = installed.homeDirectory, let origin = installed.network?.origin,
               installed.launcher == URL(fileURLWithPath: root).appendingPathComponent("bin/amplifier-unified").path else {
             throw DER.invalid
         }
-        report.installation = try ManagedLocalInstallation(root: root, home: home.path, origin: origin)
+        let installation = try ManagedLocalInstallation(root: root, home: home.path, origin: origin)
+        var report: UserInstallReport
+        if let existing {
+            guard installation == existing.installation, installed.network?.caFingerprint == existing.caFingerprint,
+                  installed.network?.caCertificate == home.appendingPathComponent("config/tls/ca.crt").path else { throw repairUnavailable }
+            // Same-account Repair preserves the exact existing connection. It
+            // cannot request broader browser trust after the host was repaired.
+            try verify(existing)
+            report = UserInstallReport(schemaVersion: 1, account: account, ok: true, ready: installed.ready,
+                message: installed.ready ? "Amplifier is ready with its existing secure connection." :
+                    installed.message ?? "Amplifier is installed and stopped. Start it normally when you are ready.",
+                trust: nil, launcher: installed.ready ? installed.launcher : nil)
+        } else {
+            report = try browserReport(installed, account: account, existingBrowserTrust: existingBrowserTrust)
+        }
+        report.installation = installation
         report.setupKind = installed.kind?.rawValue
         report.setupOperation = installed.operation
         report.stopped = installed.status == "installed" && installed.service?.requested == false &&

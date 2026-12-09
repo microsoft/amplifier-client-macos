@@ -1,3 +1,13 @@
+# Amplifier for Mac 0.1.22
+
+Repair now accepts an existing secure connection that macOS trusts for its
+specific hostname. It checks that same connection again when repair finishes,
+without widening certificate trust or asking for a new trust rule.
+
+Use the matching Amplifier Installer package to update the app and its helper
+together. Repair preserves your chats, connection settings and update choices.
+A stopped installation stays stopped until you choose Open.
+
 # Amplifier for Mac 0.1.21
 
 After you confirm **Quit and Stop**, Amplifier shows **Shutting down…** with a
