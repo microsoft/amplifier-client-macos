@@ -1,3 +1,13 @@
+# Amplifier for Mac 0.1.23
+
+Installing the paired package over an existing Amplifier installation now keeps
+its secure connection when macOS already trusts that hostname and certificate
+chain. Setup can finish without requesting a broader certificate trust rule.
+
+Use the matching Amplifier Installer package to update the app and its helper
+together. Your chats, settings and update choices are kept. A stopped installation
+stays stopped until you choose Open.
+
 # Amplifier for Mac 0.1.22
 
 Repair now accepts an existing secure connection that macOS trusts for its

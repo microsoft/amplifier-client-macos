@@ -107,8 +107,39 @@ delivery cannot update it. Native menu/local Settings are the entry points;
 the presentation bridge grants no web Repair action. Source tests, native CI,
 signing, paired Repair and kept-device adoption are distinct evidence.
 The effective-trust correction's focused cases use synthetic certificates and
-in-memory test anchors without changing OS trust. Native CI, signed delivery and
-the actual retained-connection Repair remain separately pending.
+in-memory test anchors without changing OS trust. Native `0.1.22` source
+`5afaba00266413dc913a010f501c9b14617813b3` passed native CI `48231316183`
+and paired signing `48232307041`, including separate Installer/Uninstaller
+notarization and Gatekeeper checks. Its package was held before publication or
+installation because ordinary Apple Installer still used the browser-wide
+completion path described below. Actual retained-connection Repair remains
+separate from those source and signing results.
+
+### Paired package over an existing installation (2026-12-09)
+
+Ordinary Apple Installer launches `user-install` without the explicit menu
+Repair witness. It must still send `UserInstallReport` to the privileged parent
+and receive its `TrustReply`; giving it the menu role would break that protocol.
+The package instead consumes the canonical completed `consumer` or `script`
+result. Unified owns discovery, confirmation, the original operation and
+preservation of the existing network during adoption or repair. Frame, saved
+result and process exit must agree before native completion uses that result.
+
+After binding the returned root, home, origin and CA path, completion privately
+reads the exact CA and leaf, verifies the returned CA fingerprint and evaluates
+that hostname with default macOS SSL trust. The evaluated leaf and terminal CA
+must match those certificates. A successful retained connection returns no trust
+request through the unchanged parent exchange. Failed evaluation does not claim
+readiness; mismatched or unsafe material remains a refusal. The existing
+explicitly governed browser-trust/import recovery path remains available.
+Fresh setup keeps its stricter browser-wide checks, and stopped completion makes
+no connection-readiness or Start claim. The explicit menu Repair continues to
+verify its captured witness before effects and at completion.
+
+This native-only correction reuses the original Unified `0.142.9` bootstrap at
+`aacd46ec7de6ee3c1dbe0a4bde70e76569b7d920`; it changes no bootstrap wire or
+host lifecycle owner. Affected source checks, native `0.1.23` CI, paired signing,
+publication and actual installed adoption remain separate pending results.
 
 ## Native unsent-draft candidate (2026-12-03)
 
