@@ -595,7 +595,10 @@ MainActor.assumeIsolated {
     precondition(preferences.string(forKey: "finish") == "dark" && changes.last == "finish" && connections == 0)
     precondition((cards + swatches).allSatisfy { !$0.isBordered && $0.bezelColor == nil }, "Content choices should not be prominent glass tiles")
     let sections = settings.window!.contentView!.subviews.compactMap { $0 as? NSButton }
-        .filter { $0.accessibilityIdentifier()?.hasPrefix("settings-") == true }
+        .filter {
+            let identifier: String? = $0.accessibilityIdentifier()
+            return identifier?.hasPrefix("settings-") == true
+        }
     precondition(sections.map(\.title) == WorkspaceSettingsSection.allCases.map(\.title))
     precondition(settings.window!.toolbar == nil, "One six-group Settings entrance replaces the old independent toolbar")
     settings.showConnection()
