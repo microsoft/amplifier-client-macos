@@ -343,7 +343,7 @@ import ClientCore
 
 /// A loopback-only synthetic page exercises WebKit's real frame/content-world
 /// boundary. No host, credentials, browser profile or installed service is used.
-private final class PresentationServer {
+final class PresentationServer {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "workspace-presentation-test")
     init() throws {

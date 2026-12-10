@@ -628,3 +628,22 @@ WebKit Blob download with URL revocation before destination selection, late
 outcomes, and notice/content separation at normal and enlarged page zoom.
 Native execution, signed delivery and a real Save-panel journey require their
 own results; this source change does not claim those outcomes.
+
+## Native chat links reuse their work window
+
+MP5 now makes same-connection window reuse explicit. The earlier router compared
+the complete chat URL even though the shared client consumes that query, so
+different and repeated chat links created windows. The existing workspace owner
+now chooses the frontmost currently matching work page and delivers the URL
+through the shared client's existing LaunchQueue receiver without reloading it.
+Settings/Reset purpose, profile/host identity and explicit New Window remain
+distinct. Native URL delivery is separate from the presentation handshake and
+does not grant service or shell authority.
+
+Focused source controls exercise the injected adapter with the unchanged shared
+receiver, including cold/late-native duplicates, latest intent, cancellation and
+foreign targets. Native WebKit cases cover window/document/draft identity,
+frontmost and minimized windows, separate Settings/Reset/cached computers,
+sign-in, invalidation and delegation of an engine's existing launch queue.
+Actual native execution, paired host/notification interaction and signed delivery
+remain pending; source controls alone do not qualify those outcomes.

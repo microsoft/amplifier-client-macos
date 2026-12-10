@@ -459,3 +459,10 @@ Browser, Switch Computer, navigation and zoom remain in ordinary menus. Older
 clients, sign-in and unavailable pages keep the normal native titlebar and menus.
 Full screen and enlarged/narrow layouts retain their normal accessible controls.
 Switching a computer keeps each page's draft, navigation and zoom.
+Opening a notification or native chat link brings forward the frontmost work
+window already showing that computer and opens the chat there, without reloading
+its document. Restore a minimized match. Open a new window only when no work
+window currently shows that saved connection/profile; a computer cached behind
+another computer and separate Settings/Reset windows are not matches. Explicit
+New Window remains a separate choice. Existing shared-client draft and unsaved
+editor handling owns the navigation.

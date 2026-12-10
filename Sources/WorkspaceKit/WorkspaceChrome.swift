@@ -3,6 +3,80 @@ import AppKit
 import WebKit
 import CoreFoundation
 
+/// URL delivery uses the web client's existing LaunchQueue consumer, separately
+/// from the presentation handshake below. It grants no web-to-native ability.
+@MainActor enum WorkspaceLaunch {
+    static func script(origin: URL) -> WKUserScript {
+        let encoded = String(data: try! JSONSerialization.data(withJSONObject: origin.absoluteString,
+                                                              options: .fragmentsAllowed), encoding: .utf8)!
+        return WKUserScript(source: """
+        (() => {
+          const origin = new URL(\(encoded)).origin;
+          if (window.top !== window || location.origin !== origin) return;
+          const documentID = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+          const initialURL = location.href;
+          const nativeQueue = window.launchQueue;
+          const nativeSetConsumer = nativeQueue?.setConsumer;
+          let consumer = null, pending = null, latest = 0, visibleDocument = true, startup = true, nativeStartup = true;
+          const discard = () => { const old = pending; pending = null; old?.resolve(false); };
+          const drain = () => {
+            if (!consumer || !pending) return;
+            const next = pending; pending = null;
+            try {
+              consumer(Object.freeze({targetURL: next.url, files: Object.freeze([])}));
+              next.resolve(true);
+            } catch { next.resolve(false); }
+          };
+          function setConsumer(callback) {
+            if (typeof callback !== 'function') throw new TypeError('Launch consumer must be a function');
+            consumer = callback;
+            // The shared receiver consumes this standard cold receipt without
+            // repeating its startup selection. Otherwise a first warm link to
+            // the original URL would be mistaken for that absent cold receipt.
+            if (startup) { startup = false; consumer(Object.freeze({targetURL: initialURL, files: Object.freeze([])})); }
+            // Preserve the engine's queue/receiver/return value and subsequent
+            // deliveries. Its first callback at the startup URL is the same
+            // cold receipt, even if it arrives after a newer native chat link.
+            const result = nativeSetConsumer?.call(nativeQueue, params => {
+              const duplicate = nativeStartup && params?.targetURL === initialURL;
+              nativeStartup = false;
+              if (!duplicate) callback(params);
+            });
+            drain(); return result;
+          }
+          if (nativeQueue) {
+            if (typeof nativeSetConsumer !== 'function') return;
+            try { Object.defineProperty(nativeQueue, 'setConsumer', {value: setConsumer, writable: true, configurable: true}); }
+            catch { return; } // Never replace a platform queue that cannot be adapted.
+          } else {
+            Object.defineProperty(window, 'launchQueue', {value: Object.freeze({setConsumer})});
+          }
+          Object.defineProperty(window, '__amplifierWorkspaceLaunch', {value: Object.freeze({
+            documentID,
+            offer(expected, revision, targetURL) {
+              if (!visibleDocument || expected !== documentID || !Number.isSafeInteger(revision) || revision <= latest)
+                return Promise.resolve(false);
+              let url;
+              try { url = new URL(targetURL); } catch { return Promise.resolve(false); }
+              const id = url.searchParams.get('chat');
+              if (location.origin !== origin || url.origin !== origin || url.pathname !== '/' ||
+                  url.username || url.password || url.hash || [...url.searchParams.keys()].join(',') !== 'chat' ||
+                  !id || id.length > 200 || /[\\x00-\\x1f\\x7f]/.test(id)) return Promise.resolve(false);
+              latest = revision; discard();
+              return new Promise(resolve => { pending = {url: url.href, resolve}; drain(); });
+            },
+            cancel(expected, revision) {
+              if (expected !== documentID || !Number.isSafeInteger(revision) || revision <= latest) return;
+              latest = revision; discard();
+            }
+          })});
+          window.addEventListener('pagehide', () => { visibleDocument = false; discard(); });
+          window.addEventListener('pageshow', () => { visibleDocument = true; });
+        })();
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+}
+
 /// Only presentation crosses this boundary. The native registry and ordinary
 /// AppKit window/menu owners still decide computer identity and every action.
 struct WorkspaceChromeRect: Equatable {

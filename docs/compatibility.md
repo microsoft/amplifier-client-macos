@@ -446,3 +446,14 @@ Only current-document layout and native computer-menu presentation cross it;
 older clients retain native title/menu fallback. This is independent of host
 pairing, service control and restricted companion credentials. Paired shared-web
 and signed installed qualification remain separate from native source checks.
+
+## Native chat launch delivery
+
+The workspace adapts the standard URL-only `launchQueue.setConsumer` interface
+already consumed by the shared client. This is separate from the presentation
+messages above. It preserves an engine's own queue and delegates its setter,
+including the existing first-callback/initial-URL suppression; it supplies the
+same consumer interface when absent. Only captured same-origin chat URLs enter
+the current document. No host API, companion grant, file-launch handler or
+web-to-native authority is added. Native source checks and actual paired
+notification/window qualification have separate results.

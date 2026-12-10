@@ -51,8 +51,24 @@ import ClientCore
         guard !removingSoftware else { return }
         guard let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
         let url = chat.map { destination.chat($0) } ?? destination.url
-        if !newWindow, let existing = windows.last(where: { !$0.isSettingsWindow && $0.contains(destination, url: chat == nil ? nil : url) }) {
-            existing.select(service); existing.show(); return
+        if !newWindow {
+            if chat != nil {
+                // A chat link changes the frontmost page already displaying
+                // this computer. A cached page in another computer's window is
+                // not that destination, nor is a separate Settings/Reset page.
+                let matches = { (window: WorkspaceWindow) in
+                    !window.closed && window.purpose == .work && !window.retired
+                        && window.destination.profileKey == destination.profileKey
+                        && window.destination.matches(service)
+                }
+                let ordered = NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+                if let existing = ordered.first(where: { candidate in windows.contains { $0 === candidate } && matches(candidate) })
+                    ?? windows.last(where: matches) {
+                    existing.show(); existing.openChat(url); return
+                }
+            } else if let existing = windows.last(where: { !$0.isSettingsWindow && $0.contains(destination, url: nil) }) {
+                existing.select(service); existing.show(); return
+            }
         }
         let controller = make(destination)
         controller.webView.load(URLRequest(url: url)); controller.show()
@@ -67,7 +83,7 @@ import ClientCore
             existing.select(service); existing.show(); return
         }
         let controller = make(destination)
-        controller.isSettingsWindow = true
+        controller.purpose = .settings
         controller.webView.load(URLRequest(url: destination.settings(section))); controller.show()
     }
     public var focusedService: RegisteredService? {
@@ -80,10 +96,11 @@ import ClientCore
         guard !removingSoftware else { return }
         guard let url = try? WorkspaceDestination.resetURL(for: service),
               let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
-        if let existing = windows.last(where: { $0.contains(destination, url: url) }) {
+        if let existing = windows.last(where: { $0.purpose == .reset && $0.contains(destination, url: url) }) {
             existing.select(service); existing.show(); return
         }
         let controller = make(destination)
+        controller.purpose = .reset
         controller.webView.load(URLRequest(url: url)); controller.show()
     }
     private var front: WorkspaceWindow? {
@@ -172,11 +189,13 @@ import ClientCore
 /// Each window retains its own pages while switching computers. A page's
 /// destination and delegates never change, including callbacks after a switch.
 @MainActor final class WorkspaceWindow: NSWindowController, NSWindowDelegate {
+    enum Purpose: Equatable { case work, settings, reset }
     private var pages: [String: WorkspacePage] = [:]
     private var retiredDownloadPages: [WorkspacePage] = []
     private var active: WorkspacePage
     private(set) var closed = false
-    var isSettingsWindow = false
+    var purpose = Purpose.work
+    var isSettingsWindow: Bool { purpose == .settings }
     var destination: WorkspaceDestination { active.destination }
     var webView: WKWebView { active.webView }
     var retired: Bool { active.retired }
@@ -233,7 +252,12 @@ import ClientCore
         close(); window?.delegate = nil; window?.contentView = nil; window = nil
         pages.removeAll(); retiredDownloadPages.removeAll()
     }
-    func show() { closed = false; showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    func show() {
+        closed = false
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+        showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+    }
+    func openChat(_ url: URL) { if purpose == .work { active.openChat(url) } }
     func contains(_ target: WorkspaceDestination, url: URL?) -> Bool {
         guard !closed, let page = pages[target.profileKey], !page.retired else { return false }
         return url == nil || page.webView.url == url
@@ -263,6 +287,7 @@ import ClientCore
         guard registrations.contains(service), let target = try? WorkspaceDestination(service: service) else { return }
         if target.profileKey == destination.profileKey { refresh(); return }
         let previous = active
+        previous.cancelChatLaunch()
         previous.chrome.deactivate(); fallbackChrome()
         if let saved = pages[target.profileKey], !saved.retired { active = saved }
         else {
@@ -393,7 +418,9 @@ import ClientCore
     func windowDidResize(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowDidEnterFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
-    func windowWillClose(_ notification: Notification) { closed = true; active.chrome.deactivate(); onClose?() }
+    func windowWillClose(_ notification: Notification) {
+        closed = true; active.cancelChatLaunch(); active.chrome.deactivate(); onClose?()
+    }
 }
 
 @MainActor final class WorkspacePage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
@@ -405,6 +432,14 @@ import ClientCore
     private(set) var status = ""
     private var downloads: [WKDownload] = []
     private var pendingDownloads = 0
+    // This holds only an explicit native URL until the document's LaunchQueue
+    // consumer receives it. The shared client owns navigation and its result.
+    private var chatLaunch: (revision: Int, url: URL, offered: Bool)?
+    private var chatRevision = 0
+    private var chatDocument: String?
+    private var documentRevision = 0
+    private var committedURL: URL?
+    private static let chatLaunchFailure = "Couldn't open that chat. Try its notification or chat link again."
     // A retry may replace its preceding download error, never a later page or
     // download outcome. These witnesses live only with the current WebKit page.
     private var downloadFailure: UUID?
@@ -415,7 +450,7 @@ import ClientCore
     func closeForSoftwareRemoval() {
         // The owner checks every page before closing any of them. Do not cancel
         // downloads here: an admitted transition without its callback is busy.
-        retired = true; owner = nil; chrome.page = nil
+        cancelChatLaunch(); retired = true; owner = nil; chrome.page = nil
         webView.stopLoading(); webView.navigationDelegate = nil; webView.uiDelegate = nil
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
         webView.removeFromSuperview()
@@ -427,6 +462,7 @@ import ClientCore
         let configuration = supplied ?? WKWebViewConfiguration()
         if supplied == nil { configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: WorkspaceWindow.profileIdentifier(destination)) }
         chrome.install(in: configuration)
+        configuration.userContentController.addUserScript(WorkspaceLaunch.script(origin: destination.url))
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init(); chrome.page = self; webView.navigationDelegate = self; webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -434,12 +470,64 @@ import ClientCore
     }
     func validate(_ service: RegisteredService?) {
         guard !retired, !destination.matches(service) else { return }
+        cancelChatLaunch()
         chrome.invalidate(); retired = true; webView.stopLoading()
         message("This connection changed. Open Computers in Settings to reconnect. Your other pages are unchanged.")
     }
     func message(_ text: String) {
         status = text; downloadFailure = nil
         if owner?.accepts(self) == true || retired { owner?.refresh() }
+    }
+    func openChat(_ url: URL) {
+        guard activeWindow != nil, destination.contains(url) else { return }
+        if status == Self.chatLaunchFailure { message("") }
+        chatRevision += 1; chatLaunch = (chatRevision, url, false)
+        if chatDocument != nil { deliverChatLaunch() }
+        else if !webView.isLoading { bindChatDocument() }
+    }
+    func cancelChatLaunch() {
+        chatRevision += 1; chatLaunch = nil
+        guard let document = chatDocument else { return }
+        webView.callAsyncJavaScript("window.__amplifierWorkspaceLaunch?.cancel(documentID, revision)",
+            arguments: ["documentID": document, "revision": chatRevision], in: nil, in: .page,
+            completionHandler: nil)
+    }
+    private func bindChatDocument() {
+        // Sign-in has no app consumer. Keep a never-offered link for the normal
+        // /login → / transition rather than losing it in that old document.
+        guard let url = webView.url, destination.contains(url), ["", "/"].contains(url.path) else { return }
+        let expected = documentRevision
+        webView.evaluateJavaScript("window.__amplifierWorkspaceLaunch?.documentID", in: nil, in: .page) { [weak self] result in
+            guard let self, !self.retired, self.documentRevision == expected else { return }
+            guard case .success(let raw) = result, let document = raw as? String, !document.isEmpty else {
+                if self.chatLaunch != nil { self.chatLaunchFailed() }
+                return
+            }
+            self.chatDocument = document; self.deliverChatLaunch()
+        }
+    }
+    private func deliverChatLaunch() {
+        guard let launch = chatLaunch, !launch.offered, let document = chatDocument, activeWindow != nil,
+              let url = webView.url, destination.contains(url), ["", "/"].contains(url.path) else { return }
+        // Retain the request until consumer acceptance, but never offer it twice
+        // through another commit/activation callback or across a new document.
+        chatLaunch?.offered = true
+        webView.callAsyncJavaScript("return await window.__amplifierWorkspaceLaunch?.offer(documentID, revision, targetURL)",
+            arguments: ["documentID": document, "revision": launch.revision, "targetURL": launch.url.absoluteString],
+            in: nil, in: .page) { [weak self] result in
+                guard let self, self.chatRevision == launch.revision, self.chatDocument == document,
+                      self.activeWindow != nil else { return }
+                guard case .success(let accepted) = result, accepted as? Bool == true else {
+                    self.chatLaunchFailed(); return
+                }
+                // Acceptance is only delivery to the consumer, not a server
+                // result. Never retry the shared client's navigation here.
+                self.chatLaunch = nil
+            }
+    }
+    private func chatLaunchFailed() {
+        chatLaunch = nil
+        message(Self.chatLaunchFailure)
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard !retired, let url = action.request.url else { decisionHandler(.cancel); return }
@@ -473,19 +561,35 @@ import ClientCore
         }
         expectDownload(); decisionHandler(.download)
     }
-    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { chrome.invalidate() }
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { if !retired { chrome.didCommit() } }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        // A first load may have received a newer native link while starting.
+        // A replacement document cancels old offers rather than replaying them.
+        let waitingForSignIn = chatLaunch?.offered == false && committedURL?.path == "/login"
+            && committedURL.map(destination.contains) == true
+        if committedURL != nil && !waitingForSignIn { cancelChatLaunch() }
+        documentRevision += 1; chatDocument = nil; committedURL = nil
+        chrome.invalidate()
+    }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard !retired else { return }
+        documentRevision += 1; committedURL = webView.url
+        if let url = committedURL, !destination.contains(url) || !["", "/", "/login"].contains(url.path) { cancelChatLaunch() }
+        chrome.didCommit(); bindChatDocument()
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { if !retired { message("") } }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard (error as NSError).code != NSURLErrorCancelled else { return }
+        cancelChatLaunch(); documentRevision += 1; chatDocument = nil
         chrome.invalidate()
         message("Couldn't open this computer. Check its connection, or open it in your browser.")
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard (error as NSError).code != NSURLErrorCancelled else { return }
+        cancelChatLaunch(); documentRevision += 1; chatDocument = nil
         chrome.invalidate(); message("Couldn't open this computer. Check its connection, or open it in your browser.")
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        cancelChatLaunch(); documentRevision += 1; chatDocument = nil
         chrome.invalidate()
         message("This window stopped responding. Reload when you're ready; check your chat before sending again.")
     }

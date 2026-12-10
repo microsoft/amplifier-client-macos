@@ -77,7 +77,37 @@ with its draft, navigation and zoom intact. New Window creates an independent
 page. Removed, disconnected-by-choice or changed identities retire their old
 pages without affecting the other computers in that window. Inactive pages
 cannot present dialogs, popups or external-browser requests.
-Notifications capture their original host and chat. Native file panels, page
+Notifications capture their original host and chat. Chat activation reuses the
+frontmost work window currently displaying that exact connection/profile. An
+inactive cached computer, a Settings document and a Reset document do not count.
+The existing window owner restores a minimized match. A cold window still loads
+the ordinary `?chat=` URL; explicit New Window remains independent.
+
+Warm chat URLs enter the shared client's existing `launchQueue.setConsumer`
+receiver without loading a new document. A top-frame, same-origin document-start
+adapter supplies that URL-only interface when absent; when the engine already
+supplies it, the adapter wraps/delegates its setter and preserves the queue,
+receiver, return value and later launches. It supplies one initial-URL receipt
+to settle the shared receiver's cold-duplicate handling. The engine stream keeps
+that same existing first-callback/initial-URL rule separately, so a delayed cold
+receipt cannot override a newer native link; later engine callbacks are forwarded.
+No timer guesses whether a callback was startup, and this does not claim an
+additional launch-source identity that the standard API does not provide.
+
+Only the latest undelivered native URL is held in memory. Its Promise settles
+when the consumer receives it, not when the server accepts navigation. The
+shared client still owns authentication, unsaved editors, newer navigation,
+errors and explicit Retry. Switching computers, closing, retiring the connection
+or replacing its document discards an undelivered offer. Document/revision checks
+keep late callbacks out of another page. The adapter neither sends commands nor
+adds a web-to-native handler, and does not depend on title geometry or the
+presentation handshake. A first load may accept a newer link before its consumer
+registers; the original cold URL is not submitted a second time as a chat action.
+The known sign-in document receives no offer: a never-offered URL can wait through
+its normal `/login` to workspace transition. Once offered to a workspace document,
+it is never replayed into a replacement document, even if no result was observed.
+
+Native file panels, page
 zoom, editing, dialogs and downloads use public AppKit/WebKit APIs. Closing a
 window never stops a service. A normal Dock/app launch opens the workspace;
 login and notification launches remain passive. Existing Tempo state survives.

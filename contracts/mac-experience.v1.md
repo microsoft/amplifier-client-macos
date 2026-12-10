@@ -83,7 +83,11 @@ Amplifier.app
    computer's page, draft and navigation for the return visit.
    Explicit New Window creates another window. Closing one leaves work running.
    A changed or removed connection retires its old pages instead of retargeting
-   them. Native notifications open the exact saved computer and chat.
+   them. Native notifications and native chat links open the exact saved computer
+   and chat in its frontmost existing work window, without reloading that page;
+   create a window only when none currently displays that connection/profile.
+   A minimized matching window is restored. Settings and Reset documents remain
+   separate, and explicit New Window still creates an independent window.
    Open in Browser uses the person's default browser without copying cookies.
    The shared web header fills the window title area while standard native
    buttons and menus remain usable. Unsupported pages retain the ordinary native
