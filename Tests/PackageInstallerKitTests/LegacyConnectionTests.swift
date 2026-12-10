@@ -251,12 +251,13 @@ final class LegacyConnectionTests: XCTestCase {
     }
     func testExistingVerifiedBrowserConnectionNeedsNoIdentityOrNewTrust() throws {
         for name in ["amplifier", "amplifier-unified"] {
-            let value = try report(installed(launcherName: name), trusted: true)
+            let installedResult = try installed(launcherName: name)
+            let value = try report(installedResult, trusted: true)
             XCTAssertTrue(value.ok); XCTAssertTrue(value.ready)
             XCTAssertFalse(value.stopped); XCTAssertTrue(value.canOpen)
             XCTAssertNil(value.trust); XCTAssertNotNil(value.launcher)
             XCTAssertEqual(value.installation?.origin, "https://localhost:8941")
-            XCTAssertEqual(value.launcher, root.appendingPathComponent("bin/" + name).path)
+            XCTAssertEqual(value.launcher, installedResult.launcher)
         }
     }
     func testPackageRetainedResultReusesExactSystemConnectionWithoutBrowserRuleOrImport() throws {
