@@ -1157,13 +1157,32 @@ enum Keychain {
         }
     }
     private func repairLocalComputer(_ id: String) {
+        if let hostSetup, hostSetup.window?.isVisible == true { hostSetup.showWindow(nil); return }
         guard registryReady, !localOperation, !quitting,
               let service = registry.services.first(where: { $0.id == id }), let local = service.managedLocal else { return }
         localOperation = true
         Task {
-            defer { localOperation = false }
+            var presentedEmbeddedRepair = false
+            defer { if !presentedEmbeddedRepair { localOperation = false } }
             do {
                 try requireAvailableInstaller()
+                if HostSetupRunner.available {
+                    let witness = try await Task.detached { try OnlineBootstrap.repairWitness(for: local) }.value
+                    guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
+                        throw CompanionError.changedService
+                    }
+                    hostSetup = HostSetupWindow(repairing: local,
+                        verify: { try OnlineBootstrap.verifyRepair(witness) }, completed: { [weak self] in
+                            guard let self else { return }
+                            self.localOperation = false; self.refreshLocalService()
+                        }, closed: { [weak self] in
+                            guard let self, self.localOperation else { return }
+                            self.localOperation = false; self.refreshLocalService()
+                        })
+                    presentedEmbeddedRepair = true
+                    hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
+                    return
+                }
                 let entry = try await Task.detached { try OnlineBootstrap.repairEntry(for: local) }.value
                 guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
                     throw CompanionError.changedService

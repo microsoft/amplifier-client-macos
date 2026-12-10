@@ -298,6 +298,14 @@ including a custom installation location, without a native saved-root store.
 Unified verifies that the bundled version is suitable, retains the installation's
 data and connection, and owns stopping, replacement and recovery. Native discovery
 never starts repair, and an unknown operation never offers another preparation.
+Settings and Help route explicit Repair through this same window when the app
+includes a complete payload. The selected managed installation binds discovery
+and every operation; fresh setup, script adoption and another root are refused
+in this role. The existing same-account connection witness is rechecked before
+preparation and activation and after confirmed completion. Repair keeps the saved
+registration and returns to the existing Settings observation without pairing or
+requesting trust again. A stopped result stays stopped; Start remains its separate
+Settings action. Native-only downloads retain the existing online Installer path.
 An existing HTTPS origin is retained exactly, and leaf verification uses that
 hostname. This does not create a new address or permit an unqualified trust import.
 

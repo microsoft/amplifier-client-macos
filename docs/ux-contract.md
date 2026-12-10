@@ -70,7 +70,8 @@ The shared Settings navigation then selects another group. The original work
 window, draft and computer remain intact.
 
 Updates & repair shows the actual local service observation, applicable explicit
-Start or Stop/Restart and existing Installer Repair. A failed observation does
+Start or Stop/Restart and Repair. Complete downloads repair with their included
+version; native-only downloads use the installed Installer. A failed observation does
 not mean stopped. Stop/Restart warns that local work may be interrupted; it does
 not affect remote computers. Desktop-app check preferences remain Sparkle's,
 separate from the named host's settings. Privacy & data retains Reset,
