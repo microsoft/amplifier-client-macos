@@ -499,8 +499,8 @@ enum Keychain {
             hostAvailable: localSnapshot?.ready == true && !localOperation && !observingLocalService)
     }
     func menuWillOpen(_ menu: NSMenu) { refreshLocalService() }
-    /// Read on deliberate menu/Settings entry and ordinary wake, never on every
-    /// chat publication. No timer, service manager or inferred PID state.
+    /// Read on deliberate menu/Settings entry, completed local registration and
+    /// ordinary wake, never on every chat publication. No timer or inferred PID state.
     private func refreshLocalService() {
         guard !observingLocalService, !localOperation, !quitting else { return }
         localSnapshot = nil
@@ -1201,7 +1201,11 @@ enum Keychain {
         }
         localOperation = true
         Task {
-            defer { localOperation = false }
+            var registeredLocal = false
+            defer {
+                localOperation = false
+                if registeredLocal { refreshLocalService() }
+            }
             do {
                 let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: root) }.value
                 guard observed.ready || observed.stopped else { throw HostSetupError.incomplete("This Mac's Amplifier is not ready. Open its installer to check it.") }
@@ -1215,7 +1219,9 @@ enum Keychain {
                 if observed.stopped { _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value }
                 var next = registry
                 let saved = try next.registerWorkspace(address: local.origin, name: "This Mac", local: local)
-                try saveRegistry(next); connect(); workspaces.open(saved)
+                try saveRegistry(next)
+                registeredLocal = true
+                connect(); workspaces.open(saved)
             } catch { showLocalError(error) }
         }
     }

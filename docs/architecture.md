@@ -23,7 +23,10 @@ Menu and keyboard entry use the same local window, including when the service
 cannot answer. Updates is a group there, not an independent tray policy menu.
 
 Local status is a bounded `HostSetupRunner.observeInstalled` read on deliberate
-menu/Settings entry and wake, never a new timer or a read on every chat update.
+menu/Settings entry, successful local registration completion and wake, never a
+new timer or a read on every chat update. Registration releases its operation
+guard before that one observation so an already-open Settings window refreshes;
+cancelled or failed registration does not trigger it or claim service readiness.
 Only the unchanged, explicitly managed installation can offer Start or
 Stop/Restart. The installed owner rechecks the registration and health around
 its existing command. Native admission retains the current operation/handoff

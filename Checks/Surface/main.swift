@@ -824,6 +824,10 @@ MainActor.assumeIsolated {
         localServiceAction: { serviceActions.append($0) }, checkDesktopUpdate: { appChecks += 1 },
         desktopUpdateState: { (true, false) }, automaticDesktopUpdates: { automaticChanges.append($0) },
         connect: { _, _, _ in preconditionFailure("Settings navigation must not connect or grant access") })
+    unifiedSettings.updateServices([], preferredID: nil, statuses: [:])
+    unifiedSettings.updateLocalService("This Mac: no managed local service", actions: [], hostAvailable: false)
+    unifiedSettings.showWindow(nil)
+    let openSettingsWindow = unifiedSettings.window!
     unifiedSettings.updateServices(catalog.services, preferredID: lab.id, statuses: [:])
     unifiedSettings.setContext(localRecord)
     unifiedSettings.showSection(.updates)
@@ -835,6 +839,16 @@ MainActor.assumeIsolated {
     let restart = updateButtons.first { $0.identifier?.rawValue == "restart" }!
     let hostLink = unifiedSettings.window!.contentView!.subviews.compactMap { $0 as? NSButton }
         .first { $0.accessibilityIdentifier() == "openHostSettings" }!
+    precondition(!hostLink.isEnabled && start.isHidden && stop.isHidden && restart.isHidden,
+                 "Saving a local registration alone must not claim that its service is ready")
+    unifiedSettings.updateLocalService("This Mac: checking service…", actions: [], hostAvailable: false)
+    precondition(!hostLink.isEnabled && serviceActions.isEmpty)
+    unifiedSettings.updateLocalService("This Mac: running", actions: ["stop", "restart"], hostAvailable: true)
+    precondition(unifiedSettings.window === openSettingsWindow && openSettingsWindow.isVisible
+                 && integratedTabs.selectedTabViewItem?.identifier as? String == "updates"
+                 && hostLink.isEnabled && start.isHidden && !stop.isHidden && !restart.isHidden
+                 && serviceActions.isEmpty,
+                 "Registration's completed observation must refresh the open Settings window without reopening it or sending a service command")
     unifiedSettings.updateLocalService("This Mac: stopped", actions: ["start"], hostAvailable: false)
     precondition(!hostLink.isEnabled && !start.isHidden && stop.isHidden && restart.isHidden)
     start.performClick(nil)
