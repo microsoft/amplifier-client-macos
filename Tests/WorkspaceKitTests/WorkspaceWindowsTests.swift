@@ -297,11 +297,12 @@ import ClientCore
         try await launchDocumentLoaded(work.webView)
         let cold = try await work.webView.evaluateJavaScript("new URL(location.href).searchParams.get('chat')") as? String
         XCTAssertEqual(cold, "cold", "A new page keeps the ordinary startup URL")
+        let coldURL = try XCTUnwrap(work.webView.url).absoluteString
         try await installLaunchConsumer(work.webView)
         let coldCount = try await work.webView.evaluateJavaScript("received.length") as? Int
         XCTAssertEqual(coldCount, 0, "The cold receipt must not become a second navigation")
         let coldReceipt = try await work.webView.evaluateJavaScript("initialLaunch") as? String
-        XCTAssertEqual(coldReceipt, try WorkspaceDestination(service: service).chat("cold").absoluteString)
+        XCTAssertEqual(coldReceipt, coldURL, "The cold receipt uses WebKit's normalized startup URL")
         work.select(other)
         manager.open(service, chat: "new work")
         XCTAssertEqual(owned().count, 4, "An inactive cached page is not a window displaying this computer")
@@ -402,26 +403,34 @@ import ClientCore
         XCTAssertEqual(result, "engine-result")
         let preserved = try await page.evaluateJavaScript("launchQueue === engineQueue && engineQueue.registrations === 1 && engineQueue.marker === 'engine-owned'") as? Bool
         XCTAssertEqual(preserved, true)
-        let accepted = try await page.callAsyncJavaScript("return await __amplifierWorkspaceLaunch.offer(__amplifierWorkspaceLaunch.documentID, 1, targetURL)",
-            arguments: ["targetURL": origin.absoluteString + "/?chat=native-delivery"], in: nil, in: .page) as? Bool
+        let accepted = try await launchJavaScript(page, "return await __amplifierWorkspaceLaunch.offer(__amplifierWorkspaceLaunch.documentID, 1, targetURL)",
+            arguments: ["targetURL": origin.absoluteString + "/?chat=native-delivery"])
         XCTAssertEqual(accepted, true)
         // The engine's delayed first startup receipt cannot retarget a newer
         // native link. Later engine deliveries, including this URL, are real.
-        _ = try await page.callAsyncJavaScript("engineQueue.consumer({targetURL: initialURL}); engineQueue.consumer({targetURL: 'engine-delivery'}); engineQueue.consumer({targetURL: initialURL})",
-            arguments: ["initialURL": initialURL], in: nil, in: .page)
+        _ = try await launchJavaScript(page, "engineQueue.consumer({targetURL: initialURL}); engineQueue.consumer({targetURL: 'engine-delivery'}); engineQueue.consumer({targetURL: initialURL})",
+            arguments: ["initialURL": initialURL])
         for url in ["https://foreign.example/?chat=bad", origin.absoluteString + "/other?chat=bad",
                     origin.absoluteString + "/?chat=bad&action=send", origin.absoluteString + "/?chat=%00"] {
-            let refused = try await page.callAsyncJavaScript("return await __amplifierWorkspaceLaunch.offer(__amplifierWorkspaceLaunch.documentID, 2, targetURL)",
-                arguments: ["targetURL": url], in: nil, in: .page) as? Bool
+            let refused = try await launchJavaScript(page, "return await __amplifierWorkspaceLaunch.offer(__amplifierWorkspaceLaunch.documentID, 2, targetURL)",
+                arguments: ["targetURL": url])
             XCTAssertEqual(refused, false)
         }
-        let stale = try await page.callAsyncJavaScript("return await __amplifierWorkspaceLaunch.offer('old-document', 2, targetURL)",
-            arguments: ["targetURL": origin.absoluteString + "/?chat=bad"], in: nil, in: .page) as? Bool
+        let stale = try await launchJavaScript(page, "return await __amplifierWorkspaceLaunch.offer('old-document', 2, targetURL)",
+            arguments: ["targetURL": origin.absoluteString + "/?chat=bad"])
         XCTAssertEqual(stale, false)
         let received = try await page.evaluateJavaScript("received") as? [String]
         XCTAssertEqual(received, [initialURL, origin.absoluteString + "/?chat=native-delivery", "engine-delivery", initialURL])
         let frame = try await page.evaluateJavaScript("document.querySelector('iframe').contentWindow.launchQueue === undefined") as? Bool
         XCTAssertEqual(frame, true, "Subframes receive no native URL adapter")
+    }
+    private func launchJavaScript(_ page: WKWebView, _ script: String,
+                                  arguments: [String: Any]) async throws -> Bool? {
+        try await withCheckedThrowingContinuation { continuation in
+            page.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { result in
+                continuation.resume(with: result.map { $0 as? Bool })
+            }
+        }
     }
     private func launchDocumentLoaded(_ page: WKWebView) async throws {
         try await launchEventually(page) {
