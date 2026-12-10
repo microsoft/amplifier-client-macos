@@ -602,7 +602,7 @@ private final class SetupFixture: @unchecked Sendable {
     }
     private func ready() -> [String: Any] {
         ["home": directory.appendingPathComponent("retained-home").path,
-         "launcher": root.appendingPathComponent("bin/amplifier-unified").path,
+         "launcher": root.appendingPathComponent("bin/amplifier").path,
          "service": ["requested": true, "registered": true, "ready": true],
          "network": ["origin": "https://localhost:8941", "caFingerprint": Array(repeating: "AB", count: 32).joined(separator: ":")]]
     }

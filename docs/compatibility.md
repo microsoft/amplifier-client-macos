@@ -11,6 +11,14 @@ Native login, Sparkle, installation/service, Keychain, connection and journal
 identities are retained. Consumer wording names Amplifier; historical repository,
 file and protocol identities are not renamed by this presentation change.
 
+The paired host at `bac71bba1f8e73196b84fbdc86897ef7bbef18b6` installs
+`bin/amplifier` and retains an exact saved `bin/amplifier-unified` entry for an
+older installation. Native setup accepts either only at the returned root.
+Later observation selects the exact launcher in that installation's existing
+private record and requires the observed result to retain it. It does not try
+alternate names, create aliases, replay setup or change the saved connection
+identity. Native source checks and actual installed adoption remain separate.
+
 The native group index is an intermediate integration: a later native link
 focuses the existing Settings document instead of resetting its current editor.
 This preserves drafts at the cost of using the shared navigation for a different

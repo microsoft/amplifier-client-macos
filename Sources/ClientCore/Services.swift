@@ -178,7 +178,6 @@ public struct ManagedLocalInstallation: Codable, Equatable, Sendable {
     public let root: String
     public let home: String
     public let origin: String
-    public var launcher: URL { URL(fileURLWithPath: root).appendingPathComponent("bin/amplifier-unified") }
     public init(root: String, home: String, origin: String) throws {
         for path in [root, home] {
             guard path.hasPrefix("/"), path != "/", !path.utf8.contains(0),

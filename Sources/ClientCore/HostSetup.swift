@@ -247,13 +247,21 @@ public struct HostSetupResult: Decodable, Sendable {
         } else if result.ok {
             guard result.root == destination.path,
                   result.homeDirectory != nil,
-                  result.launcher == destination.appendingPathComponent("bin/amplifier-unified").path,
+                  Self.acceptsLauncher(result.launcher, root: destination),
                   let network = result.network, network.hostname != nil,
                   (result.status == "installed" && result.service?.requested == false) ||
                     (result.service?.registered == true && result.service?.ready == true)
             else { throw HostSetupError.invalidPackage }
         }
         self = result
+    }
+    /// Unified returns the exact installed entry. A retained older name is
+    /// valid only in that same root; it is never an alternate command to try.
+    public static func acceptsLauncher(_ path: String?, root: URL) -> Bool {
+        guard root.isFileURL, normalizedSetupPath(root.path), let path else { return false }
+        return ["amplifier", "amplifier-unified"].contains {
+            path == root.appendingPathComponent("bin/" + $0).path
+        }
     }
     /// The verified installed owner supplies this binding; it can be outside
     /// the installation root after an existing-home adoption.

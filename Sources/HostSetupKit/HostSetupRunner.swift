@@ -51,14 +51,50 @@ public enum HostSetupRunner {
     }
     public enum ServiceCommand: String, Sendable { case start, stop, restart }
 
-    private static func installedLauncher(_ root: URL) throws -> URL {
+    /// Presence is not ownership or readiness. A damaged record still goes to
+    /// observation/repair instead of offering a second fresh installation.
+    public static func installationExists(at root: URL) -> Bool {
+        var value = stat()
+        return lstat(root.appendingPathComponent("consumer-installation.json").path, &value) == 0
+    }
+    private struct InstalledEntry: Decodable {
+        let schemaVersion: Int
+        let kind, root, phase, launcher: String
+    }
+    private static func declaredLauncher(_ root: URL) throws -> URL {
         guard root.isFileURL, root.path != "/", root.standardizedFileURL.path == root.path else { throw HostSetupError.invalidPackage }
-        let launcher = root.appendingPathComponent("bin/amplifier-unified")
-        for url in [root, root.appendingPathComponent("bin"), launcher] {
+        for url in [root, root.appendingPathComponent("bin")] {
             var value = stat()
             guard lstat(url.path, &value) == 0, value.st_uid == getuid(), value.st_mode & 0o022 == 0,
-                  value.st_mode & S_IFMT == (url == launcher ? S_IFREG : S_IFDIR) else { throw HostSetupError.invalidPackage }
+                  value.st_mode & S_IFMT == S_IFDIR else { throw HostSetupError.invalidPackage }
         }
+        let record = root.appendingPathComponent("consumer-installation.json")
+        let descriptor = Darwin.open(record.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw HostSetupError.invalidPackage }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var held = stat(), named = stat()
+        guard fstat(descriptor, &held) == 0, held.st_mode & S_IFMT == S_IFREG,
+              held.st_uid == getuid(), held.st_nlink == 1, held.st_mode & 0o077 == 0,
+              held.st_size <= 1_048_576 else { throw HostSetupError.invalidPackage }
+        let data = try handle.read(upToCount: 1_048_577) ?? Data()
+        guard data.count <= 1_048_576, lstat(record.path, &named) == 0,
+              named.st_dev == held.st_dev, named.st_ino == held.st_ino,
+              named.st_mode == held.st_mode, named.st_uid == held.st_uid, named.st_nlink == 1,
+              named.st_size == held.st_size,
+              let entry = try? JSONDecoder().decode(InstalledEntry.self, from: data),
+              entry.schemaVersion == 1, entry.kind == "packaged-posix-host", entry.phase == "complete",
+              entry.root == root.path, HostSetupResult.acceptsLauncher(entry.launcher, root: root)
+        else { throw HostSetupError.invalidPackage }
+        // The installed command validates the complete receipt, payload and
+        // authenticated service. Native code only selects its exact transport.
+        return URL(fileURLWithPath: entry.launcher)
+    }
+    static func installedLauncher(_ root: URL) throws -> URL {
+        let launcher = try declaredLauncher(root)
+        var value = stat()
+        guard lstat(launcher.path, &value) == 0, value.st_uid == getuid(), value.st_mode & 0o022 == 0,
+              value.st_mode & S_IFMT == S_IFREG else { throw HostSetupError.invalidPackage }
         guard FileManager.default.isExecutableFile(atPath: launcher.path) else { throw HostSetupError.invalidPackage }
         return launcher
     }
@@ -69,7 +105,9 @@ public enum HostSetupRunner {
         return try installedCall(root: root) { stage in
             let (code, data) = try run(launcher, ["--consumer-setup-observe"], directory: stage, timeout: 30)
             guard code == 0 else { throw HostSetupError.incomplete("This Mac's Amplifier could not be checked. Open its installer to repair it.") }
-            return try InstalledHostSnapshot(data: data, root: root)
+            let result = try InstalledHostSnapshot(data: data, root: root)
+            guard result.launcher == launcher else { throw HostSetupError.invalidPackage }
+            return result
         }
     }
     public static func service(_ command: ServiceCommand, installation: ManagedLocalInstallation) throws -> InstalledHostSnapshot {
@@ -81,9 +119,11 @@ public enum HostSetupRunner {
             throw HostSetupError.incomplete("Amplifier is still changing state. Check its status before trying again.")
         }
         return try installedCall(root: root) { stage in
-            let (code, _) = try run(try installedLauncher(root), ["service", command.rawValue, "--json"], directory: stage, timeout: 90)
+            let launcher = try installedLauncher(root)
+            guard launcher == before.launcher else { throw CompanionError.changedService }
+            let (code, _) = try run(launcher, ["service", command.rawValue, "--json"], directory: stage, timeout: 90)
             let after = try observeInstalled(at: root)
-            guard after.installation == installation else { throw CompanionError.changedService }
+            guard after.installation == installation, after.launcher == launcher else { throw CompanionError.changedService }
             guard code == 0, (command == .stop ? after.stopped : after.ready) else {
                 throw HostSetupError.incomplete("Amplifier has not confirmed the change. Check its status; the action will not be repeated automatically.")
             }
@@ -104,7 +144,7 @@ public enum HostSetupRunner {
         let installation = handoff.installation, root = URL(fileURLWithPath: installation.root, isDirectory: true)
         let request = try setup.request(installation: installation, mode: mode)
         let launcher = try installedLauncher(root), before = try observe(root)
-        guard before.installation == installation, before.registered, before.ready else {
+        guard before.installation == installation, before.launcher == launcher, before.registered, before.ready else {
             throw HostSetupError.incomplete("Open Amplifier normally before checking this Mac’s browser and app access. No access request was repeated.")
         }
         return try installedCall(root: root) { stage in
@@ -117,7 +157,7 @@ public enum HostSetupRunner {
             }
             let result = try InstalledComputerSetupResult(data: data, installation: installation, requestId: setup.requestId)
             let after = try observe(root)
-            guard after.installation == installation, after.registered, after.ready else {
+            guard after.installation == installation, after.launcher == launcher, after.registered, after.ready else {
                 throw CompanionError.changedService
             }
             return result
@@ -202,7 +242,7 @@ public enum HostSetupRunner {
         let execute = customExecute ?? { try run($0, $1, directory: $2) }
         let files = FileManager.default
         let root = destination.standardizedFileURL
-        let launcher = root.appendingPathComponent("bin/amplifier-unified")
+        let launcher = try declaredLauncher(root)
         guard files.fileExists(atPath: launcher.path) else {
             throw HostSetupError.incomplete("No existing Amplifier installation was found. This download repairs an existing installation; it does not install Amplifier.")
         }
@@ -524,7 +564,7 @@ public enum HostSetupRunner {
         guard result.ready, let root = result.root, root.hasPrefix("/"), root != "/", !root.utf8.contains(0),
               URL(fileURLWithPath: root).standardizedFileURL.path == root,
               let launcher = result.launcher,
-              launcher == URL(fileURLWithPath: root).appendingPathComponent("bin/amplifier-unified").path
+              HostSetupResult.acceptsLauncher(launcher, root: URL(fileURLWithPath: root))
         else { throw HostSetupError.invalidPackage }
         return URL(fileURLWithPath: launcher)
     }

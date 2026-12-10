@@ -12,9 +12,13 @@ final class InstalledComputerTransportTests: XCTestCase {
             withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let launcher = root.appendingPathComponent("bin/amplifier-unified")
+        let launcher = root.appendingPathComponent("bin/amplifier")
         try Data("#!/bin/sh\nexit 99\n".utf8).write(to: launcher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let record = root.appendingPathComponent("consumer-installation.json")
+        try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "kind": "packaged-posix-host",
+            "phase": "complete", "root": root.path, "launcher": launcher.path]).write(to: record)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: record.path)
         let installation = try ManagedLocalInstallation(root: root.path, home: root.appendingPathComponent("data").path,
                                                        origin: "https://localhost:8941")
         let operation = try JSONDecoder().decode(HostSetupOperation.self, from: JSONSerialization.data(withJSONObject:
@@ -30,7 +34,7 @@ final class InstalledComputerTransportTests: XCTestCase {
         let root = URL(fileURLWithPath: installation.root)
         return try InstalledHostSnapshot(data: JSONSerialization.data(withJSONObject: [
             "schemaVersion": 1, "ok": ready && registered, "status": "current", "root": installation.root,
-            "home": installation.home, "launcher": installation.launcher.path,
+            "home": installation.home, "launcher": root.appendingPathComponent("bin/amplifier").path,
             "service": ["requested": ready, "registered": registered, "ready": ready,
                         "health": ["ok": ready, "service": ready ? "running" : "stopped"]],
             "network": ["origin": installation.origin, "caFingerprint": Array(repeating: "AA", count: 32).joined(separator: ":")]
@@ -57,7 +61,7 @@ final class InstalledComputerTransportTests: XCTestCase {
                 return try self.snapshot(handoff.installation)
             }, execute: { launcher, arguments, directory, timeout in
                 executions += 1; temporary = directory
-                XCTAssertEqual(launcher, handoff.installation.launcher)
+                XCTAssertEqual(launcher.path, handoff.installation.root + "/bin/amplifier")
                 XCTAssertEqual(arguments.count, 2)
                 XCTAssertEqual(arguments[0], "--consumer-computer-setup")
                 XCTAssertEqual(timeout, mode == .connect ? 45 : 30)

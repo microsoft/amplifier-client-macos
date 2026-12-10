@@ -6,6 +6,12 @@ import ClientCore
 
 final class InstalledHostLifecycleTests: XCTestCase {
     func testCanonicalLauncherOwnsStartStopAndObservation() throws {
+        try exerciseLifecycle("amplifier")
+    }
+    func testRetainedLegacyLauncherOwnsTheSameLifecycle() throws {
+        try exerciseLifecycle("amplifier-unified")
+    }
+    private func exerciseLifecycle(_ name: String) throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("local-host-test-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root.appendingPathComponent("bin"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -14,7 +20,7 @@ final class InstalledHostLifecycleTests: XCTestCase {
             try JSONSerialization.data(withJSONObject: [
                 "schemaVersion": 1, "ok": running, "status": "current", "root": root.path,
                 "home": root.appendingPathComponent("data").path, "version": "0.1.0",
-                "launcher": root.appendingPathComponent("bin/amplifier-unified").path,
+                "launcher": root.appendingPathComponent("bin/" + name).path,
                 "service": ["requested": true, "registered": true, "ready": running,
                             "health": ["ok": running, "service": running ? "running" : "stopped"]],
                 "network": ["mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941"]
@@ -35,11 +41,20 @@ final class InstalledHostLifecycleTests: XCTestCase {
           *) exit 4 ;;
         esac
         """
-        let launcher = root.appendingPathComponent("bin/amplifier-unified")
+        let launcher = root.appendingPathComponent("bin/" + name)
         try Data(script.utf8).write(to: launcher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let record = root.appendingPathComponent("consumer-installation.json")
+        try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "kind": "packaged-posix-host",
+            "phase": "complete", "root": root.path, "launcher": launcher.path]).write(to: record)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: record.path)
+        let other = root.appendingPathComponent("bin/" + (name == "amplifier" ? "amplifier-unified" : "amplifier"))
+        try Data("#!/bin/sh\nexit 88\n".utf8).write(to: other)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: other.path)
+        XCTAssertTrue(HostSetupRunner.installationExists(at: root))
         let initial = try HostSetupRunner.observeInstalled(at: root)
         XCTAssertTrue(initial.stopped)
+        XCTAssertEqual(initial.launcher, launcher)
         // The installed binding reconstructs a directory URL. Its trailing slash
         // must not make the same canonical on-disk path a different installation.
         let directory = URL(fileURLWithPath: root.path, isDirectory: true)
@@ -53,6 +68,46 @@ final class InstalledHostLifecycleTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "start\nstop\n")
         try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: launcher.path)
         XCTAssertThrowsError(try HostSetupRunner.observeInstalled(at: root))
+    }
+
+    func testMissingOrUnownedRecordNeverSelectsAnotherCommand() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("local-host-record-test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("bin"),
+            withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        for name in ["amplifier", "amplifier-unified"] {
+            let file = root.appendingPathComponent("bin/" + name)
+            try Data("#!/bin/sh\nexit 99\n".utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        }
+        let record = root.appendingPathComponent("consumer-installation.json")
+        XCTAssertFalse(HostSetupRunner.installationExists(at: root))
+        XCTAssertThrowsError(try HostSetupRunner.installedLauncher(root))
+        let value: [String: Any] = ["schemaVersion": 1, "kind": "packaged-posix-host", "phase": "complete",
+                                  "root": root.path, "launcher": root.appendingPathComponent("bin/amplifier").path]
+        func write(_ changes: [String: Any] = [:]) throws {
+            try JSONSerialization.data(withJSONObject: value.merging(changes) { _, new in new }).write(to: record)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: record.path)
+        }
+        let invalid: [[String: Any]] = [["root": "/another/installation"], ["phase": "prepared"],
+                                       ["schemaVersion": true], ["kind": "other"],
+                                       ["launcher": root.path + "/bin/../bin/amplifier"],
+                                       ["launcher": "/another/bin/amplifier"], ["launcher": NSNull()]]
+        for change in invalid {
+            try write(change)
+            XCTAssertTrue(HostSetupRunner.installationExists(at: root))
+            XCTAssertThrowsError(try HostSetupRunner.installedLauncher(root))
+        }
+        try write()
+        XCTAssertEqual(try HostSetupRunner.installedLauncher(root).path, value["launcher"] as? String)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: record.path)
+        XCTAssertThrowsError(try HostSetupRunner.installedLauncher(root))
+        try FileManager.default.removeItem(at: record)
+        try FileManager.default.createSymbolicLink(at: record, withDestinationURL: root.appendingPathComponent("missing"))
+        XCTAssertTrue(HostSetupRunner.installationExists(at: root))
+        XCTAssertThrowsError(try HostSetupRunner.installedLauncher(root))
     }
 }
 #endif

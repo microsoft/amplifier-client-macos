@@ -1185,7 +1185,7 @@ enum Keychain {
             if let saved = try registry.managedWorkspace() { openWorkspace(saved); return }
         } catch { showServiceSettings(); showLocalError(error); return }
         let root = HostSetupRunner.defaultInstallation
-        guard FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("bin/amplifier-unified").path) else {
+        guard HostSetupRunner.installationExists(at: root) else {
             let alert = NSAlert(); alert.messageText = "Use Amplifier on this Mac"
             alert.informativeText = "Set up this Mac, or connect to a computer that already runs Amplifier."
             alert.addButton(withTitle: "Set Up This Mac"); alert.addButton(withTitle: "Another Computer"); alert.addButton(withTitle: "Cancel")

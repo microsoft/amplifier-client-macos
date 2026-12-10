@@ -32,7 +32,8 @@ final class LegacyConnectionTests: XCTestCase {
         }
     }
 
-    private func installed(kind: String? = "consumer", fingerprint: String? = nil, stopped: Bool = false) throws -> HostSetupResult {
+    private func installed(kind: String? = "consumer", fingerprint: String? = nil, stopped: Bool = false,
+                           launcherName: String = "amplifier-unified") throws -> HostSetupResult {
         let base = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-legacy-connection-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false,
@@ -51,7 +52,7 @@ final class LegacyConnectionTests: XCTestCase {
         let digest = MachineTrust.digest(der).uppercased().enumerated()
             .map { ($0.offset > 0 && $0.offset % 2 == 0 ? ":" : "") + String($0.element) }.joined()
         var value: [String: Any] = ["schemaVersion": 1, "ok": true, "status": stopped ? "installed" : "ready", "root": root.path,
-            "home": home.path, "launcher": root.appendingPathComponent("bin/amplifier-unified").path,
+            "home": home.path, "launcher": root.appendingPathComponent("bin/" + launcherName).path,
             "operation": ["id": String(repeating: "d", count: 32), "root": root.path],
             "service": ["requested": !stopped, "registered": true, "ready": !stopped],
             "network": ["origin": "https://localhost:8941", "caFingerprint": fingerprint ?? digest,
@@ -249,12 +250,14 @@ final class LegacyConnectionTests: XCTestCase {
         XCTAssertThrowsError(try report(result))
     }
     func testExistingVerifiedBrowserConnectionNeedsNoIdentityOrNewTrust() throws {
-        let value = try report(installed(), trusted: true)
-        XCTAssertTrue(value.ok); XCTAssertTrue(value.ready)
-        XCTAssertFalse(value.stopped); XCTAssertTrue(value.canOpen)
-        XCTAssertNil(value.trust); XCTAssertNotNil(value.launcher)
-        XCTAssertEqual(value.installation?.origin, "https://localhost:8941")
-        XCTAssertEqual(value.installation?.launcher.path, value.launcher)
+        for name in ["amplifier", "amplifier-unified"] {
+            let value = try report(installed(launcherName: name), trusted: true)
+            XCTAssertTrue(value.ok); XCTAssertTrue(value.ready)
+            XCTAssertFalse(value.stopped); XCTAssertTrue(value.canOpen)
+            XCTAssertNil(value.trust); XCTAssertNotNil(value.launcher)
+            XCTAssertEqual(value.installation?.origin, "https://localhost:8941")
+            XCTAssertEqual(value.launcher, root.appendingPathComponent("bin/" + name).path)
+        }
     }
     func testPackageRetainedResultReusesExactSystemConnectionWithoutBrowserRuleOrImport() throws {
         let account = try IntendedAccount(uid: 501, gid: 20, name: "person", home: "/Users/person")
