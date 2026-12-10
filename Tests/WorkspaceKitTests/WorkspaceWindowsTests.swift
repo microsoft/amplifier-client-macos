@@ -144,7 +144,10 @@ import ClientCore
         XCTAssertEqual(registry.services.first { $0.id == service.id }, service)
     }
     func testSettingsReopensOneConnectionDocumentWithoutReloadingAnyDraft() async throws {
-        _ = NSApplication.shared
+        let app = NSApplication.shared
+        let priorPolicy = app.activationPolicy()
+        app.setActivationPolicy(.regular); app.finishLaunching()
+        defer { app.setActivationPolicy(priorPolicy) }
         let (service, _) = try destination()
         let other = try RegisteredService(address: "https://other.example.test", name: "Other")
         let manager = WorkspaceWindows(); manager.update([service, other])
@@ -174,7 +177,11 @@ import ClientCore
         XCTAssertEqual(navigation, "retained settings navigation")
         XCTAssertEqual(workDraft, "unsent work")
         manager.open(service)
-        XCTAssertFalse(try XCTUnwrap(NSApp.keyWindow?.windowController as? WorkspaceWindow).isSettingsWindow)
+        let focusedWork = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "keyWindow == %@", try XCTUnwrap(work.window)), object: app)
+        await fulfillment(of: [focusedWork], timeout: 5)
+        XCTAssertTrue(app.keyWindow?.windowController === work,
+                      "Reopening the chat must focus its existing work window, not Settings")
         manager.openSettings(other)
         XCTAssertEqual(owned().count, 3)
         XCTAssertEqual(Set(owned().filter(\.isSettingsWindow).map { $0.destination.serviceID }), Set([service.id, other.id]))
