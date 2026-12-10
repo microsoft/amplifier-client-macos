@@ -177,11 +177,16 @@ import ClientCore
         XCTAssertEqual(navigation, "retained settings navigation")
         XCTAssertEqual(workDraft, "unsent work")
         manager.open(service)
-        let focusedWork = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "keyWindow == %@", try XCTUnwrap(work.window)), object: app)
-        await fulfillment(of: [focusedWork], timeout: 5)
+        // XCTest pumps callbacks, but not the AppKit event queue that the real
+        // app's run() dispatches. Deliver activation before checking focus.
+        let deadline = Date().addingTimeInterval(5)
+        while app.keyWindow !== work.window && Date() < deadline {
+            if let event = app.nextEvent(matching: .any, until: Date().addingTimeInterval(0.02),
+                                         inMode: .default, dequeue: true) { app.sendEvent(event) }
+            await Task.yield()
+        }
         XCTAssertTrue(app.keyWindow?.windowController === work,
-                      "Reopening the chat must focus its existing work window, not Settings")
+                      "Reopening must focus the existing chat: active=\(app.isActive), key=\(app.keyWindow?.windowNumber ?? -1), expected=\(work.window?.windowNumber ?? -1)")
         manager.openSettings(other)
         XCTAssertEqual(owned().count, 3)
         XCTAssertEqual(Set(owned().filter(\.isSettingsWindow).map { $0.destination.serviceID }), Set([service.id, other.id]))
