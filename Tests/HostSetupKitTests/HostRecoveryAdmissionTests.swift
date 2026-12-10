@@ -6,15 +6,22 @@ import ClientCore
 @testable import HostSetupKit
 
 final class HostRecoveryAdmissionTests: XCTestCase {
-    private func fixture() throws -> (URL, URL, Data) {
+    private func fixture(launcherName: String = "amplifier") throws -> (URL, URL, Data) {
         let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-recovery-test-" + UUID().uuidString, isDirectory: true)
         let root = temporary.appendingPathComponent("existing")
         let support = temporary.appendingPathComponent("support")
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("bin"), withIntermediateDirectories: true,
+                                              attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: temporary) }
-        try Data("original launcher".utf8).write(to: root.appendingPathComponent("bin/amplifier-unified"))
+        let launcher = root.appendingPathComponent("bin/" + launcherName)
+        try Data("original launcher".utf8).write(to: launcher)
+        let record = root.appendingPathComponent("consumer-installation.json")
+        try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "kind": "packaged-posix-host",
+            "phase": "complete", "root": root.path, "launcher": launcher.path]).write(to: record)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: record.path)
         let archive = Data("synthetic selected ZIP".utf8), manifest = Data("synthetic selected manifest".utf8)
         func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
         try archive.write(to: support.appendingPathComponent("host.zip"))
@@ -27,7 +34,13 @@ final class HostRecoveryAdmissionTests: XCTestCase {
     }
 
     func testNewPayloadRepairsBeforeOldReaderWithoutServiceOrInstall() throws {
-        let (root, support, manifest) = try fixture()
+        try exerciseRecovery(launcherName: "amplifier")
+    }
+    func testRecoveryKeepsTheExactRetainedLegacyLauncher() throws {
+        try exerciseRecovery(launcherName: "amplifier-unified")
+    }
+    private func exerciseRecovery(launcherName: String) throws {
+        let (root, support, manifest) = try fixture(launcherName: launcherName)
         var calls = [[String]]()
         let outcome = try HostSetupRunner.recover(destination: root, support: support) { executable, args, stage in
             calls.append([executable.path] + args)
@@ -43,7 +56,7 @@ final class HostRecoveryAdmissionTests: XCTestCase {
                 return (0, try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "ok": true, "status": "repaired", "root": root.path]))
             }
             XCTAssertEqual(calls.count, 3)
-            XCTAssertEqual(executable, root.appendingPathComponent("bin/amplifier-unified"))
+            XCTAssertEqual(executable, root.appendingPathComponent("bin/" + launcherName))
             XCTAssertEqual(args, ["--consumer-setup-observe"])
             let status: [String: Any] = ["schemaVersion": 1, "ok": true, "status": "observed", "root": root.path,
                 "home": root.appendingPathComponent("home").path, "launcher": executable.path,
@@ -54,7 +67,7 @@ final class HostRecoveryAdmissionTests: XCTestCase {
         XCTAssertEqual(calls.count, 3)
         XCTAssertEqual(outcome.result.status, "repaired")
         XCTAssertTrue(outcome.observed); XCTAssertTrue(outcome.ready)
-        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("bin/amplifier-unified")), "original launcher")
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("bin/" + launcherName)), "original launcher")
     }
 
     func testRefusalStopsBeforeOldObservation() throws {
@@ -75,7 +88,7 @@ final class HostRecoveryAdmissionTests: XCTestCase {
 
     func testMissingInstallationDoesNotExtractOrLaunch() throws {
         let (root, support, _) = try fixture()
-        try FileManager.default.removeItem(at: root.appendingPathComponent("bin/amplifier-unified"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("bin/amplifier"))
         XCTAssertThrowsError(try HostSetupRunner.recover(destination: root, support: support) { _, _, _ in
             XCTFail("An absent installation must not launch a helper")
             return (0, Data())

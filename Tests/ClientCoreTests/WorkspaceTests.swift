@@ -18,6 +18,32 @@ final class WorkspaceTests: XCTestCase {
         let standard = try WorkspaceDestination(service: service("https://example.test"))
         XCTAssertTrue(standard.contains(URL(string: "https://example.test:443/route")!))
     }
+    func testSettingsLinksKeepTheExactConnectionAndOnlySelectAnExistingPage() throws {
+        for origin in ["https://remote.example.test:19443", "https://localhost:8941", "http://127.0.0.1:18463"] {
+            let saved = try service(origin)
+            let destination = try WorkspaceDestination(service: saved)
+            for section in [nil] + WorkspaceSettingsSection.allCases.map(Optional.some) {
+                let url = destination.settings(section)
+                let parts = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+                XCTAssertTrue(destination.contains(url))
+                XCTAssertEqual(parts.path, "/")
+                XCTAssertEqual(parts.queryItems, [URLQueryItem(name: "settings", value: section?.rawValue ?? "")])
+                XCTAssertNil(parts.user); XCTAssertNil(parts.password); XCTAssertNil(parts.fragment)
+                XCTAssertTrue(destination.matches(saved))
+            }
+        }
+        XCTAssertEqual(WorkspaceSettingsSection.allCases.map(\.rawValue),
+                       ["chat-input", "ai-connections", "computers", "appearance", "updates", "privacy"])
+        var paused = try service(); paused.paused = true
+        XCTAssertThrowsError(try WorkspaceDestination(service: paused))
+    }
+    func testPresentationGroupsDoNotRenameExistingSettingsPages() {
+        XCTAssertEqual(["general", "ai", "computers", "appearance", "updates", "privacy"]
+            .compactMap(WorkspaceSettingsSection.init(presentationGroup:)), WorkspaceSettingsSection.allCases)
+        for invalid in ["chat-input", "ai-connections", "reset", "General", "", "service.stop"] {
+            XCTAssertNil(WorkspaceSettingsSection(presentationGroup: invalid))
+        }
+    }
     func testWindowIdentityCannotFollowChangedHostOrDefault() throws {
         var first = try service()
         let original = try WorkspaceDestination(service: first)

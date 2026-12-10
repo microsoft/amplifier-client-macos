@@ -263,7 +263,11 @@ nwXbwqMJqs/neQHc
         let existingMaterial = try HostSetupRunner.localBrowserMaterial(existingResult)
         XCTAssertEqual(existingMaterial.installationRoot, installation.path)
         XCTAssertEqual(existingMaterial.origin, "https://host.example:9443")
-        XCTAssertEqual(try HostSetupRunner.launcherForOpen(existingResult), installation.appendingPathComponent("bin/amplifier-unified"))
+        for name in ["amplifier", "amplifier-unified"] {
+            existing["launcher"] = installation.appendingPathComponent("bin/" + name).path
+            let selected = try HostSetupResult(data: JSONSerialization.data(withJSONObject: existing), destination: installation)
+            XCTAssertEqual(try HostSetupRunner.launcherForOpen(selected), installation.appendingPathComponent("bin/" + name))
+        }
         XCTAssertThrowsError(try HostSetupRunner.localBrowserMaterial(existingResult,
             expectedDestination: base.appendingPathComponent("unused-default")))
         try HostSetupRunner.localBrowserOperation(existingMaterial, retrySettled: false, base: base.appendingPathComponent("existing-trust"),

@@ -253,7 +253,7 @@ final class OnlineContinuationTests: XCTestCase {
         return try JSONSerialization.data(withJSONObject: [
             "schemaVersion": 1, "ok": true, "kind": "consumer", "status": ready ? "ready" : "installed",
             "operation": ["id": operation.id, "root": operation.root], "root": local.root, "home": local.home,
-            "launcher": local.launcher.path, "canActivate": false,
+            "launcher": local.root + "/bin/amplifier", "canActivate": false,
             "network": ["origin": local.origin, "caFingerprint": Array(repeating: "AA", count: 32).joined(separator: ":")],
             "service": ["requested": ready, "registered": ready, "ready": ready]
         ]) + Data([10])
@@ -272,7 +272,7 @@ final class OnlineContinuationTests: XCTestCase {
         let installed = try JSONSerialization.data(withJSONObject: [
             "schemaVersion": 1, "ok": true, "kind": "consumer", "status": "installed",
             "operation": ["id": operation.id, "root": operation.root], "root": local.root, "home": local.home,
-            "launcher": local.launcher.path, "canActivate": false,
+            "launcher": local.root + "/bin/amplifier", "canActivate": false,
             "network": ["origin": local.origin, "caFingerprint": Array(repeating: "AA", count: 32).joined(separator: ":")],
             "service": ["requested": false, "registered": false, "ready": false]
         ])

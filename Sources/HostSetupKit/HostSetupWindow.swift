@@ -13,6 +13,10 @@ import ClientCore
     private let progress = NSProgressIndicator()
     private let connect: (String?) -> Void
     private let browserOnly: Bool
+    private let repairing: ManagedLocalInstallation?
+    private let repairFinished: (() -> Void)?
+    private let didClose: (() -> Void)?
+    private var repairCompleted = false
     private let discoverer: @Sendable () throws -> HostSetupDiscovery
     private let preparer: @Sendable (HostSetupDiscovery) throws -> HostSetupResult
     private let activator: @Sendable (HostSetupOperation) throws -> HostSetupResult
@@ -45,7 +49,17 @@ import ClientCore
                   preparer: { try session.prepare($0) }, activator: { try session.activate($0) },
                   observer: { try session.observe($0) }, starter: { try session.start($0) }, recovery: repair, connect: connect)
     }
+    public convenience init(repairing installation: ManagedLocalInstallation,
+                            verify: @escaping @Sendable () throws -> Void,
+                            completed: @escaping () -> Void, closed: @escaping () -> Void) {
+        let session = HostSetupRunner.SetupSession(repairing: installation, verify: verify)
+        self.init(browserOnly: false, repairing: installation,
+                  discoverer: { try session.discover() }, preparer: { try session.prepare($0) },
+                  activator: { try session.activate($0) }, observer: { try session.observe($0) },
+                  starter: { try session.start($0) }, repairFinished: completed, didClose: closed, connect: { _ in })
+    }
     init(browserOnly: Bool,
+         repairing: ManagedLocalInstallation? = nil,
          discoverer: @escaping @Sendable () throws -> HostSetupDiscovery = { throw HostSetupError.unavailable },
          preparer: @escaping @Sendable (HostSetupDiscovery) throws -> HostSetupResult = { _ in throw HostSetupError.unavailable },
          activator: @escaping @Sendable (HostSetupOperation) throws -> HostSetupResult = { _ in throw HostSetupError.unavailable },
@@ -54,8 +68,10 @@ import ClientCore
          browserTrust: @escaping @Sendable (HostSetupResult, Bool) throws -> Void = { try HostSetupRunner.allowLocalBrowser($0, retrySettled: $1) },
          recovery: (@Sendable () throws -> HostSetupRunner.RecoveryOutcome)? = nil,
          pollNanoseconds: UInt64 = 3_000_000_000,
+         repairFinished: (() -> Void)? = nil, didClose: (() -> Void)? = nil,
          connect: @escaping (String?) -> Void) {
         self.connect = connect; self.browserOnly = browserOnly
+        self.repairing = repairing; self.repairFinished = repairFinished; self.didClose = didClose
         self.discoverer = discoverer; self.preparer = preparer
         self.activator = activator; self.observer = observer
         self.starter = starter
@@ -87,6 +103,7 @@ import ClientCore
             detail.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
         window.center()
+        if repairing != nil { window.title = "Repair Amplifier"; other.isHidden = true }
         if recovery != nil {
             window.title = "Repair Amplifier"
             heading.stringValue = "Repair your existing Amplifier"
@@ -97,6 +114,7 @@ import ClientCore
     public required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     public func windowWillClose(_ notification: Notification) {
         closed = true; generation += 1; poll?.cancel(); poll = nil
+        if !repairCompleted { didClose?() }
         // Closing presentation never cancels the host's operation.
     }
     private func working(_ text: String, canClose: Bool = false) {
@@ -121,6 +139,24 @@ import ClientCore
                 guard let self, self.current(captured) else { return }
                 self.settled(); self.discovery = value
                 self.repair.isHidden = true
+                if let repairing = self.repairing {
+                    guard value.kind == .consumer, value.root == repairing.root else {
+                        self.uncertain("The selected installation could not be confirmed. Its files were kept.")
+                        return
+                    }
+                    if let operation = value.operation {
+                        self.operation = operation
+                        self.presentProgress(status: value.status, message: value.message,
+                                             canActivate: value.canActivate, canStart: value.canStart)
+                    } else if value.canRepair, !self.attemptedPreparation {
+                        self.heading.stringValue = "Repair Amplifier on this Mac"
+                        self.detail.stringValue = "Use the included version to repair Amplifier. Your chats, settings and connection stay in place. A stopped service stays stopped."
+                        self.primary.title = "Repair Amplifier"
+                    } else {
+                        self.uncertain("The earlier repair has no confirmed result. Check progress before starting anything else.")
+                    }
+                    return
+                }
                 if let installed = value.installed {
                     self.presentReady(installed)
                     self.repair.isHidden = !value.canRepair || self.attemptedPreparation
@@ -175,6 +211,18 @@ import ClientCore
         heading.stringValue = "Connect securely"
         detail.stringValue = "Allow this Mac to recognize its Amplifier connection. macOS may ask you to confirm. This lets the app and your browser open Amplifier securely."
         primary.isHidden = false; primary.title = "Enable secure connection"
+    }
+    private func present(_ value: HostSetupResult) {
+        if repairing != nil, value.ok, value.ready || value.status == "installed" && value.canStart == true {
+            poll?.cancel(); poll = nil; canActivate = false; canStart = false
+            heading.stringValue = "Repair complete"
+            detail.stringValue = value.ready
+                ? "Amplifier is running. Your chats, settings and connection are kept."
+                : "Amplifier stays stopped. Start it from Settings when you are ready. Your chats, settings and connection are kept."
+            primary.isHidden = false; primary.title = "Done"; repair.isHidden = true
+            if !repairCompleted { repairCompleted = true; repairFinished?() }
+        } else if value.ready { presentReady(value) }
+        else { presentProgress(status: value.status, message: value.message, canActivate: value.canActivate == true, canStart: value.canStart == true) }
     }
     private func presentConnectionReady() {
         readyToOpen = true; heading.stringValue = "Amplifier is ready"
@@ -236,8 +284,7 @@ import ClientCore
                 let value = try await Task.detached { try execute(operation) }.value
                 guard let self, self.current(captured) else { return }
                 self.settled()
-                if value.ready { self.presentReady(value) }
-                else { self.presentProgress(status: value.status, message: value.message, canActivate: value.canActivate == true, canStart: value.canStart == true) }
+                self.present(value)
             } catch {
                 guard let self, self.current(captured) else { return }
                 self.settled(); self.uncertain(error.localizedDescription)
@@ -260,8 +307,7 @@ import ClientCore
                 }.value
                 guard let self, self.current(captured) else { return }
                 self.settled(); self.operation = value.operation
-                if value.ready { self.presentReady(value) }
-                else { self.presentProgress(status: value.status, message: value.message, canActivate: value.canActivate == true, canStart: value.canStart == true) }
+                self.present(value)
             } catch {
                 guard let self, self.current(captured) else { return }
                 self.settled(); self.uncertain(error.localizedDescription)
@@ -276,7 +322,7 @@ import ClientCore
         begin(discovery)
     }
     @objc private func connectElsewhere() {
-        guard !busy else { return }
+        guard !busy, repairing == nil else { return }
         remoteConnection = HostConnectionWindow { [weak self] origin in
             guard let self else { return }
             if self.browserOnly {
@@ -288,6 +334,7 @@ import ClientCore
     }
     @objc private func continueSetup() {
         guard !busy, !closed, !primary.isHidden else { return }
+        if repairCompleted { close(); return }
         if let recovery {
             if recoveryFinished { close(); connect(nil); return }
             working("Checking and repairing the existing installation. Your running work stays in place.")

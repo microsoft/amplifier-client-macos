@@ -96,7 +96,8 @@ struct CertificateShape {
         let attribute = try set[0].children(0x30)
         guard attribute.count == 2, attribute[0].encoded == [6, 3, 0x55, 4, 3],
               [UInt8(0x0c), 0x13].contains(attribute[1].tag),
-              String(bytes: attribute[1].bytes, encoding: .utf8) == "Amplifier Unified Local CA",
+              ["Amplifier Local CA", "Amplifier Unified Local CA"].contains(
+                String(bytes: attribute[1].bytes, encoding: .utf8) ?? ""),
               now >= notBefore, now < notAfter,
               extensions["551d13"]?.0 == true,
               extensions["551d13"]?.1.encoded == [0x30, 6, 1, 1, 255, 2, 1, 0],

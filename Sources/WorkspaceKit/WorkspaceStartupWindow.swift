@@ -5,6 +5,7 @@ import AppKit
 /// startup; closing this window neither cancels nor repeats that operation.
 @MainActor public final class WorkspaceStartupWindow: NSWindowController {
     private let message = NSTextField(labelWithString: "Opening Amplifier…")
+    private let progress = NSProgressIndicator()
 
     public init() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 140),
@@ -12,7 +13,6 @@ import AppKit
         super.init(window: window)
         window.title = "Amplifier"; window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed; window.center()
-        let progress = NSProgressIndicator()
         progress.style = .spinning; progress.isIndeterminate = true; progress.controlSize = .regular
         progress.setAccessibilityLabel("Opening Amplifier"); progress.startAnimation(nil)
         message.font = .systemFont(ofSize: 15, weight: .medium)
@@ -31,7 +31,16 @@ import AppKit
         showWindow(nil); window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
-    public func starting() { message.stringValue = "Starting Amplifier…" }
+    public func starting() { serviceAction("start") }
+    public func serviceAction(_ action: String) {
+        switch action {
+        case "start": message.stringValue = "Starting Amplifier…"
+        case "stop": message.stringValue = "Stopping Amplifier…"
+        case "restart": message.stringValue = "Restarting Amplifier…"
+        default: break
+        }
+        progress.setAccessibilityLabel(message.stringValue)
+    }
     /// A user-closed progress window must not reopen a workspace when the
     /// background operation finishes. A later explicit Open can show it again.
     public func finish() -> Bool {

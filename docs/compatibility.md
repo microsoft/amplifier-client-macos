@@ -1,5 +1,33 @@
 # Contract and host compatibility record
 
+## Same-window Settings source candidate (2026-12-10)
+
+This candidate pairs the native adapter with web PR211, accepted revision
+`b235d478096b6da619841bafaf9232a6300a050d` (reviewed `522cf696`). The exact
+[`native-window.md`](https://github.com/microsoft/amplifier-client-web/blob/b235d478096b6da619841bafaf9232a6300a050d/docs/native-window.md)
+version-2 contract supplies only `settings: null | {group: null | groupName}`
+in the closed layout message. Adapter and state versions match. Version 1
+retains its original parser and fallback; version 2 is enabled only with the
+same-window native content factory. No group chooses a host or grants an action.
+
+The six presentation names map to the existing host page identifiers
+`chat-input`, `ai-connections`, `computers`, `appearance`, `updates` and `privacy`.
+Warm links share the existing URL-only LaunchQueue with chat links. Host sign-in,
+editor guards and latest navigation remain shared-client decisions. Reset stays
+separate. Native preferences keep the saved keys and login, Sparkle, Keychain,
+connection and journal owners. A mounted group never writes the saved native pane.
+
+The earlier separate native Settings window and Settings-only WebKit window are
+removed together. The native-only fallback uses the same window; no host means
+no synthetic browser origin/profile. Source checks, ordinary native CI, exact
+paired installed execution and release/adoption remain separate. The earlier
+native47 guest/media is retained unchanged and does not qualify this candidate.
+
+The paired host launcher identity correction remains unchanged: native setup
+accepts the returned root's exact `bin/amplifier` or retained
+`bin/amplifier-unified`; later observation selects only the launcher recorded
+for that installation, without aliases or replay.
+
 ## Recovery navigation and fresh computer choice candidate (2026-12-04)
 
 The native Reset entry opens only the explicitly managed local installation's
@@ -421,3 +449,14 @@ Only current-document layout and native computer-menu presentation cross it;
 older clients retain native title/menu fallback. This is independent of host
 pairing, service control and restricted companion credentials. Paired shared-web
 and signed installed qualification remain separate from native source checks.
+
+## Native chat launch delivery
+
+The workspace adapts the standard URL-only `launchQueue.setConsumer` interface
+already consumed by the shared client. This is separate from the presentation
+messages above. It preserves an engine's own queue and delegates its setter,
+including the existing first-callback/initial-URL suppression; it supplies the
+same consumer interface when absent. Only captured same-origin chat URLs enter
+the current document. No host API, companion grant, file-launch handler or
+web-to-native authority is added. Native source checks and actual paired
+notification/window qualification have separate results.

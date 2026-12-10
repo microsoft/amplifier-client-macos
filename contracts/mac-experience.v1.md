@@ -21,7 +21,7 @@ Amplifier.app
   Workspace -> native windows serving the connected host’s web experience
   Quick interaction -> menu bar / notification reply / composer
   Tempo -> avatar / status pill / collapsed or expanded notices
-  Settings -> appearance / notifications / connection
+  Settings -> six shared groups / scoped native preferences / host page links
 ```
 
 ## The promises
@@ -83,12 +83,22 @@ Amplifier.app
    computer's page, draft and navigation for the return visit.
    Explicit New Window creates another window. Closing one leaves work running.
    A changed or removed connection retires its old pages instead of retargeting
-   them. Native notifications open the exact saved computer and chat.
+   them. Native notifications and native chat links open the exact saved computer
+   and chat in its frontmost existing work window, without reloading that page;
+   create a window only when none currently displays that connection/profile.
+   A minimized matching window is restored. Settings opens in that same workspace
+   document and preserves its navigation guards and unfinished editors. The six
+   shared groups show native preferences labeled This Mac alongside the connected
+   host's controls. The same window offers native Settings without a reachable
+   host; no host action follows merely from displaying a group. Reset remains a
+   separate document, and explicit New Window creates an independent window.
    Open in Browser uses the person's default browser without copying cookies.
    The shared web header fills the window title area while standard native
    buttons and menus remain usable. Unsupported pages retain the ordinary native
    titlebar. The only web-to-native presentation messages describe bounded title
-   layout or open the existing computer menu, bound to the current document.
+   layout, report the actual mounted Settings group or open the existing computer
+   menu, bound to the current document. Settings presentation carries no action,
+   credential, editor value or preference mutation.
    Uploads, downloads, dialogs and editing use public native APIs. No web content
    receives a shell bridge or companion credentials; normal host sign-in and TLS
    verification apply. Browser-only capabilities retain an explicit browser path.
@@ -141,3 +151,7 @@ attention and desktop notification permission do not depend on this choice.
 2026-12-02: MP5 adopts the approved native workspace direction; persistent
 connection isolation, multiple windows, default-browser fallback and fresh-user
 Tempo defaults. Source, native checks and signed delivery remain separate.
+
+2026-12-10: MP5 adopts the approved same-window Settings direction. Native
+preferences keep their original owners and a same-window offline entrance;
+Reset remains separate. Paired source, native execution and delivery are distinct.

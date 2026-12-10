@@ -3,10 +3,10 @@ import XCTest
 @testable import ClientCore
 
 final class InstalledHostTests: XCTestCase {
-    func observation(ready: Bool, home: String = "/example/data") throws -> Data {
+    func observation(ready: Bool, home: String = "/example/data", launcher: String = "/example/install/bin/amplifier") throws -> Data {
         try JSONSerialization.data(withJSONObject: [
             "schemaVersion": 1, "ok": ready, "status": "current", "root": "/example/install", "home": home,
-            "version": "0.1.0", "launcher": "/example/install/bin/amplifier-unified",
+            "version": "0.1.0", "launcher": launcher,
             "service": ["requested": true, "registered": true, "ready": ready,
                         "health": ["ok": ready, "service": ready ? "running" : "stopped"]],
             "network": ["mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941"]
@@ -16,6 +16,20 @@ final class InstalledHostTests: XCTestCase {
         let snapshot = try InstalledHostSnapshot(data: observation(ready: false), root: URL(fileURLWithPath: "/example/install"))
         XCTAssertTrue(snapshot.stopped); XCTAssertFalse(snapshot.ready)
         XCTAssertEqual(snapshot.installation.home, "/example/data")
+    }
+    func testObservationCarriesOnlyTheOwnersExactLauncher() throws {
+        let root = URL(fileURLWithPath: "/example/install")
+        for name in ["amplifier", "amplifier-unified"] {
+            let launcher = root.appendingPathComponent("bin/" + name)
+            for ready in [false, true] {
+                let observed = try InstalledHostSnapshot(data: observation(ready: ready, launcher: launcher.path), root: root)
+                XCTAssertEqual(observed.launcher, launcher)
+                XCTAssertEqual(observed.ready, ready)
+                let saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(observed.installation)) as? [String: String]
+                XCTAssertEqual(Set(saved?.keys.map { $0 } ?? []), ["root", "home", "origin"])
+            }
+        }
+        XCTAssertThrowsError(try InstalledHostSnapshot(data: observation(ready: false, launcher: "/other/bin/amplifier"), root: root))
     }
     func testObservationCannotBindAnotherRootOrMalformedHome() throws {
         XCTAssertThrowsError(try InstalledHostSnapshot(data: observation(ready: true), root: URL(fileURLWithPath: "/other/install")))

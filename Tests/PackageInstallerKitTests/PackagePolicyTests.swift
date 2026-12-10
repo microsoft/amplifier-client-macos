@@ -124,6 +124,47 @@ final class MachineTrustTests: XCTestCase {
         _ = try MachineTrust.validate(request(origin: "https://127.0.0.1:8941"), now: date)
         _ = try MachineTrust.validate(request(origin: "https://[::1]:8941"), now: date)
     }
+    private func rootWithNames(_ names: [String], oneSet: Bool = false) throws -> Data {
+        func encoded(_ tag: UInt8, _ bytes: [UInt8]) -> [UInt8] {
+            let length = bytes.count
+            let prefix: [UInt8] = length < 128 ? [UInt8(length)] :
+                length < 256 ? [0x81, UInt8(length)] : [0x82, UInt8(length >> 8), UInt8(length & 255)]
+            return [tag] + prefix + bytes
+        }
+        let (_, original) = try MachineTrust.certificate(fixture("root"))
+        var certificate = try DER.parse(Array(original)).children(0x30)
+        var body = try certificate[0].children(0x30)
+        let attributes = names.map { encoded(0x30, [6, 3, 0x55, 4, 3] + encoded(0x0c, Array($0.utf8))) }
+        let subject = encoded(0x30, oneSet ? encoded(0x31, attributes.flatMap { $0 }) :
+            attributes.flatMap { encoded(0x31, $0) })
+        body[3] = try DER.parse(subject); body[5] = try DER.parse(subject)
+        certificate[0] = try DER.parse(encoded(0x30, body.flatMap(\.encoded)))
+        return Data(encoded(0x30, certificate.flatMap(\.encoded)))
+    }
+    func testRootShapeAcceptsOnlyCurrentAndRetainedSingleCommonNames() throws {
+        let stableName = try request().stableName
+        for name in ["Amplifier Local CA", "Amplifier Unified Local CA"] {
+            let shape = try CertificateShape(rootWithNames([name]))
+            XCTAssertNoThrow(try shape.validateRoot(stableName: stableName, now: date))
+            XCTAssertThrowsError(try shape.validateRoot(stableName: "other.local", now: date))
+            XCTAssertThrowsError(try shape.validateRoot(stableName: stableName, now: Date(timeIntervalSince1970: 0)))
+        }
+        for names in [[String](), ["Amplifier Local CA "], ["amplifier Local CA"],
+                      ["Other Amplifier Local CA"], ["Amplifier Unified Local CA extra"],
+                      ["Amplifier Local CA", "Amplifier Unified Local CA"]] {
+            for oneSet in [false, true] {
+                let shape = try CertificateShape(rootWithNames(names, oneSet: oneSet))
+                XCTAssertThrowsError(try shape.validateRoot(stableName: stableName, now: date), "\(names)")
+            }
+        }
+    }
+    func testCurrentRootNameDoesNotBypassTheOriginalCertificateSignature() throws {
+        // Only the shape fixture is renamed; its unchanged signature must fail.
+        // No keychain, trust setting or private key is created by these cases.
+        let renamed = try rootWithNames(["Amplifier Local CA"])
+        let pem = "-----BEGIN CERTIFICATE-----\n" + renamed.base64EncodedString() + "\n-----END CERTIFICATE-----\n"
+        XCTAssertThrowsError(try MachineTrust.validate(request(root: pem), now: date))
+    }
     private func evaluateFixture(_ trust: SecTrust, anchor: SecCertificate, at date: Date) -> Bool {
         // Assert production supplied no trusted anchors before using this
         // in-memory test root. This never changes a keychain or trust setting.

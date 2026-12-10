@@ -24,7 +24,7 @@ import ClientCore
         XCTAssertNotEqual(WorkspaceWindow.profileIdentifier(target), WorkspaceWindow.profileIdentifier(replacement))
         XCTAssertNotEqual(first.webView, second.webView)
         let scripts = first.webView.configuration.userContentController.userScripts
-        XCTAssertEqual(scripts.count, 2)
+        XCTAssertEqual(scripts.count, 3)
         XCTAssertTrue(scripts.allSatisfy(\.isForMainFrameOnly))
         XCTAssertFalse(first.chromeIntegrated)
         XCTAssertFalse(first.window!.styleMask.contains(.fullSizeContentView))
@@ -143,6 +143,112 @@ import ClientCore
         XCTAssertEqual(draft, "keep this draft")
         XCTAssertEqual(registry.services.first { $0.id == service.id }, service)
     }
+    func testSettingsUsesCurrentWindowDocumentAndActualMountedGroup() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)", name: "Work")
+        let other = try RegisteredService(address: "https://other.example.test", name: "Other")
+        let manager = WorkspaceWindows()
+        var rendered: [(WorkspaceSettingsSection?, String?, Bool)] = []
+        manager.makeLocalSettings = { _ in
+            WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
+                present: { rendered.append(($0, $1?.id, $2)) })
+        }
+        manager.update([service, other])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(service)
+        let work = try XCTUnwrap(owned().first), window = try XCTUnwrap(work.window)
+        let page = work.webView
+        try await launchDocumentLoaded(page); try await installLaunchConsumer(page)
+        try await launchEventually(page) { try await page.evaluateJavaScript("amplifierWindow.getState() !== null") as? Bool == true }
+        let originalDocument = try await page.evaluateJavaScript("__amplifierWorkspaceLaunch.documentID") as? String
+        _ = try await page.evaluateJavaScript("document.querySelector('textarea').value = 'unfinished editor'; window.name = 'kept navigation'")
+        manager.openSettings(service, section: .updates)
+        try await launchEventually(page) { try await page.evaluateJavaScript("received.length") as? Int == 1 }
+        XCTAssertEqual(owned().count, 1); XCTAssertTrue(work.webView === page); XCTAssertTrue(work.window === window)
+        work.presentSettings(.group(.updates))
+        manager.openSettings(service, section: .privacy)
+        try await launchEventually(page) { try await page.evaluateJavaScript("received.length") as? Int == 2 }
+        // Native intent cannot advance the accessory while the shared editor
+        // rejects navigation and still reports Updates as the actual group.
+        XCTAssertEqual(work.settingsPresentation, .group(.updates))
+        work.presentSettings(.group(.updates))
+        XCTAssertEqual(rendered.count, 1)
+        let draft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        let document = try await page.evaluateJavaScript("__amplifierWorkspaceLaunch.documentID") as? String
+        XCTAssertEqual(draft, "unfinished editor"); XCTAssertEqual(document, originalDocument)
+        work.presentSettings(.group(.privacy)); XCTAssertEqual(rendered.last?.0, .privacy)
+        XCTAssertEqual(rendered.last?.1, service.id); XCTAssertEqual(rendered.last?.2, false)
+        work.presentSettings(.index); XCTAssertEqual(work.settingsPresentation, .index)
+        XCTAssertFalse(work.nativeSettingsVisible, "Compact web index gains no second native chooser")
+        work.presentSettings(.hidden); XCTAssertEqual(work.settingsPresentation, .hidden)
+        work.presentSettings(.group(.updates))
+        work.select(other)
+        XCTAssertEqual(work.settingsPresentation, .hidden)
+        XCTAssertFalse(work.nativeSettingsVisible); XCTAssertEqual(work.destination.serviceID, other.id)
+        work.select(service)
+        XCTAssertTrue(work.webView === page)
+        let retained = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        XCTAssertEqual(retained, "unfinished editor")
+        var paused = service; paused.paused = true
+        manager.update([paused, other]); manager.openSettings(paused, section: .updates)
+        XCTAssertEqual(owned().count, 1); XCTAssertTrue(work.nativeSettingsVisible)
+        XCTAssertEqual(rendered.last?.2, true)
+    }
+    func testNoHostSettingsUsesNativeWindowThenAdoptsSameWindowForExplicitComputer() throws {
+        _ = NSApplication.shared
+        let manager = WorkspaceWindows()
+        var constructions = 0, renders: [WorkspaceSettingsSection?] = []
+        manager.makeLocalSettings = { _ in
+            constructions += 1
+            return WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
+                present: { group, _, nativeOnly in XCTAssertTrue(nativeOnly); renders.append(group) })
+        }
+        manager.openSettings(section: .updates)
+        let window = try XCTUnwrap(manager.settingsWindow)
+        XCTAssertFalse(window.windowController is WorkspaceWindow)
+        XCTAssertFalse(window.contentView?.subviews.contains { $0 is WKWebView } ?? true)
+        XCTAssertEqual(constructions, 1); XCTAssertEqual(renders.last!, .updates)
+        manager.openSettings(section: .privacy)
+        XCTAssertTrue(manager.settingsWindow === window); XCTAssertEqual(constructions, 1)
+        let service = try RegisteredService(address: "https://other.example.test", name: "Other")
+        manager.update([service]); manager.openSettings(service, section: .updates, hostAvailable: false)
+        XCTAssertTrue(manager.settingsWindow === window)
+        XCTAssertFalse(window.windowController is WorkspaceWindow, "Known stopped host does not create a WebView")
+        manager.open(service)
+        let workspace = try XCTUnwrap(window.windowController as? WorkspaceWindow)
+        defer { workspace.close() }
+        XCTAssertTrue(workspace.window === window); XCTAssertEqual(workspace.destination.serviceID, service.id)
+    }
+    func testNativeSettingsLayoutKeepsWebControlsVisibleAndInvalidatesWithPage() throws {
+        _ = NSApplication.shared
+        let (service, target) = try destination()
+        var renders = 0
+        let controller = WorkspaceWindow(destination: target, makeLocalSettings: { _ in
+            WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
+                present: { _, _, _ in renders += 1 })
+        })
+        controller.update([service]); controller.show(); defer { controller.close() }
+        for size in [NSSize(width: 1200, height: 800), NSSize(width: 620, height: 440)] {
+            controller.window?.setContentSize(size)
+            controller.presentSettings(.group(.appearance))
+            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
+            controller.window?.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThanOrEqual(controller.webView.bounds.width, 620)
+            XCTAssertGreaterThan(controller.webView.bounds.height, 180)
+        }
+        XCTAssertEqual(renders, 1, "Resizing does not rebuild content or repeat native observations")
+        controller.clearSettingsPresentation()
+        XCTAssertEqual(controller.settingsPresentation, .hidden)
+        controller.showNativeSettings(.updates); XCTAssertTrue(controller.nativeSettingsVisible)
+        controller.close(); XCTAssertFalse(controller.nativeSettingsVisible)
+    }
     func testComputerMenuAnchorUsesWebKitCoordinatesAtNormalAndEnlargedZoom() throws {
         _ = NSApplication.shared
         let (_, target) = try destination()
@@ -169,6 +275,245 @@ import ClientCore
                                "The menu belongs below the header button, not at the viewport's bottom")
             }
         }
+    }
+    func testChatLinksReuseTheFrontmostMatchingWorkDocumentAndRestoreItsWindow() async throws {
+        let app = NSApplication.shared, priorPolicy = NSApp.activationPolicy()
+        app.setActivationPolicy(.regular); app.finishLaunching()
+        defer { app.setActivationPolicy(priorPolicy) }
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)", name: "Synthetic")
+        let manager = WorkspaceWindows(); manager.update([service])
+        let prior = Set(app.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            app.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(service)
+        let first = try XCTUnwrap(owned().first), page = first.webView
+        try await launchDocumentLoaded(page)
+        let document = try await page.evaluateJavaScript("window.__amplifierWorkspaceLaunch.documentID") as? String
+        _ = try await page.evaluateJavaScript("document.querySelector('textarea').value = 'unsent draft'; window.name = 'same document'")
+        try await installLaunchConsumer(page)
+        manager.open(service, chat: "first chat")
+        try await launches(page, count: 1)
+        manager.open(service, chat: "second chat")
+        try await launches(page, count: 2)
+        XCTAssertEqual(owned().count, 1)
+        XCTAssertTrue(first.webView === page)
+        let currentDocument = try await page.evaluateJavaScript("window.__amplifierWorkspaceLaunch.documentID") as? String
+        let draft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        let name = try await page.evaluateJavaScript("window.name") as? String
+        let ids = try await page.evaluateJavaScript("received.map(value => new URL(value).searchParams.get('chat'))") as? [String]
+        XCTAssertEqual(currentDocument, document); XCTAssertEqual(draft, "unsent draft")
+        XCTAssertEqual(name, "same document"); XCTAssertEqual(ids, ["first chat", "second chat"])
+
+        manager.open(service, newWindow: true)
+        let second = try XCTUnwrap(owned().first { $0 !== first })
+        try await launchDocumentLoaded(second.webView); try await installLaunchConsumer(second.webView)
+        first.show()
+        manager.open(service, chat: "frontmost")
+        try await launches(page, count: 3)
+        let otherCount = try await second.webView.evaluateJavaScript("received.length") as? Int
+        XCTAssertEqual(otherCount, 0, "Creation order must not override the frontmost matching window")
+        XCTAssertEqual(owned().count, 2, "Explicit New Window remains independent")
+        second.close()
+        first.window?.miniaturize(nil)
+        manager.open(service, chat: "restore")
+        try await launches(page, count: 4)
+        XCTAssertFalse(first.window?.isMiniaturized ?? true)
+        XCTAssertTrue(first.webView === page)
+    }
+    func testChatLinksDoNotRetargetCachedOtherComputerOrResetDocuments() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let local = try ManagedLocalInstallation(root: "/example/installed", home: "/example/data",
+                                                origin: "http://127.0.0.1:\(port)")
+        var registry = ServiceRegistry(); let service = try registry.adoptInstalled(local)
+        let other = try RegisteredService(address: "https://other.example.test", name: "Other")
+        let manager = WorkspaceWindows(); manager.update([service, other])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.openReset(service)
+        let reset = try XCTUnwrap(owned().first)
+        try await launchDocumentLoaded(reset.webView)
+        _ = try await reset.webView.evaluateJavaScript("history.replaceState(null, '', '/'); window.name = 'reset stayed'")
+        manager.open(service, chat: "cold")
+        let work = try XCTUnwrap(owned().first { $0.purpose == .work })
+        try await launchDocumentLoaded(work.webView)
+        let cold = try await work.webView.evaluateJavaScript("new URL(location.href).searchParams.get('chat')") as? String
+        XCTAssertEqual(cold, "cold", "A new page keeps the ordinary startup URL")
+        let coldURL = try XCTUnwrap(work.webView.url).absoluteString
+        try await installLaunchConsumer(work.webView)
+        let coldCount = try await work.webView.evaluateJavaScript("received.length") as? Int
+        XCTAssertEqual(coldCount, 0, "The cold receipt must not become a second navigation")
+        let coldReceipt = try await work.webView.evaluateJavaScript("initialLaunch") as? String
+        XCTAssertEqual(coldReceipt, coldURL, "The cold receipt uses WebKit's normalized startup URL")
+        work.select(other)
+        manager.open(service, chat: "new work")
+        XCTAssertEqual(owned().count, 3, "An inactive cached page is not a window displaying this computer")
+        XCTAssertEqual(work.destination.serviceID, other.id)
+        XCTAssertEqual(reset.purpose, .reset)
+        let resetName = try await reset.webView.evaluateJavaScript("window.name") as? String
+        XCTAssertEqual(resetName, "reset stayed")
+    }
+    func testChatLaunchBeforeConsumerKeepsOnlyLatestAndCancelsOnSwitchCloseAndRetirement() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        var service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        service.hostIdentity = "original-host"
+        let other = try RegisteredService(address: "https://other.example.test")
+        let target = try WorkspaceDestination(service: service)
+        for boundary in ["latest", "switch", "close", "identity", "navigation"] {
+            let controller = WorkspaceWindow(destination: target)
+            controller.update([service, other]); controller.show()
+            defer { controller.close() }
+            let page = controller.webView
+            page.load(URLRequest(url: target.url)); try await launchDocumentLoaded(page)
+            let before = try await page.evaluateJavaScript("window.__amplifierWorkspaceLaunch.documentID") as? String
+            controller.openChat(target.chat("old")); controller.openChat(target.chat("latest"))
+            switch boundary {
+            case "switch": controller.select(other)
+            case "close": controller.close()
+            case "identity":
+                var changed = service; changed.hostIdentity = "replacement-host"
+                controller.update([changed, other])
+            case "navigation":
+                page.load(URLRequest(url: target.url.appendingPathComponent("next")))
+                try await launchEventually(page) {
+                    let now = try await page.evaluateJavaScript("window.__amplifierWorkspaceLaunch?.documentID") as? String
+                    return now != nil && now != before
+                }
+            default: break
+            }
+            try await installLaunchConsumer(page)
+            if boundary == "latest" {
+                try await launches(page, count: 1)
+                let ids = try await page.evaluateJavaScript("received.map(value => new URL(value).searchParams.get('chat'))") as? [String]
+                XCTAssertEqual(ids, ["latest"])
+            } else {
+                let ids = try await page.evaluateJavaScript("received") as? [String]
+                XCTAssertEqual(ids, [], "\(boundary) must discard undelivered native navigation")
+            }
+        }
+    }
+    func testChatLinkWaitsThroughSignInUntilTheWorkspaceConsumerAcceptsIt() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        let target = try WorkspaceDestination(service: service)
+        let controller = WorkspaceWindow(destination: target); controller.update([service]); controller.show()
+        defer { controller.close() }
+        let page = controller.webView
+        page.load(URLRequest(url: target.url.appendingPathComponent("login")))
+        try await launchDocumentLoaded(page)
+        let loginDocument = try await page.evaluateJavaScript("__amplifierWorkspaceLaunch.documentID") as? String
+        try await installLaunchConsumer(page)
+        controller.openChat(target.chat("older")); controller.openChat(target.chat("after sign in"))
+        let loginCalls = try await page.evaluateJavaScript("received") as? [String]
+        XCTAssertEqual(loginCalls, [], "The login document is not the workspace consumer")
+        page.load(URLRequest(url: target.url))
+        try await launchEventually(page) {
+            let value = try await page.evaluateJavaScript("__amplifierWorkspaceLaunch.documentID") as? String
+            return value != nil && value != loginDocument && page.url?.path != "/login"
+        }
+        try await installLaunchConsumer(page)
+        try await launches(page, count: 1)
+        let ids = try await page.evaluateJavaScript("received.map(value => new URL(value).searchParams.get('chat'))") as? [String]
+        XCTAssertEqual(ids, ["after sign in"])
+        let status = (page.navigationDelegate as? WorkspacePage)?.status
+        XCTAssertEqual(status, "")
+    }
+    func testLaunchAdapterDelegatesExistingEngineQueueAndRejectsForeignOrStaleTargets() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start(), origin = try Endpoint("http://127.0.0.1:\(port)").url
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.addUserScript(WKUserScript(source: """
+        window.engineQueue = {registrations: 0, marker: 'engine-owned',
+          setConsumer(callback) { if (this !== engineQueue) throw Error('Wrong queue receiver');
+            this.registrations++; this.consumer = callback; return 'engine-result'; }};
+        Object.defineProperty(window, 'launchQueue', {value: engineQueue});
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        config.userContentController.addUserScript(WorkspaceLaunch.script(origin: origin))
+        let page = WKWebView(frame: .zero, configuration: config)
+        let loaded = expectation(description: "Engine queue document loaded"), delegate = DocumentLoad(loaded)
+        let initialURL = origin.absoluteString + "/?chat=initial"
+        page.navigationDelegate = delegate; page.load(URLRequest(url: try XCTUnwrap(URL(string: initialURL))))
+        await fulfillment(of: [loaded], timeout: 10)
+        if let error = delegate.error { throw error }
+        let result = try await page.evaluateJavaScript("window.received = []; launchQueue.setConsumer(params => received.push(params.targetURL))") as? String
+        XCTAssertEqual(result, "engine-result")
+        let preserved = try await page.evaluateJavaScript("launchQueue === engineQueue && engineQueue.registrations === 1 && engineQueue.marker === 'engine-owned'") as? Bool
+        XCTAssertEqual(preserved, true)
+        let accepted = try await launchJavaScript(page, "return await __amplifierWorkspaceLaunch.offer(__amplifierWorkspaceLaunch.documentID, 1, targetURL)",
+            arguments: ["targetURL": origin.absoluteString + "/?chat=native-delivery"])
+        XCTAssertEqual(accepted, true)
+        // The engine's delayed first startup receipt cannot retarget a newer
+        // native link. Later engine deliveries, including this URL, are real.
+        _ = try await launchJavaScript(page, "engineQueue.consumer({targetURL: initialURL}); engineQueue.consumer({targetURL: 'engine-delivery'}); engineQueue.consumer({targetURL: initialURL})",
+            arguments: ["initialURL": initialURL])
+        for url in ["https://foreign.example/?chat=bad", origin.absoluteString + "/other?chat=bad",
+                    origin.absoluteString + "/?chat=bad&action=send", origin.absoluteString + "/?chat=%00",
+                    origin.absoluteString + "/?settings=reset", origin.absoluteString + "/?settings=unknown",
+                    origin.absoluteString + "/?chat=bad&settings=updates", origin.absoluteString + "/?settings=updates&settings=privacy"] {
+            let refused = try await launchJavaScript(page, "return await __amplifierWorkspaceLaunch.offer(__amplifierWorkspaceLaunch.documentID, 2, targetURL)",
+                arguments: ["targetURL": url])
+            XCTAssertEqual(refused, false)
+        }
+        let stale = try await launchJavaScript(page, "return await __amplifierWorkspaceLaunch.offer('old-document', 2, targetURL)",
+            arguments: ["targetURL": origin.absoluteString + "/?chat=bad"])
+        XCTAssertEqual(stale, false)
+        var expected = [initialURL, origin.absoluteString + "/?chat=native-delivery", "engine-delivery", initialURL]
+        let settings: [WorkspaceSettingsSection?] = [nil] + WorkspaceSettingsSection.allCases.map(Optional.some)
+        for (index, section) in settings.enumerated() {
+            let target = origin.absoluteString + "/?settings=" + (section?.rawValue ?? "")
+            let accepted = try await launchJavaScript(page,
+                "return await __amplifierWorkspaceLaunch.offer(__amplifierWorkspaceLaunch.documentID, revision, targetURL)",
+                arguments: ["revision": index + 2, "targetURL": target])
+            XCTAssertEqual(accepted, true); expected.append(target)
+        }
+        let received = try await page.evaluateJavaScript("received") as? [String]
+        XCTAssertEqual(received, expected)
+        let frame = try await page.evaluateJavaScript("document.querySelector('iframe').contentWindow.launchQueue === undefined") as? Bool
+        XCTAssertEqual(frame, true, "Subframes receive no native URL adapter")
+    }
+    private func launchJavaScript(_ page: WKWebView, _ script: String,
+                                  arguments: [String: Any]) async throws -> Bool? {
+        try await withCheckedThrowingContinuation { continuation in
+            page.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { result in
+                continuation.resume(with: result.map { $0 as? Bool })
+            }
+        }
+    }
+    private func launchDocumentLoaded(_ page: WKWebView) async throws {
+        try await launchEventually(page) {
+            try await page.evaluateJavaScript("document.readyState === 'complete' && !!window.__amplifierWorkspaceLaunch && !!document.querySelector('textarea')") as? Bool == true
+        }
+    }
+    private func installLaunchConsumer(_ page: WKWebView) async throws {
+        _ = try await page.evaluateJavaScript("window.received = []; let startup = true; launchQueue.setConsumer(value => { if (startup) { startup = false; window.initialLaunch = value.targetURL; return; } received.push(value.targetURL); history.replaceState(history.state, '', '/'); })")
+    }
+    private func launches(_ page: WKWebView, count: Int) async throws {
+        try await launchEventually(page) { try await page.evaluateJavaScript("received.length") as? Int == count }
+    }
+    private func launchEventually(_ page: WKWebView, _ condition: () async throws -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if (try? await condition()) == true { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("The native URL delivery condition did not settle")
+        throw NSError(domain: "WorkspaceLaunchTests", code: 1)
     }
     private func loadDocument(_ page: WKWebView) async throws {
         let loaded = expectation(description: "Synthetic WebKit document loaded")

@@ -52,6 +52,21 @@ final class HostSetupTests: XCTestCase {
         XCTAssertThrowsError(try HostSetupResult(data: response(registered: NSNull()), destination: destination))
         XCTAssertThrowsError(try HostSetupResult(data: response(), destination: URL(fileURLWithPath: "/private/other")))
     }
+    func testResultKeepsExactCurrentOrRetainedLauncherWithoutChoosingAnAlias() throws {
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
+        for name in ["amplifier", "amplifier-unified"] {
+            let path = destination.appendingPathComponent("bin/" + name).path
+            value["launcher"] = path
+            let result = try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination)
+            XCTAssertTrue(result.ready); XCTAssertEqual(result.launcher, path)
+        }
+        for path in ["/private/other/bin/amplifier", destination.path + "/bin/../bin/amplifier",
+                     destination.path + "/bin/amplifier/", destination.path + "/bin/Amplifier",
+                     destination.path + "/bin/python", "amplifier", destination.path + "/bin/amplifier\u{0}"] {
+            value["launcher"] = path
+            XCTAssertThrowsError(try HostSetupResult(data: JSONSerialization.data(withJSONObject: value), destination: destination), path)
+        }
+    }
     func testResultRetainsCanonicalInstallationKindWithoutGuessingLegacyState() throws {
         var value = try XCTUnwrap(JSONSerialization.jsonObject(with: response()) as? [String: Any])
         XCTAssertNil(try HostSetupResult(data: response(), destination: destination).kind)

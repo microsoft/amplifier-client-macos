@@ -1,4 +1,17 @@
 import AppKit
+
+@MainActor private var settingsCheckWindows: [NSWindow] = []
+@MainActor private func mountSettings(_ content: SettingsContent) -> SettingsContent {
+    let window = EditingWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 680),
+        styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false; window.title = "Test workspace"
+    window.contentView = content.view; settingsCheckWindows.append(window)
+    return content
+}
+@MainActor private extension SettingsContent {
+    func showWindow(_ sender: Any?) { refreshForPresentation(); window?.makeKeyAndOrderFront(nil) }
+    func close() { window?.close() }
+}
 import QuartzCore
 setbuf(stdout, nil)
 
@@ -540,15 +553,15 @@ MainActor.assumeIsolated {
     defer { preferences.removePersistentDomain(forName: suite) }
     var changes: [String] = []; var connections = 0; var connectionActions: [ConnectionAction] = []
     var service = try! RegisteredService(address: "http://127.0.0.1:8941", name: "Office")
-    var settings: SettingsWindow!
-    settings = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil },
+    var settings: SettingsContent!
+    settings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil },
         preferenceChanged: { changes.append($0) },
         connectionAction: { action, id in
             precondition(id == service.id, "Actions must capture the selected service")
             connectionActions.append(action)
             service.paused = action != .resume
             settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
-        }, connect: { _, _, _ in connections += 1 })
+        }, connect: { _, _, _ in connections += 1 }))
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
     precondition(settings.window!.level == .normal, "Settings must not float over other apps")
     precondition(!settings.window!.styleMask.contains(.fullSizeContentView), "Sidebar must stay below the title bar")
@@ -594,9 +607,12 @@ MainActor.assumeIsolated {
     finish.selectedSegment = 1; NSApp.sendAction(finish.action!, to: finish.target, from: finish)
     precondition(preferences.string(forKey: "finish") == "dark" && changes.last == "finish" && connections == 0)
     precondition((cards + swatches).allSatisfy { !$0.isBordered && $0.bezelColor == nil }, "Content choices should not be prominent glass tiles")
-    precondition(settings.window!.toolbar!.items.count == 4 && !settings.window!.toolbar!.allowsUserCustomization)
+    let sectionChoice = settings.view.subviews.compactMap { $0 as? NSPopUpButton }
+        .first { $0.accessibilityIdentifier() == "localSettingsGroups" }!
+    precondition(sectionChoice.itemTitles == WorkspaceSettingsSection.allCases.map(\.title))
+    precondition(settings.window!.toolbar == nil, "The native content does not add a second toolbar")
     settings.showConnection()
-    precondition(settings.window!.title == "Computers" && preferences.integer(forKey: "settingsPane") == 2)
+    precondition(tabs.selectedTabViewItem?.identifier as? String == "connection" && preferences.integer(forKey: "settingsPane") == 2)
     let connectionButtons = tabs.tabViewItems[2].view!.subviews.compactMap { $0 as? NSButton }
     let pause = connectionButtons.first { $0.title == "Disconnect" }!
     pause.performClick(nil)
@@ -615,13 +631,13 @@ MainActor.assumeIsolated {
     catalog.replace(localRecord)
     precondition(catalog.preferredID == office.id, "Adding a computer must preserve the existing default")
     catalog.preferredID = lab.id
-    var managed: SettingsWindow!
+    var managed: SettingsContent!
     var changedIDs: [String] = []
     var repairIDs: [String] = []
     var resetIDs: [String] = []
     var removalIDs: [String] = []
     @MainActor func refreshServices() { managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [office.id: "Ready", lab.id: "Unavailable"]) }
-    managed = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in },
+    managed = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in },
         connectionAction: { action, id in
             changedIDs.append(id)
             var record = catalog.services.first { $0.id == id }!
@@ -632,15 +648,16 @@ MainActor.assumeIsolated {
             catalog.replace(record); refreshServices()
         }, repairLocal: { id in repairIDs.append(id) }, resetLocal: { id in resetIDs.append(id) }, removeLocal: { id in removalIDs.append(id) }, connect: { address, _, name in
             try catalog.register(address: address, name: name, reapproved: false); refreshServices()
-        })
+        }))
     refreshServices(); managed.showConnection()
     let managedTabs = managed.window!.contentView!.subviews.compactMap { $0 as? NSTabView }.first!
     let page = managedTabs.tabViewItems[2].view!
     let servicePicker = page.subviews.compactMap { $0 as? NSPopUpButton }.first!
     let serviceButtons = page.subviews.compactMap { $0 as? NSButton }
-    let repair = serviceButtons.first { $0.title == "Repair Amplifier…" }!
-    let reset = serviceButtons.first { $0.title == "Reset…" }!
-    let remove = serviceButtons.first { $0.title == "Remove this account’s host…" }!
+    let repair = managedTabs.tabViewItems[6].view!.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Repair Amplifier…" }!
+    let privacyButtons = managedTabs.tabViewItems[7].view!.subviews.compactMap { $0 as? NSButton }
+    let reset = privacyButtons.first { $0.title == "Reset…" }!
+    let remove = privacyButtons.first { $0.title == "Remove this account’s host…" }!
     precondition(remove.isEnabled)
     remove.performClick(nil)
     precondition(removalIDs == [lab.id] && catalog.preferredID == lab.id)
@@ -669,14 +686,12 @@ MainActor.assumeIsolated {
     let makeDefault = serviceButtons.first { $0.accessibilityLabel() == "Make this computer the default" }!
     precondition(catalog.preferredID == lab.id && !makeDefault.isEnabled)
     servicePicker.selectItem(at: 0); NSApp.sendAction(servicePicker.action!, to: servicePicker.target, from: servicePicker)
-    precondition(!repair.isEnabled)
-    precondition(!reset.isEnabled)
+    precondition(repair.isEnabled && reset.isEnabled && remove.isEnabled)
     NSApp.sendAction(remove.action!, to: remove.target, from: remove)
-    precondition(!remove.isEnabled && removalIDs == [lab.id], "Stale removal controls cannot select another computer")
     NSApp.sendAction(reset.action!, to: reset.target, from: reset)
-    precondition(resetIDs == [lab.id], "A stale Reset control cannot navigate a remote computer")
     NSApp.sendAction(repair.action!, to: repair.target, from: repair)
-    precondition(repairIDs == [lab.id], "Remote selections cannot request local Repair even through a stale control action")
+    precondition(removalIDs == [lab.id, lab.id] && resetIDs == [lab.id, lab.id] && repairIDs == [lab.id, lab.id],
+                 "Actions explicitly labeled On this Mac keep the unique managed local target while viewing a remote computer")
     precondition(catalog.preferredID == lab.id && addressField.stringValue == office.address && makeDefault.isEnabled,
                  "Inspecting another computer must not change the default destination")
     refreshServices()
@@ -689,7 +704,7 @@ MainActor.assumeIsolated {
     precondition(changedIDs == [office.id] && catalog.services[0].paused && !catalog.services[1].paused)
     servicePause.performClick(nil)
     serviceButtons.first { $0.title == "Add…" }!.performClick(nil)
-    precondition(!repair.isEnabled, "A new address is not an installed local Repair target")
+    precondition(repair.isEnabled, "Editing an address cannot replace the unique managed local Repair target")
     addressField.stringValue = "https://third.example"; nameField.stringValue = "Third service"
     refreshServices()
     precondition(addressField.stringValue == "https://third.example" && nameField.stringValue == "Third service" && addressField.isEnabled)
@@ -770,12 +785,12 @@ MainActor.assumeIsolated {
                  "Unconfirmed delivery belongs to the pending journal entry, never a new unsent draft")
     uncertainComposer.close()
     print("PASS: hidden native draft restoration, exact destination, save refusal, explicit reopen and no delivery replay")
-    let reopened = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: {_ in}, connect: {_,_,_ in})
-    precondition(reopened.window!.title == "Computers", "Restore last settings pane")
+    let reopened = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: {_ in}, connect: {_,_,_ in}))
+    precondition(reopened.view.subviews.compactMap { $0 as? NSTabView }.first?.selectedTabViewItem?.identifier as? String == "connection", "Restore last settings pane")
     preferences.removeObject(forKey: "endpoint"); preferences.set(0, forKey: "settingsPane")
-    let catalogOnlySettings = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in }, connect: { _, _, _ in })
+    let catalogOnlySettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in }, connect: { _, _, _ in }))
     catalogOnlySettings.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [:])
-    precondition(catalogOnlySettings.window!.title == "Appearance", "Catalog-only users must retain their last pane without a legacy endpoint preference")
+    precondition(catalogOnlySettings.view.subviews.compactMap { $0 as? NSTabView }.first?.selectedTabViewItem?.identifier as? String == "appearance", "Catalog-only users retain their last pane")
     precondition(TempoControls.statusSymbol(attention: false, working: false) == nil)
     precondition(TempoControls.statusSymbol(attention: true, working: false) != TempoControls.statusSymbol(attention: false, working: true))
     precondition(TempoControls.statusImage(attention: true, working: true) != nil)
@@ -811,6 +826,75 @@ MainActor.assumeIsolated {
     surface.handle.animationsEnabled = true
     surface.handle.update(connected: false, working: true, attention: true)
     precondition(surface.handle.activeAnimations.isEmpty, "Offline must clear stale work and attention")
+    var serviceActions: [String] = []
+    var appChecks = 0; var automaticChanges: [Bool] = []
+    let unifiedSettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil },
+        preferenceChanged: { _ in },
+        localServiceAction: { serviceActions.append($0) }, checkDesktopUpdate: { appChecks += 1 },
+        desktopUpdateState: { (true, false) }, automaticDesktopUpdates: { automaticChanges.append($0) },
+        connect: { _, _, _ in preconditionFailure("Settings navigation must not connect or grant access") }))
+    unifiedSettings.updateServices([], preferredID: nil, statuses: [:])
+    unifiedSettings.updateLocalService("This Mac: no managed local service", actions: [], hostAvailable: false)
+    unifiedSettings.showWindow(nil)
+    let openSettingsWindow = unifiedSettings.window!
+    unifiedSettings.updateServices(catalog.services, preferredID: lab.id, statuses: [:])
+    unifiedSettings.setContext(localRecord)
+    unifiedSettings.showSection(.updates)
+    let integratedTabs = unifiedSettings.window!.contentView!.subviews.compactMap { $0 as? NSTabView }.first!
+    let updatesPage = integratedTabs.tabViewItems[6].view!
+    let updateButtons = updatesPage.subviews.compactMap { $0 as? NSButton }
+    let start = updateButtons.first { $0.identifier?.rawValue == "start" }!
+    let stop = updateButtons.first { $0.identifier?.rawValue == "stop" }!
+    let restart = updateButtons.first { $0.identifier?.rawValue == "restart" }!
+    precondition(start.isHidden && stop.isHidden && restart.isHidden,
+                 "Saving a local registration alone never claims its service is ready")
+    unifiedSettings.updateLocalService("This Mac: checking service…", actions: [], hostAvailable: false)
+    precondition(serviceActions.isEmpty)
+    unifiedSettings.updateLocalService("This Mac: running", actions: ["stop", "restart"], hostAvailable: true)
+    precondition(unifiedSettings.window === openSettingsWindow && openSettingsWindow.isVisible
+                 && integratedTabs.selectedTabViewItem?.identifier as? String == "updates"
+                 && start.isHidden && !stop.isHidden && !restart.isHidden && serviceActions.isEmpty,
+                 "A status observation refreshes embedded controls without reopening or sending a command")
+    unifiedSettings.updateLocalService("This Mac: stopped", actions: ["start"], hostAvailable: false)
+    precondition(!start.isHidden && stop.isHidden && restart.isHidden)
+    start.performClick(nil)
+    NSApp.sendAction(stop.action!, to: stop.target, from: stop)
+    precondition(serviceActions == ["start"], "Only the applicable explicit service action is admitted")
+    let beforePresentation = preferences.dictionaryRepresentation() as NSDictionary
+    for group in WorkspaceSettingsSection.allCases {
+        unifiedSettings.present(section: group, service: office, nativeOnly: false)
+    }
+    precondition(beforePresentation.isEqual(to: preferences.dictionaryRepresentation()),
+                 "Mounted group presentation never writes settingsPane or any native preference")
+    let onlineChoice = unifiedSettings.view.subviews.compactMap { $0 as? NSPopUpButton }
+        .first { $0.accessibilityIdentifier() == "localSettingsGroups" }!
+    precondition(onlineChoice.isHidden, "Only the web sidebar chooses online groups")
+    onlineChoice.selectItem(at: 0); NSApp.sendAction(onlineChoice.action!, to: onlineChoice.target, from: onlineChoice)
+    precondition(integratedTabs.selectedTabViewItem?.identifier as? String == "privacy",
+                 "A hidden native chooser cannot override mounted web presentation")
+    unifiedSettings.present(section: .general, service: nil, nativeOnly: true)
+    precondition(!onlineChoice.isHidden && integratedTabs.selectedTabViewItem?.identifier as? String == "general")
+    precondition(beforePresentation.isEqual(to: preferences.dictionaryRepresentation()))
+    unifiedSettings.showSection(.updates)
+    updateButtons.first { $0.title == "Check desktop app…" }!.performClick(nil)
+    precondition(appChecks == 1)
+    let automatic = updateButtons.first { $0.title == "Automatically check for desktop app updates" }!
+    automatic.performClick(nil)
+    precondition(automaticChanges == [true])
+    unifiedSettings.updateServices([], preferredID: nil, statuses: [:])
+    unifiedSettings.close()
+    var secondLocal = try! RegisteredService(address: "https://second-local.example.test", name: "Other local installation")
+    secondLocal.managedLocal = try! ManagedLocalInstallation(root: "/example/second-installation", home: "/example/second-data", origin: secondLocal.address)
+    let ambiguous = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in },
+        repairLocal: { _ in preconditionFailure("An ambiguous local installation must not be guessed") }, connect: { _, _, _ in }))
+    ambiguous.updateServices([office, localRecord, secondLocal], preferredID: office.id, statuses: [:])
+    ambiguous.setContext(office); ambiguous.showSection(.updates)
+    let ambiguousTabs = ambiguous.window!.contentView!.subviews.compactMap { $0 as? NSTabView }.first!
+    let ambiguousRepair = ambiguousTabs.tabViewItems[6].view!.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Repair Amplifier…" }!
+    precondition(!ambiguousRepair.isEnabled)
+    NSApp.sendAction(ambiguousRepair.action!, to: ambiguousRepair.target, from: ambiguousRepair)
+    ambiguous.close()
+    print("PASS: same-window native content, six offline groups, read-only mounted groups, service controls and ambiguous-owner refusal")
     print("PASS: six shapes, exposed color swatches and glass choices, combined work/attention, hidden/offline animation suspension")
     print("PASS: avatar and preferences apply immediately; editing connection fields does not connect")
     window.orderOut(nil)
@@ -850,17 +934,16 @@ MainActor.assumeIsolated {
             canvas.cacheDisplay(in: canvas.bounds, to: rep)
             try! rep.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent(dark ? "tempo-controls-dark.png" : "tempo-controls-light.png"))
             preview.orderOut(nil)
-            let styledSettings = SettingsWindow(defaults: preferences, recoveryPath: nil, artwork: { name, palette, finish in
+            let styledSettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { name, palette, finish in
                 let url = atlasURL.deletingLastPathComponent().appendingPathComponent(AvatarAppearance.resourceName(name, finish: finish) + ".png")
                 guard let atlas = NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
                       let image = Optional(AvatarAppearance.thumbnail(atlas, palette: palette, shape: name)) else { return nil }
                 return image
-            }, preferenceChanged: { _ in }, connect: { _, _, _ in })
+            }, preferenceChanged: { _ in }, connect: { _, _, _ in }))
             styledSettings.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [office.id: "Ready", lab.id: "Unavailable"])
             styledSettings.showConnection()
             let styledComposer = TempoComposer(chats: [("chat-1", "Planning a trip")], anchor: window.frame)
-            for (name, controller) in [("settings", styledSettings as NSWindowController), ("composer", styledComposer as NSWindowController)] {
-                let sample = controller.window!
+            for (name, sample) in [("settings", styledSettings.window!), ("composer", styledComposer.window!)] {
                 sample.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 sample.setFrameOrigin(NSPoint(x: -10000, y: -10000)); sample.orderFrontRegardless()
                 let content = sample.contentView!

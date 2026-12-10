@@ -341,7 +341,7 @@ public enum OnlineBootstrap {
         existingConnectionTrust: (Data, Data, String) throws -> Bool = MachineTrust.existingConnectionTrust,
         existingBrowserTrust: (Data, Data, String) throws -> Bool = HostSetupRunner.existingBrowserTrust) throws -> UserInstallReport {
         guard let root = installed.root, let home = installed.homeDirectory, let origin = installed.network?.origin,
-              installed.launcher == URL(fileURLWithPath: root).appendingPathComponent("bin/amplifier-unified").path else {
+              HostSetupResult.acceptsLauncher(installed.launcher, root: URL(fileURLWithPath: root)) else {
             throw DER.invalid
         }
         let installation = try ManagedLocalInstallation(root: root, home: home.path, origin: origin)

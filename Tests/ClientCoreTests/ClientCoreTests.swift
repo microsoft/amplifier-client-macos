@@ -5,27 +5,6 @@ import FoundationNetworking
 #endif
 
 final class ClientCoreTests: XCTestCase {
-    func testWebAppLaunchPinsProfileWithoutChangingChatURL() throws {
-        let id = String(repeating: "a", count: 32)
-        let url = try Endpoint("https://host:8443").chatURL("chat A&other=value")
-        let args = WebAppLaunch.arguments(appID: id, target: url, profile: "Profile 1")
-        XCTAssertEqual(args.count, 3)
-        XCTAssertEqual(args.last, "--profile-directory=Profile 1")
-        let passedURL = try XCTUnwrap(URL(string: String(args[1].dropFirst("--app-launch-url-for-shortcuts-menu-item=".count))))
-        XCTAssertEqual(URLComponents(url: passedURL, resolvingAgainstBaseURL: false)?.queryItems, [URLQueryItem(name: "chat", value: "chat A&other=value")])
-        XCTAssertEqual(WebAppLaunch.arguments(appID: id, target: url, profile: nil).count, 2)
-        for invalid in ["../Default", "/tmp/profile", "..", "--profile-directory=Other", "Default\nOther", "", String(repeating: "a", count: 101)] {
-            XCTAssertNil(WebAppLaunch.profileDirectory(invalid), invalid)
-        }
-        XCTAssertEqual(WebAppLaunch.profileDirectory(" Default "), "Default")
-    }
-    func testBrowserProfileBindingRequiresExactAppIdentity() {
-        let id = String(repeating: "a", count: 32)
-        XCTAssertEqual(WebAppLaunch.browserID(for: "com.microsoft.edgemac.app." + id, appID: id), "com.microsoft.edgemac")
-        XCTAssertEqual(WebAppLaunch.browserID(for: "com.google.Chrome.app." + id, appID: id), "com.google.Chrome")
-        XCTAssertNil(WebAppLaunch.browserID(for: "com.microsoft.edgemac.app.other", appID: id))
-        XCTAssertNil(WebAppLaunch.browserID(for: "com.microsoft.edgemac.app." + id, appID: "--argument"))
-    }
     func snapshot(_ fingerprint: String = "one", host: String = "host", pinned: Bool = true) throws -> ObservationSnapshot {
         let value: [String: Any] = ["protocolVersion": 1, "hostIdentity": host, "hostInstanceId": UUID().uuidString,
             "workingCount": 1, "attentionCount": 1, "sessions": [], "sessionsTruncated": false, "itemsTruncated": false,
@@ -342,16 +321,6 @@ final class ClientCoreTests: XCTestCase {
         let old = try JSONDecoder().decode(Journal.self, from: JSONSerialization.data(withJSONObject: json))
         XCTAssertNil(old.replies[0].createCommandID)
         XCTAssertEqual(old.replies[0].text, "Old reply")
-    }
-    func testWebAppMatchingRequiresExactOriginAndScope() {
-        func match(_ launch: String, _ target: String) -> Bool { WebAppMatch.matches(URL(string: launch)!, target: URL(string: target)!) }
-        XCTAssertTrue(match("https://amplifier.example:8443/", "https://amplifier.example:8443?chat=abc"))
-        XCTAssertTrue(match("https://host/", "https://host:443/?chat=abc"))
-        XCTAssertFalse(match("https://amplifier.example:8443/", "http://127.0.0.1:8080?chat=abc"))
-        XCTAssertFalse(match("https://host:8443/", "https://host:9543/"))
-        XCTAssertFalse(match("https://host/", "http://host/"))
-        XCTAssertFalse(match("https://host/nested/index.html", "https://host/"))
-        XCTAssertFalse(match("https://user@host/", "https://host/"))
     }
     func testNewChatRetryReusesBothCommandIDsAndNeverSelectsBrowser() async throws {
         var ledger = Journal()

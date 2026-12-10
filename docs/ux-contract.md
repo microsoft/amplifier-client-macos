@@ -52,7 +52,33 @@ Use color selectively for status, selection and important actions. Keep the artw
 
 ## Settings structure
 
-For Tempo's three peer panes, prefer a persistent, noncustomizable native settings toolbar: Appearance, Notifications, Connection. Indicate selection, restore the last pane and update the window title to that pane. Retain Command-Comma, ordinary window level, and disabled minimize/maximize controls. Apple's [Settings guidance](https://developer.apple.com/design/human-interface-guidelines/settings) describes this pattern; the system-wide Settings application's large category sidebar is not a template every small app needs to copy. AppKit's [toolbar tab style](https://developer.apple.com/documentation/appkit/nstabviewcontroller/tabstyle-swift.enum/toolbar) supports this without replacing the application framework.
+Settings has six functional groups matching the shared client: General, AI &
+tools, Computers & connections, Appearance & notifications, Updates & repair,
+and Privacy & data. App-menu Settings, Command-Comma and menu-bar Settings enter
+the current workspace document. Check for Updates requests its Updates & repair
+group through the same navigation guard, retaining unfinished editors.
+
+The web sidebar is the single online group chooser. Corresponding native
+preferences appear in that same window under This Mac. The mounted view decides
+the group; a refused navigation never advances the native controls on its own.
+Keep ordinary window level, native keyboard editing, focus and explicit scope
+labels. Narrow windows place the scrollable local content below the web view.
+
+Without a usable host, that same window provides the native six-group chooser.
+Local login, connection and Tempo preferences stay available. General distinguishes
+opening the desktop app at sign-in from the background service. Appearance &
+notifications retains immediate Tempo appearance, notification and activity
+controls. Host editors are never copied into offline native forms. Selecting a
+group changes presentation only; it does not start, reconnect or repair a host.
+
+Updates & repair shows the actual local service observation, applicable explicit
+Start or Stop/Restart and Repair. Complete downloads repair with their included
+version; native-only downloads use the installed Installer. A failed observation does
+not mean stopped. Stop/Restart warns that local work may be interrupted; it does
+not affect remote computers. Desktop-app check preferences remain Sparkle's,
+separate from the named host's settings. Privacy & data retains Reset,
+account-host removal and shared-software removal with their distinct confirmations.
+The local actions explicitly say On this Mac and never target a remote host.
 
 Use a native single-selection segmented control for Clear / Dark. Keep eight directly selectable swatches with names, keyboard access and a visible selected mark, plus the six-avatar three-by-two gallery with a restrained selection outline/check. All remain one-action preferences. Use ordinary native field editors, appropriate switches/checkboxes and a standard Connect action within grouped content. [Segmented controls](https://developer.apple.com/design/human-interface-guidelines/segmented-controls) group closely related alternatives and communicate selection.
 
@@ -121,7 +147,7 @@ or over the avatar. Moving away from the edge restores the remembered height
 without changing the cap or fit-all preference. If even the expanded header
 cannot fit, temporarily hide the panel until space returns; retain its state.
 
-Settings → Tempo offers Group by service (off by default) and Show service
+Settings → Appearance & notifications → Tempo activity offers Group by service (off by default) and Show service
 headings (on by default, enabled only when grouping). Ungrouped sorting applies
 across all services; grouped sorting applies within each registration in saved
 service order. Requests for input/errors precede unread updates, which precede
@@ -149,20 +175,20 @@ Verify actual native controls on a Mac, not just static artwork. Choosing a colo
 
 ## Opening Amplifier
 
-Double-clicking the avatar and Open Amplifier activate/reopen the installed app,
-without navigating its current page. Chat links carry only the selected chat ID
-and reuse the PWA through its launch handler. Match installation metadata by origin
-and scope, never just the application name.
+Open Amplifier uses the existing saved native workspace. An explicitly managed
+local installation starts through its installed lifecycle owner; a remote
+connection has no local service authority. Open in Browser uses the ordinary
+default browser. Native entry does not require a PWA or a browser-profile choice;
+the obsolete app-shim scanner and profile override UI are removed. Saved browser
+preferences remain inert, and existing browser installations are untouched.
 
-Chromium app launches can silently target the wrong profile after switching browser
-profiles. Honor an explicit per-app profile binding, then a profile declared in the
-launcher metadata, otherwise leave selection to the browser. Never assume every
-installation uses Default, scan private browser profiles, or copy account data.
-The uncommon override lives under Advanced → Browser profile, is scoped to the
-exact installed app identity, persists across restarts, and can be cleared. This
-extra setup step is justified only for ambiguous multi-profile installations; routine
-notification opening remains one click. A successful OS launch callback is not proof
-of chat selection: qualify real navigation, foregrounding and window reuse on a Mac.
+The menu bar is deliberately short: actual local service state, Open, optional
+quick message/Continue draft, applicable Start or Stop/Restart, Settings and Quit.
+Computer switching and chat browsing stay in the workspace or Tempo. View →
+Saved messages retains Review, exact-chat Open and explicit Retry for genuinely
+unaccepted native messages; moving that entrance never accepts or resends them.
+File keeps workspace navigation and Close. Help offers help, feedback, deliberate
+connection details and Installer Repair even while the service is unavailable.
 
 ## Login startup
 
@@ -177,7 +203,7 @@ Quit remains a real quit; this is not a keep-alive service or crash restart loop
 
 ## Connection approval and updates
 
-**Repair This Mac…** in the native File menu uses the single explicitly managed
+**Repair This Mac…** in Help uses the single explicitly managed
 local installation; if more than one is present, open Computers to choose one.
 The selected local computer's **Repair Amplifier…** control never chooses the
 default or a remote computer instead. Repair opens the existing native plan,
@@ -244,15 +270,14 @@ in the application or published feed.
 
 ## Recovery and connection controls
 
-**Reset This Mac…** in File and **Reset…** beside the selected local computer's
-Repair control open that installation's signed-in Reset page. The page names
+**Reset…** in Settings → Privacy & data open that installation's signed-in Reset page. The page names
 what it will clear and keeps chats by default; opening it changes nothing.
 Use a separate workspace window so an unfinished draft or reading position is
 not replaced. A paused or remote registration is not a local Reset target.
 Native connection credentials, app preferences, login items and OS trust remain
 outside this host operation and must not be implied cleared.
 
-**Remove This Account's Host…** is a separate local-only File/Computers action.
+**Remove this account’s host…** is a separate local-only Privacy & data action.
 It names what the host owner will remove and retain, defaults to Cancel, and
 keeps data unless the person selects and separately confirms the listed local
 records. It explicitly keeps Amplifier in Applications, native connections,
@@ -323,9 +348,8 @@ existing drafts and pending replies retain their destination. Adding or editing
 a connection preserves the existing default. The first connection supplies one
 when none exists.
 
-The menu lists every service with its own status. Your chats groups by service,
-and multi-service notice details and desktop notifications include the service
-name. Duplicate custom names include the address. Attention/work totals describe
+Computers & connections lists saved services with their own status. Tempo
+notice details and desktop notifications include the service name. Duplicate custom names include the address. Attention/work totals describe
 currently available services; a partial outage is explicitly labeled unavailable,
 not silently reported as a complete zero. Paused services are labeled disconnected.
 
@@ -401,7 +425,7 @@ continues to catch wheel events across gaps and faded edges.
 
 ### Notice visibility
 
-Settings → Tempo exposes a native three-way Show notices control: Visible
+Settings → Appearance & notifications → Tempo activity exposes a native three-way Show notices control: Visible
 (default), Hidden, and On hover. Inclusion of ongoing work and service grouping
 remain separate choices. Visible shows available notices, including unread-only
 activity; Hidden keeps the list tucked away. Neither stops the avatar's status
@@ -437,3 +461,10 @@ Browser, Switch Computer, navigation and zoom remain in ordinary menus. Older
 clients, sign-in and unavailable pages keep the normal native titlebar and menus.
 Full screen and enlarged/narrow layouts retain their normal accessible controls.
 Switching a computer keeps each page's draft, navigation and zoom.
+Opening a notification or native chat link brings forward the frontmost work
+window already showing that computer and opens the chat there, without reloading
+its document. Restore a minimized match. Open a new window only when no work
+window currently shows that saved connection/profile; a computer cached behind
+another computer and separate Reset windows are not matches. Explicit
+New Window remains a separate choice. Existing shared-client draft and unsaved
+editor handling owns the navigation.

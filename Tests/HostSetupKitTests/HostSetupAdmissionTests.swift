@@ -140,6 +140,75 @@ final class HostSetupAdmissionTests: XCTestCase {
         _ = try session.observe(XCTUnwrap(found.operation))
         XCTAssertEqual(actions, ["discover", "observe"])
     }
+    func testEmbeddedRepairKeepsSelectedInstallationAndRechecksExistingWitness() throws {
+        let fixture = try fixture()
+        let local = try ManagedLocalInstallation(root: fixture.root.path,
+            home: fixture.directory.appendingPathComponent("retained-home").path, origin: "https://localhost:8941")
+        var actions = [String]()
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
+            repairing: local, verifyRepair: { actions.append("verify") },
+            chooseFreshPort: { XCTFail("Repair retains the existing port"); return 49152 }) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
+            if action == "discover" {
+                XCTAssertEqual(request["destination"] as? String, local.root)
+                return (0, try fixture.discovery(kind: "consumer", status: "installed", canRepair: true))
+            }
+            if action == "prepare" {
+                XCTAssertNil(request["startup"]); XCTAssertNil(request["port"])
+                XCTAssertEqual(request["selection"] as? NSDictionary, ["identity": "opaque"] as NSDictionary)
+                return (0, try fixture.result("prepared", canActivate: true))
+            }
+            XCTAssertEqual(action, "activate")
+            XCTAssertEqual(request["operation"] as? NSDictionary, fixture.operation as NSDictionary)
+            return (0, try fixture.result("installed", canStart: true))
+        }
+        let found = try session.discover()
+        XCTAssertEqual(actions, ["discover"])
+        let prepared = try session.prepare(found)
+        _ = try session.activate(XCTUnwrap(prepared.operation))
+        XCTAssertEqual(actions, ["discover", "verify", "prepare", "verify", "activate", "verify"])
+        XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
+    }
+    func testEmbeddedRepairRefusesFreshScriptOrDifferentRootWithoutEffects() throws {
+        for (kind, differentRoot) in [("fresh", false), ("script", false), ("consumer", true)] {
+            let fixture = try fixture()
+            let root = differentRoot ? fixture.directory.appendingPathComponent("selected-other") : fixture.root
+            let local = try ManagedLocalInstallation(root: root.path,
+                home: root.appendingPathComponent("app").path, origin: "https://localhost:8941")
+            var actions = [String]()
+            let session = HostSetupRunner.SetupSession(destination: root, support: fixture.support,
+                repairing: local, verifyRepair: { XCTFail("No mutation witness for another installation") }) { executable, args, _ in
+                if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+                let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+                actions.append(try XCTUnwrap(request["action"] as? String))
+                return (0, try fixture.discovery(kind: kind, status: kind == "consumer" ? "installed" : "discovered", canRepair: kind == "consumer"))
+            }
+            XCTAssertThrowsError(try session.discover())
+            XCTAssertEqual(actions, ["discover"])
+            XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
+        }
+    }
+    func testChangedRepairWitnessRefusesPreparationButDoesNotBlockUnknownObservation() throws {
+        let fixture = try fixture()
+        let local = try ManagedLocalInstallation(root: fixture.root.path,
+            home: fixture.root.appendingPathComponent("app").path, origin: "https://localhost:8941")
+        var actions = [String](), checks = 0
+        let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
+            repairing: local, verifyRepair: { checks += 1; throw HostSetupError.invalidPackage }) { executable, args, _ in
+            if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
+            let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
+            if action == "discover" { return (0, try fixture.discovery(kind: "consumer", status: "installed", canRepair: true)) }
+            XCTAssertEqual(action, "observe")
+            return (0, try fixture.result("unknown"))
+        }
+        XCTAssertThrowsError(try session.prepare(session.discover()))
+        let unknown = try HostSetupResult(data: fixture.result("unknown"), destination: fixture.root)
+        _ = try session.observe(XCTUnwrap(unknown.operation))
+        XCTAssertEqual(checks, 1); XCTAssertEqual(actions, ["discover", "observe"])
+    }
     func testFreshSetupUsesItsOpaqueSelectionAndRequestsBackgroundStartup() throws {
         let fixture = try fixture()
         var portChoices = 0
@@ -361,6 +430,64 @@ final class HostSetupAdmissionTests: XCTestCase {
             XCTAssertEqual(probe.actions, ["discover", "prepare", "activate", "start"])
             window.close()
         }
+    }
+    @MainActor func testSelectedEmbeddedRepairFinishesWithoutStartingOrPairingAgain() async throws {
+        _ = NSApplication.shared
+        for stopped in [true, false] {
+            let fixture = try fixture(), probe = SetupProbe()
+            let local = try ManagedLocalInstallation(root: fixture.root.path,
+                home: fixture.root.appendingPathComponent("app").path, origin: "https://localhost:8941")
+            var completions = 0, incompleteCloses = 0
+            let controller = HostSetupWindow(browserOnly: false, repairing: local,
+                discoverer: { probe.record("discover"); return try HostSetupDiscovery(data:
+                    fixture.discovery(kind: "consumer", status: "ready", canRepair: true), destination: fixture.root) },
+                preparer: { selected in
+                    XCTAssertEqual(selected.root, local.root); probe.record("prepare")
+                    return try HostSetupResult(data: fixture.result("prepared", canActivate: true), destination: fixture.root)
+                }, activator: { _ in
+                    probe.record("activate")
+                    return try HostSetupResult(data: fixture.result(stopped ? "installed" : "ready", canStart: stopped), destination: fixture.root)
+                }, starter: { _ in XCTFail("Repair preserves Stop"); throw HostSetupError.invalidPackage },
+                browserTrust: { _, _ in XCTFail("Existing repair witness owns connection verification") },
+                repairFinished: { completions += 1 }, didClose: { incompleteCloses += 1 },
+                connect: { _ in XCTFail("Repair must retain registration") })
+            let (window, primary, other, _) = try controls(controller)
+            try await wait { primary.isEnabled && primary.title == "Repair Amplifier" }
+            XCTAssertEqual(window.title, "Repair Amplifier"); XCTAssertTrue(other.isHidden)
+            XCTAssertEqual(primary.keyEquivalent, ""); XCTAssertEqual(completions, 0)
+            XCTAssertEqual(probe.actions, ["discover"])
+            primary.performClick(nil); primary.performClick(nil)
+            try await wait { primary.isEnabled && primary.title == "Done" }
+            XCTAssertEqual(probe.actions, ["discover", "prepare", "activate"])
+            XCTAssertEqual(completions, 1, "Refresh the existing Settings on confirmed completion, before Done")
+            primary.performClick(nil)
+            XCTAssertEqual(completions, 1)
+            window.close()
+            XCTAssertEqual(incompleteCloses, 0, "Closing completed Repair cannot unlock a later Settings action")
+        }
+    }
+    @MainActor func testSelectedEmbeddedRepairUnknownResultDoesNotBecomeAnotherRepairOrConnection() async throws {
+        _ = NSApplication.shared
+        let fixture = try fixture(), probe = SetupProbe()
+        let local = try ManagedLocalInstallation(root: fixture.root.path,
+            home: fixture.root.appendingPathComponent("app").path, origin: "https://localhost:8941")
+        var completions = 0
+        let controller = HostSetupWindow(browserOnly: false, repairing: local,
+            discoverer: { probe.record("discover"); return try HostSetupDiscovery(data:
+                fixture.discovery(kind: "consumer", status: "ready", canRepair: true), destination: fixture.root) },
+            preparer: { _ in probe.record("prepare"); throw HostSetupError.incomplete("Unconfirmed repair") },
+            activator: { _ in XCTFail("No activation after missing preparation"); throw HostSetupError.invalidPackage },
+            browserTrust: { _, _ in XCTFail("No new trust request") },
+            repairFinished: { completions += 1 }, connect: { _ in XCTFail("No new pairing") })
+        let (window, primary, _, _) = try controls(controller); defer { window.close() }
+        try await wait { primary.isEnabled && primary.title == "Repair Amplifier" }
+        primary.performClick(nil)
+        try await wait { primary.isEnabled && primary.title == "Check progress" }
+        primary.performClick(nil)
+        try await wait { primary.isEnabled && probe.count("discover") == 2 }
+        XCTAssertEqual(primary.title, "Check progress")
+        XCTAssertEqual(probe.actions, ["discover", "prepare", "discover"])
+        XCTAssertEqual(completions, 0)
     }
     @MainActor func testLostRepairDoesNotOfferAnotherRepairEvenIfOldHostIsStillReady() async throws {
         _ = NSApplication.shared
@@ -602,7 +729,7 @@ private final class SetupFixture: @unchecked Sendable {
     }
     private func ready() -> [String: Any] {
         ["home": directory.appendingPathComponent("retained-home").path,
-         "launcher": root.appendingPathComponent("bin/amplifier-unified").path,
+         "launcher": root.appendingPathComponent("bin/amplifier").path,
          "service": ["requested": true, "registered": true, "ready": true],
          "network": ["origin": "https://localhost:8941", "caFingerprint": Array(repeating: "AB", count: 32).joined(separator: ":")]]
     }

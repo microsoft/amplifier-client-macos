@@ -2,6 +2,84 @@
 import AppKit
 import WebKit
 import CoreFoundation
+import ClientCore
+
+/// URL delivery uses the web client's existing LaunchQueue consumer, separately
+/// from the presentation handshake below. It grants no web-to-native ability.
+@MainActor enum WorkspaceLaunch {
+    static func script(origin: URL) -> WKUserScript {
+        let encoded = String(data: try! JSONSerialization.data(withJSONObject: origin.absoluteString,
+                                                              options: .fragmentsAllowed), encoding: .utf8)!
+        return WKUserScript(source: """
+        (() => {
+          const origin = new URL(\(encoded)).origin;
+          if (window.top !== window || location.origin !== origin) return;
+          const documentID = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+          const initialURL = location.href;
+          const nativeQueue = window.launchQueue;
+          const nativeSetConsumer = nativeQueue?.setConsumer;
+          let consumer = null, pending = null, latest = 0, visibleDocument = true, startup = true, nativeStartup = true;
+          const discard = () => { const old = pending; pending = null; old?.resolve(false); };
+          const drain = () => {
+            if (!consumer || !pending) return;
+            const next = pending; pending = null;
+            try {
+              consumer(Object.freeze({targetURL: next.url, files: Object.freeze([])}));
+              next.resolve(true);
+            } catch { next.resolve(false); }
+          };
+          function setConsumer(callback) {
+            if (typeof callback !== 'function') throw new TypeError('Launch consumer must be a function');
+            consumer = callback;
+            // The shared receiver consumes this standard cold receipt without
+            // repeating its startup selection. Otherwise a first warm link to
+            // the original URL would be mistaken for that absent cold receipt.
+            if (startup) { startup = false; consumer(Object.freeze({targetURL: initialURL, files: Object.freeze([])})); }
+            // Preserve the engine's queue/receiver/return value and subsequent
+            // deliveries. Its first callback at the startup URL is the same
+            // cold receipt, even if it arrives after a newer native chat link.
+            const result = nativeSetConsumer?.call(nativeQueue, params => {
+              const duplicate = nativeStartup && params?.targetURL === initialURL;
+              nativeStartup = false;
+              if (!duplicate) callback(params);
+            });
+            drain(); return result;
+          }
+          if (nativeQueue) {
+            if (typeof nativeSetConsumer !== 'function') return;
+            try { Object.defineProperty(nativeQueue, 'setConsumer', {value: setConsumer, writable: true, configurable: true}); }
+            catch { return; } // Never replace a platform queue that cannot be adapted.
+          } else {
+            Object.defineProperty(window, 'launchQueue', {value: Object.freeze({setConsumer})});
+          }
+          Object.defineProperty(window, '__amplifierWorkspaceLaunch', {value: Object.freeze({
+            documentID,
+            offer(expected, revision, targetURL) {
+              if (!visibleDocument || expected !== documentID || !Number.isSafeInteger(revision) || revision <= latest)
+                return Promise.resolve(false);
+              let url;
+              try { url = new URL(targetURL); } catch { return Promise.resolve(false); }
+              const keys = [...url.searchParams.keys()].join(',');
+              const id = url.searchParams.get('chat');
+              const setting = url.searchParams.get('settings');
+              const chat = keys === 'chat' && id && id.length <= 200 && !/[\\x00-\\x1f\\x7f]/.test(id);
+              const settings = keys === 'settings' && ['', 'chat-input', 'ai-connections', 'computers', 'appearance', 'updates', 'privacy'].includes(setting);
+              if (location.origin !== origin || url.origin !== origin || url.pathname !== '/' ||
+                  url.username || url.password || url.hash || (!chat && !settings)) return Promise.resolve(false);
+              latest = revision; discard();
+              return new Promise(resolve => { pending = {url: url.href, resolve}; drain(); });
+            },
+            cancel(expected, revision) {
+              if (expected !== documentID || !Number.isSafeInteger(revision) || revision <= latest) return;
+              latest = revision; discard();
+            }
+          })});
+          window.addEventListener('pagehide', () => { visibleDocument = false; discard(); });
+          window.addEventListener('pageshow', () => { visibleDocument = true; });
+        })();
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+}
 
 /// Only presentation crosses this boundary. The native registry and ordinary
 /// AppKit window/menu owners still decide computer identity and every action.
@@ -32,15 +110,29 @@ struct WorkspaceChromeGeometry: Equatable {
     let scale: Double
 }
 
+enum WorkspaceSettingsPresentation: Equatable {
+    case hidden, index, group(WorkspaceSettingsSection)
+    static func read(_ value: Any?) -> Self? {
+        if value is NSNull { return .hidden }
+        guard let fields = value as? [String: Any], Set(fields.keys) == ["group"] else { return nil }
+        if fields["group"] is NSNull { return .index }
+        guard let name = fields["group"] as? String,
+              let section = WorkspaceSettingsSection(presentationGroup: name) else { return nil }
+        return .group(section)
+    }
+}
+
 enum WorkspaceChromeMessage {
-    case layout([WorkspaceChromeRect], String?)
+    case layout([WorkspaceChromeRect], String?, WorkspaceSettingsPresentation)
     case staleLayout
     case computers(WorkspaceChromeRect)
 
-    static func read(_ value: [String: Any], geometry: WorkspaceChromeGeometry) -> Self? {
-        guard WorkspaceChromeRect.number(value["version"]) == 1 else { return nil }
+    static func read(_ value: [String: Any], geometry: WorkspaceChromeGeometry, version: Int = 1) -> Self? {
+        guard [1, 2].contains(version), WorkspaceChromeRect.number(value["version"]) == Double(version) else { return nil }
         if value["type"] as? String == "layout" {
-            guard Set(value.keys) == ["version", "type", "revision", "viewport", "dragRegions", "background"],
+            let keys: Set<String> = ["version", "type", "revision", "viewport", "dragRegions", "background"]
+            let presentation = version == 2 ? WorkspaceSettingsPresentation.read(value["settings"]) : .hidden
+            guard let presentation, Set(value.keys) == (version == 2 ? keys.union(["settings"]) : keys),
                   let viewport = value["viewport"] as? [String: Any], Set(viewport.keys) == ["width", "height"],
                   let width = WorkspaceChromeRect.number(viewport["width"]), width > 0,
                   let height = WorkspaceChromeRect.number(viewport["height"]), height > 0,
@@ -59,7 +151,7 @@ enum WorkspaceChromeMessage {
                       text.first == "#", text.dropFirst().allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
                 background = text
             }
-            return stale ? .staleLayout : .layout(rectangles, background)
+            return stale ? .staleLayout : .layout(rectangles, background, presentation)
         }
         if value["type"] as? String == "computers" {
             guard Set(value.keys) == ["version", "type", "revision", "anchor"],
@@ -108,8 +200,11 @@ enum WorkspaceChromeMessage {
     private(set) var revision = 0
     private var geometry: WorkspaceChromeGeometry?
     private var origin: String
+    let version: Int
+    var hasSettingsDocument: Bool { version == 2 && committed && document != nil }
 
-    init(origin: URL) {
+    init(origin: URL, settingsSupported: Bool = false) {
+        version = settingsSupported ? 2 : 1
         var parts = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
         if parts.port == (parts.scheme == "https" ? 443 : 80) { parts.port = nil }
         parts.path = ""; parts.query = nil; parts.fragment = nil
@@ -126,7 +221,7 @@ enum WorkspaceChromeMessage {
           if (window.top !== window || location.origin !== \(encodedOrigin)) return;
           let state = null;
           Object.defineProperty(window, 'amplifierWindow', {value: Object.freeze({
-            version: 1, getState: () => state,
+            version: \(version), getState: () => state,
             postMessage: message => {
               const value = JSON.stringify(message);
               if (typeof value === 'string' && value.length <= 32768)
@@ -167,6 +262,7 @@ enum WorkspaceChromeMessage {
     }
     func didCommit() { invalidate(); committed = true; activate() }
     func deactivate() {
+        if let page, page.owner?.accepts(page) == true { page.owner?.clearSettingsPresentation() }
         navigation += 1
         if let document { publish(nil, document: document) }
         document = nil; geometry = nil
@@ -194,7 +290,7 @@ enum WorkspaceChromeMessage {
         let title: Any = next.title.map { $0.json as Any } ?? NSNull()
         let name = String((page.owner?.displayTitle ?? page.destination.title).components(separatedBy: .controlCharacters)
             .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
-        publish(["version": 1, "revision": revision, "origin": origin,
+        publish(["version": version, "revision": revision, "origin": origin,
                  "visible": next.title != nil, "rect": title, "scale": next.scale,
                  "computerName": name.isEmpty ? "This computer" : name], document: document)
     }
@@ -219,9 +315,11 @@ enum WorkspaceChromeMessage {
               let receivedRevision = WorkspaceChromeRect.number(payload["revision"]) else { invalidate(); return }
         // A layout already in flight during a resize is obsolete, not a new intent.
         guard receivedRevision == Double(revision) else { return }
-        guard let command = WorkspaceChromeMessage.read(payload, geometry: geometry) else { invalidate(); return }
+        guard let command = WorkspaceChromeMessage.read(payload, geometry: geometry, version: version) else { invalidate(); return }
         switch command {
-        case .layout(let rectangles, let background): owner.integrateChrome(regions: rectangles, background: background)
+        case .layout(let rectangles, let background, let settings):
+            owner.integrateChrome(regions: rectangles, background: background)
+            owner.presentSettings(settings)
         case .staleLayout:
             // WebKit can report the previous viewport once after AppKit has
             // changed its titlebar/size. The following resize layout is valid

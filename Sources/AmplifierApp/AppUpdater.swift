@@ -5,7 +5,7 @@ import ClientCore
 
 /// Sparkle owns verification, staging, installation, rollback and relaunch.
 /// A development build without an update channel does not poll a feed.
-@MainActor final class AppUpdater: NSObject, NSMenuItemValidation, SPUUpdaterDelegate {
+@MainActor final class AppUpdater: NSObject, SPUUpdaterDelegate {
     private var controller: SPUStandardUpdaterController?
     private var failure: String?
     private var fullFeed: String?
@@ -38,27 +38,10 @@ import ClientCore
         } catch { failure = error.localizedDescription }
     }
     func feedURLString(for updater: SPUUpdater) -> String? { fullFeed }
-    func addItems(to menu: NSMenu) {
-        menu.addItem(withTitle: "Check for Updates…", action: #selector(check(_:)), keyEquivalent: "").target = self
-        if let controller {
-            let automatic = menu.addItem(withTitle: "Automatically Check for Updates", action: #selector(toggleAutomatic(_:)), keyEquivalent: "")
-            automatic.target = self
-            automatic.state = controller.updater.automaticallyChecksForUpdates ? .on : .off
-        }
-    }
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(check(_:)) { return controller?.updater.canCheckForUpdates ?? true }
-        if menuItem.action == #selector(toggleAutomatic(_:)) {
-            menuItem.state = controller?.updater.automaticallyChecksForUpdates == true ? .on : .off
-            return controller != nil
-        }
-        return false
-    }
-    @objc private func toggleAutomatic(_ sender: NSMenuItem) {
-        guard let updater = controller?.updater else { return }
-        updater.automaticallyChecksForUpdates.toggle()
-    }
-    @objc private func check(_ sender: Any?) {
+    var canCheck: Bool { controller?.updater.canCheckForUpdates ?? true }
+    var automaticallyChecks: Bool? { controller?.updater.automaticallyChecksForUpdates }
+    func setAutomaticallyChecks(_ enabled: Bool) { controller?.updater.automaticallyChecksForUpdates = enabled }
+    func check(_ sender: Any? = nil) {
         if let controller { controller.checkForUpdates(sender); return }
         let alert = NSAlert()
         alert.messageText = "Preview updates"

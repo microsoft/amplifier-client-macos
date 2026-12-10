@@ -5,6 +5,46 @@ Shared promises and reviewed API references are indexed in
 [MP/MR](../contracts/README.md). This document describes implementation choices,
 not a separate authority for attention, permissions or recovery.
 
+## Integrated Settings and menu presentation
+
+`WorkspaceWindows` owns one Settings experience in the current workspace
+window. Menu and keyboard commands offer an exact `?settings=` URL through the
+existing LaunchQueue consumer; they never reload that document, change its
+computer or create a second Settings web view. The shared client owns its
+navigation guards and unfinished editors. Reset keeps its separate document.
+
+The paired version-2 presentation interface reports only the actual mounted
+six-group Settings view. `WorkspaceChrome` validates the exact closed shape,
+main frame, isolated document, origin, revision and geometry before presenting
+native content labeled This Mac beside that group. The compact web index has
+no second native group selector. Hidden Settings, navigation, invalid messages
+and retired/inactive pages remove the accessory. An unchanged layout does not
+repeat native observations or write `settingsPane` or any preference.
+
+`SettingsContent` retains the existing local preferences and action callbacks.
+Its six-group native chooser is available only offline or without a host, in the
+same window. A no-host window has no synthetic destination or WebKit profile;
+choosing a saved computer attaches its ordinary page to that exact window.
+The content is scrollable, beside the web view in wide windows and below it in
+narrow windows. Local login, registry, Keychain, Tempo, notifications, service
+and Sparkle owners remain unchanged. Layout never sends one of their actions.
+
+Local status is a bounded `HostSetupRunner.observeInstalled` read on deliberate
+menu/Settings entry, successful local registration completion and wake, never a
+new timer or a read on every chat update. Registration releases its operation
+guard before that one observation so already-open native Settings content refreshes;
+cancelled or failed registration does not trigger it or claim service readiness.
+Only the unchanged, explicitly managed installation can offer Start or
+Stop/Restart. The installed owner rechecks the registration and health around
+its existing command. Native admission retains the current operation/handoff
+and saved-draft guards; unknown results are reported without replay. Existing
+Sparkle, Installer Repair and Quit/stop owners are unchanged.
+
+The old PWA app-shim/profile override adapter has no production consumer in the
+native workspace path and is removed with its private helpers and tests.
+Default-browser handoff and isolated WebKit profiles remain. Unaccepted native
+reply recovery moves intact to View → Saved messages.
+
 ## Workspace windows
 
 `WorkspaceKit` presents the host-served UI in public `WKWebView` windows.
@@ -19,7 +59,7 @@ The workspace cannot execute native commands. Top-level navigation stays on its
 connection. Deliberate external links and Open in Browser use the default browser;
 an external redirect offers that handoff instead of launching it silently.
 
-`WorkspaceChrome` supplies the bounded version-1
+`WorkspaceChrome` supplies the bounded version-1 or paired version-2
 [native presentation capability](https://github.com/microsoft/amplifier-client-web/blob/main/docs/native-window.md).
 The web header fills the native title area after a valid layout handshake;
 AppKit keeps its standard window buttons. An isolated top-frame WebKit content
@@ -44,7 +84,37 @@ with its draft, navigation and zoom intact. New Window creates an independent
 page. Removed, disconnected-by-choice or changed identities retire their old
 pages without affecting the other computers in that window. Inactive pages
 cannot present dialogs, popups or external-browser requests.
-Notifications capture their original host and chat. Native file panels, page
+Notifications capture their original host and chat. Chat activation reuses the
+frontmost work window currently displaying that exact connection/profile. An
+inactive cached computer and a Reset document do not count.
+The existing window owner restores a minimized match. A cold window still loads
+the ordinary `?chat=` URL; explicit New Window remains independent.
+
+Warm chat and Settings URLs enter the shared client's existing `launchQueue.setConsumer`
+receiver without loading a new document. A top-frame, same-origin document-start
+adapter supplies that URL-only interface when absent; when the engine already
+supplies it, the adapter wraps/delegates its setter and preserves the queue,
+receiver, return value and later launches. It supplies one initial-URL receipt
+to settle the shared receiver's cold-duplicate handling. The engine stream keeps
+that same existing first-callback/initial-URL rule separately, so a delayed cold
+receipt cannot override a newer native link; later engine callbacks are forwarded.
+No timer guesses whether a callback was startup, and this does not claim an
+additional launch-source identity that the standard API does not provide.
+
+Only the latest undelivered native URL is held in memory. Its Promise settles
+when the consumer receives it, not when the server accepts navigation. The
+shared client still owns authentication, unsaved editors, newer navigation,
+errors and explicit Retry. Switching computers, closing, retiring the connection
+or replacing its document discards an undelivered offer. Document/revision checks
+keep late callbacks out of another page. The adapter neither sends commands nor
+adds a web-to-native handler, and does not depend on title geometry or the
+presentation handshake. A first load may accept a newer link before its consumer
+registers; the original cold URL is not submitted a second time as a chat action.
+The known sign-in document receives no offer: a never-offered URL can wait through
+its normal `/login` to workspace transition. Once offered to a workspace document,
+it is never replayed into a replacement document, even if no result was observed.
+
+Native file panels, page
 zoom, editing, dialogs and downloads use public AppKit/WebKit APIs. Closing a
 window never stops a service. A normal Dock/app launch opens the workspace;
 login and notification launches remain passive. Existing Tempo state survives.
@@ -265,6 +335,14 @@ including a custom installation location, without a native saved-root store.
 Unified verifies that the bundled version is suitable, retains the installation's
 data and connection, and owns stopping, replacement and recovery. Native discovery
 never starts repair, and an unknown operation never offers another preparation.
+Settings and Help route explicit Repair through this same window when the app
+includes a complete payload. The selected managed installation binds discovery
+and every operation; fresh setup, script adoption and another root are refused
+in this role. The existing same-account connection witness is rechecked before
+preparation and activation and after confirmed completion. Repair keeps the saved
+registration and returns to the existing Settings observation without pairing or
+requesting trust again. A stopped result stays stopped; Start remains its separate
+Settings action. Native-only downloads retain the existing online Installer path.
 An existing HTTPS origin is retained exactly, and leaf verification uses that
 hostname. This does not create a new address or permit an unqualified trust import.
 
