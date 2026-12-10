@@ -7,7 +7,12 @@ import ClientCore
 
 enum ConnectionAction { case pause, resume, forget }
 
-@MainActor final class SettingsWindow: NSWindowController {
+/// Native preferences content. WorkspaceWindows owns its containing window.
+@MainActor final class SettingsContent: NSObject {
+    let view = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680))
+    var window: NSWindow? { view.window }
+    private let sectionPicker = NSPopUpButton()
+    private var nativeOnly = true
     private let loginItem = LoginItemController()
     private let loginSwitch = NSSwitch()
     private let loginDetail = NSTextField(wrappingLabelWithString: "")
@@ -35,13 +40,10 @@ enum ConnectionAction { case pause, resume, forget }
     private let noticeVisibility = NSSegmentedControl(labels: NoticeVisibility.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     private let sectionTitle = NSTextField(labelWithString: "")
     private let scopeLabel = NSTextField(wrappingLabelWithString: "")
-    private let hostSettingsButton = NSButton(title: "Open settings", target: nil, action: nil)
     private let appearancePanes = NSSegmentedControl(labels: ["Tempo appearance", "Notifications", "Tempo activity"], trackingMode: .selectOne, target: nil, action: nil)
-    private var sectionButtons: [NSButton] = []
     private var context: RegisteredService?
     private var catalogAvailable = true
     private var localHostAvailable = false
-    private let openHostSettings: ((RegisteredService, WorkspaceSettingsSection) -> Void)?
     private let localServiceAction: ((String) -> Void)?
     private let reconnect: (() -> Void)?
     private let removeSoftware: (() -> Void)?
@@ -79,9 +81,9 @@ enum ConnectionAction { case pause, resume, forget }
     private let forgetButton = NSButton(title: "Forget…", target: nil, action: nil)
 
     init(defaults: UserDefaults, recoveryPath: String?, artwork: @escaping (String, String, String) -> NSImage?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, openHostSettings: ((RegisteredService, WorkspaceSettingsSection) -> Void)? = nil, localServiceAction: ((String) -> Void)? = nil, reconnect: (() -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, connect: @escaping (String, String, String) throws -> Void) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, reconnect: (() -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, connect: @escaping (String, String, String) throws -> Void) {
         self.defaults = defaults; self.artwork = artwork
-        self.openHostSettings = openHostSettings; self.localServiceAction = localServiceAction
+        self.localServiceAction = localServiceAction
         self.reconnect = reconnect; self.removeSoftware = removeSoftware
         self.checkDesktopUpdate = checkDesktopUpdate; self.desktopUpdateState = desktopUpdateState
         self.automaticDesktopUpdates = automaticDesktopUpdates
@@ -91,26 +93,19 @@ enum ConnectionAction { case pause, resume, forget }
         self.resetLocal = resetLocal
         self.removeLocal = removeLocal
         self.preferenceChanged = preferenceChanged; self.connect = connect; self.connectionAction = connectionAction; self.pair = pair; self.manageDevices = manageDevices
-        let window = EditingWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 680),
-            styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "Amplifier Settings"; window.titlebarAppearsTransparent = true
-        window.center(); window.isReleasedWhenClosed = false; window.level = .normal
-        super.init(window: window)
-        let root = window.contentView!
-        for (index, section) in WorkspaceSettingsSection.allCases.enumerated() {
-            let button = NSButton(radioButtonWithTitle: section.title, target: self, action: #selector(selectSection(_:)))
-            button.tag = index; button.frame = NSRect(x: 20, y: 622 - index * 48, width: 244, height: 36)
-            button.setAccessibilityIdentifier("settings-" + section.rawValue)
-            root.addSubview(button); sectionButtons.append(button)
-        }
-        sectionTitle.frame = NSRect(x: 284, y: 630, width: 492, height: 26)
+        super.init()
+        let root = view
+        sectionPicker.addItems(withTitles: WorkspaceSettingsSection.allCases.map(\.title))
+        sectionPicker.frame = NSRect(x: 164, y: 630, width: 352, height: 28)
+        sectionPicker.target = self; sectionPicker.action = #selector(selectSection(_:))
+        sectionPicker.setAccessibilityLabel("Settings on this Mac")
+        sectionPicker.setAccessibilityIdentifier("localSettingsGroups")
+        root.addSubview(sectionPicker)
+        sectionTitle.frame = NSRect(x: 24, y: 630, width: 492, height: 26)
         sectionTitle.font = .systemFont(ofSize: 20, weight: .semibold); root.addSubview(sectionTitle)
-        scopeLabel.frame = NSRect(x: 284, y: 592, width: 492, height: 34)
+        scopeLabel.frame = NSRect(x: 24, y: 592, width: 492, height: 34)
         scopeLabel.textColor = .secondaryLabelColor; root.addSubview(scopeLabel)
-        hostSettingsButton.frame = NSRect(x: 284, y: 550, width: 492, height: 32)
-        hostSettingsButton.target = self; hostSettingsButton.action = #selector(openSharedSettings)
-        hostSettingsButton.setAccessibilityIdentifier("openHostSettings"); root.addSubview(hostSettingsButton)
-        appearancePanes.frame = NSRect(x: 284, y: 506, width: 492, height: 28)
+        appearancePanes.frame = NSRect(x: 24, y: 506, width: 492, height: 28)
         appearancePanes.target = self; appearancePanes.action = #selector(selectAppearancePane)
         appearancePanes.setAccessibilityLabel("Appearance and notification preferences on this Mac")
         root.addSubview(appearancePanes)
@@ -118,7 +113,7 @@ enum ConnectionAction { case pause, resume, forget }
         pages.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(pages)
         NSLayoutConstraint.activate([
-            pages.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 284),
+            pages.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
             pages.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
             pages.topAnchor.constraint(equalTo: root.topAnchor, constant: 192),
             pages.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -20)
@@ -312,7 +307,7 @@ enum ConnectionAction { case pause, resume, forget }
 
         let ai = page("ai")
         ai.addSubview(label("AI & tools", y: 436))
-        ai.addSubview(label("Open the named computer’s settings above to manage its AI connections and tools. Those settings stay with that computer.", y: 380, secondary: true))
+        ai.addSubview(label("AI connections and tools stay with the connected computer. This Mac has no separate AI settings.", y: 380, secondary: true))
         let updates = page("updates")
         updates.addSubview(label("On this Mac", y: 436))
         localStatus.frame = NSRect(x: 0, y: 374, width: 492, height: 52)
@@ -332,7 +327,7 @@ enum ConnectionAction { case pause, resume, forget }
         reconnectButton.frame = NSRect(x: 260, y: 282, width: 160, height: 32)
         reconnectButton.isEnabled = reconnect != nil; updates.addSubview(reconnectButton)
         updates.addSubview(label("Desktop app", y: 210))
-        updates.addSubview(label("The desktop app and the viewed computer may have separate updates. Check the named computer’s settings above for its service and tools.", y: 162, secondary: true))
+        updates.addSubview(label("These controls update this Mac’s desktop app. The connected computer owns its service and tool updates.", y: 162, secondary: true))
         desktopCheck.frame = NSRect(x: 0, y: 116, width: 230, height: 32)
         desktopCheck.target = self; desktopCheck.action = #selector(checkAppUpdate); updates.addSubview(desktopCheck)
         automaticCheck.frame = NSRect(x: 0, y: 72, width: 492, height: 28)
@@ -340,7 +335,7 @@ enum ConnectionAction { case pause, resume, forget }
         updates.addSubview(automaticCheck)
         let privacy = page("privacy")
         privacy.addSubview(label("On this Mac", y: 436))
-        privacy.addSubview(label("Host data and access controls belong to the named computer’s settings above. The local actions below keep their separate confirmations.", y: 380, secondary: true))
+        privacy.addSubview(label("Host data and access controls stay with the connected computer. The actions below affect this Mac and keep their separate confirmations.", y: 380, secondary: true))
         if resetLocal != nil {
             resetButton.frame = NSRect(x: 0, y: 310, width: 230, height: 32)
             resetButton.target = self; resetButton.action = #selector(resetSelectedComputer)
@@ -355,10 +350,9 @@ enum ConnectionAction { case pause, resume, forget }
         removeApp.frame = NSRect(x: 0, y: 198, width: 330, height: 32)
         removeApp.isEnabled = removeSoftware != nil; privacy.addSubview(removeApp)
         refreshDesktopUpdates()
-        selectPage(at: min(7, max(0, defaults.object(forKey: "settingsPane") == nil ? 4 : defaults.integer(forKey: "settingsPane"))))
-        if recoveryPath != nil { showConnection() }
+        selectPage(at: min(7, max(0, defaults.object(forKey: "settingsPane") == nil ? 4 : defaults.integer(forKey: "settingsPane"))), persist: false)
+        if recoveryPath != nil { showSection(.computers, persist: false) }
     }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     @objc private func openLocalComputer() { useThisMac?() }
     @objc private func repairSelectedComputer() {
         guard catalogAvailable, repairButton.isEnabled, pairingTask == nil, let record = localRecord else { return }
@@ -451,10 +445,9 @@ enum ConnectionAction { case pause, resume, forget }
         var catalog = ServiceRegistry(); services.forEach { catalog.replace($0) }
         selectRecord(catalog.service(address: target) ?? services.first { $0.id == editingID })
     }
-    override func showWindow(_ sender: Any?) {
+    func refreshForPresentation() {
         refreshLoginItem(); refreshDesktopUpdates()
         showTempo.state = defaults.bool(forKey: "hideTempo") ? .off : .on
-        super.showWindow(sender)
     }
     @objc private func refreshLoginItem() {
         loginItem.refresh()
@@ -492,7 +485,7 @@ enum ConnectionAction { case pause, resume, forget }
         default: .appearance
         }
     }
-    func showSection(_ section: WorkspaceSettingsSection) {
+    func showSection(_ section: WorkspaceSettingsSection, persist: Bool = true) {
         let index: Int
         switch section {
         case .general: index = 4
@@ -502,32 +495,42 @@ enum ConnectionAction { case pause, resume, forget }
         case .updates: index = 6
         case .privacy: index = 7
         }
-        selectPage(at: index)
+        selectPage(at: index, persist: persist)
     }
-    @objc private func selectSection(_ sender: NSButton) {
-        guard WorkspaceSettingsSection.allCases.indices.contains(sender.tag) else { return }
-        showSection(WorkspaceSettingsSection.allCases[sender.tag])
+    @objc private func selectSection(_ sender: NSPopUpButton) {
+        guard nativeOnly, WorkspaceSettingsSection.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        showSection(WorkspaceSettingsSection.allCases[sender.indexOfSelectedItem])
     }
     @objc private func selectAppearancePane() {
         guard (0...2).contains(appearancePanes.selectedSegment) else { return }
         selectPage(at: [0, 1, 3][appearancePanes.selectedSegment])
     }
-    private func selectPage(at index: Int) {
+    private func selectPage(at index: Int, persist: Bool = true) {
         pages.selectTabViewItem(at: index)
         let current = section
-        sectionTitle.stringValue = current.title
-        window?.title = "Amplifier Settings — " + current.title
-        for (number, button) in sectionButtons.enumerated() {
-            button.state = WorkspaceSettingsSection.allCases[number] == current ? .on : .off
-        }
+        sectionTitle.stringValue = "This Mac"
+        sectionTitle.frame.size.width = nativeOnly ? 128 : 492
+        sectionPicker.selectItem(at: WorkspaceSettingsSection.allCases.firstIndex(of: current)!)
         appearancePanes.isHidden = current != .appearance
         appearancePanes.selectedSegment = [0, 1, 3].firstIndex(of: index) ?? 0
-        defaults.set(index, forKey: "settingsPane")
+        if persist { defaults.set(index, forKey: "settingsPane") }
         refreshContext(); refreshDesktopUpdates()
+    }
+    /// Renderer presentation is not user intent to change a saved preference.
+    func present(section: WorkspaceSettingsSection?, service: RegisteredService?, nativeOnly: Bool) {
+        self.nativeOnly = nativeOnly
+        sectionPicker.isHidden = !nativeOnly
+        if context != service { setContext(service) }
+        if let section { showSection(section, persist: false) }
+        sectionTitle.frame.size.width = nativeOnly ? 128 : 492
+        refreshForPresentation()
     }
     func setContext(_ service: RegisteredService?) {
         context = service
-        if !addingService && pairingTask == nil { selectRecord(service) }
+        let editingChanged = editedService.map {
+            address.stringValue != $0.address || serviceName.stringValue != $0.name || !token.stringValue.isEmpty
+        } ?? false
+        if !addingService && pairingTask == nil && !editingChanged { selectRecord(service) }
         refreshContext()
     }
     private var contextService: RegisteredService? {
@@ -539,21 +542,13 @@ enum ConnectionAction { case pause, resume, forget }
     }
     private func refreshContext() {
         let current = contextService
-        scopeLabel.stringValue = current.map { "Host settings: " + $0.displayName + ". Desktop preferences below stay on this Mac." }
+        scopeLabel.stringValue = current.map { "Connected computer: " + $0.displayName + ". Preferences below stay on this Mac." }
             ?? "Desktop preferences stay on this Mac. Choose a saved computer in Computers & connections for host settings."
         if let current, current.paused {
             scopeLabel.stringValue = current.displayName + " is disconnected. Resume it in Computers & connections. Local preferences stay available."
         } else if let current, current.managedLocal != nil, !localHostAvailable {
             scopeLabel.stringValue = "Host settings on " + current.displayName + " are unavailable. Start or check its service in Updates & repair."
         }
-        hostSettingsButton.title = current.map { "Open settings on " + $0.displayName } ?? "Choose a computer for host settings"
-        hostSettingsButton.toolTip = current?.address
-        hostSettingsButton.isEnabled = catalogAvailable && (current?.managedLocal == nil || localHostAvailable)
-            && current?.paused == false && openHostSettings != nil
-    }
-    @objc private func openSharedSettings() {
-        guard hostSettingsButton.isEnabled, let current = contextService, !current.paused else { return }
-        openHostSettings?(current, section)
     }
     func updateLocalService(_ message: String, actions: [String], hostAvailable: Bool = true) {
         localStatus.stringValue = message

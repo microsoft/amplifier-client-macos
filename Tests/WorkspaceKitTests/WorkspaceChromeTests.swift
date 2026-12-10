@@ -51,6 +51,29 @@ import ClientCore
         XCTAssertNil(WorkspaceChromeMessage.read(["version": 1, "type": "computers", "revision": 1,
             "anchor": ["x": 1150, "y": 0, "width": 100, "height": 32]], geometry: geometry))
     }
+    func testVersionTwoSettingsHasClosedShapeAndNeverChangesVersionOne() {
+        var value = layout; value["version"] = 2; value["settings"] = NSNull()
+        XCTAssertNil(WorkspaceChromeMessage.read(value, geometry: geometry))
+        XCTAssertNotNil(WorkspaceChromeMessage.read(value, geometry: geometry, version: 2))
+        for group in [NSNull() as Any, "general", "ai", "computers", "appearance", "updates", "privacy"] {
+            value["settings"] = ["group": group]
+            XCTAssertNotNil(WorkspaceChromeMessage.read(value, geometry: geometry, version: 2))
+        }
+        let invalids: [Any] = [true, "updates", [String: Any](), ["group": "chat-input"], ["group": "reset"],
+                              ["group": "updates", "command": "start"], ["group": true]]
+        for invalid in invalids {
+            value["settings"] = invalid
+            XCTAssertNil(WorkspaceChromeMessage.read(value, geometry: geometry, version: 2))
+        }
+        value.removeValue(forKey: "settings")
+        XCTAssertNil(WorkspaceChromeMessage.read(value, geometry: geometry, version: 2))
+        XCTAssertNil(WorkspaceChromeMessage.read(layout, geometry: geometry, version: 2))
+        let computers: [String: Any] = ["version": 2, "type": "computers", "revision": 1,
+            "anchor": ["x": 90, "y": 8, "width": 100, "height": 32]]
+        XCTAssertNotNil(WorkspaceChromeMessage.read(computers, geometry: geometry, version: 2))
+        XCTAssertNil(WorkspaceChromeMessage.read(computers.merging(["settings": NSNull()]) { _, new in new },
+                                               geometry: geometry, version: 2))
+    }
     func testWellFormedPriorViewportIsDiscardedWithoutBecomingInvalidInput() {
         var message = layout; message["viewport"] = ["width": 1100, "height": 800]
         guard case .staleLayout? = WorkspaceChromeMessage.read(message, geometry: geometry) else {
@@ -181,6 +204,47 @@ import ClientCore
         XCTAssertTrue(controller.retired)
     }
 
+    func testPairedVersionTwoShowsOnlyBoundMountedSettingsAndResetsOnInvalidMessage() async throws {
+        let app = NSApplication.shared
+        let priorPolicy = app.activationPolicy()
+        app.setActivationPolicy(.regular); app.finishLaunching()
+        defer { app.setActivationPolicy(priorPolicy) }
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        var groups: [WorkspaceSettingsSection?] = []
+        let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service), makeLocalSettings: { _ in
+            WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
+                present: { group, saved, nativeOnly in
+                    XCTAssertEqual(saved?.id, service.id); XCTAssertFalse(nativeOnly); groups.append(group)
+                })
+        })
+        controller.update([service]); controller.show(); defer { controller.close() }
+        let page = controller.webView
+        page.load(URLRequest(url: URL(string: service.address)!))
+        try await eventually(page: page, controller: controller) { try await self.state(page) != nil }
+        let adapter = try await page.evaluateJavaScript("amplifierWindow.version") as? Int
+        let initial = try await state(page)
+        XCTAssertEqual(adapter, 2); XCTAssertEqual(initial?["version"] as? Int, 2)
+        try await sendLayout(page)
+        _ = try await page.evaluateJavaScript("presentationTest.setSettings({group:'updates'})")
+        try await eventually(page: page, controller: controller) { controller.settingsPresentation == .group(.updates) }
+        let count = groups.count
+        try await sendLayout(page)
+        XCTAssertEqual(groups.count, count, "Repeated layout does not replay native presentation/actions")
+        _ = try await page.evaluateJavaScript("presentationTest.setSettings({group:null})")
+        try await eventually(page: page, controller: controller) { controller.settingsPresentation == .index }
+        XCTAssertFalse(controller.nativeSettingsVisible)
+        _ = try await page.evaluateJavaScript("presentationTest.setSettings(null)")
+        try await eventually(page: page, controller: controller) { controller.settingsPresentation == .hidden }
+        _ = try await page.evaluateJavaScript("presentationTest.setSettings({group:'privacy'})")
+        try await eventually(page: page, controller: controller) { controller.settingsPresentation == .group(.privacy) }
+        _ = try await page.evaluateJavaScript("presentationTest.setSettings({group:'privacy',action:'reset'})")
+        try await eventually(page: page, controller: controller) { try await self.state(page) == nil }
+        XCTAssertEqual(controller.settingsPresentation, .hidden); XCTAssertFalse(controller.chromeIntegrated)
+        XCTAssertEqual(groups, [.updates, .privacy])
+    }
+
     func testActualWebKitOwnsCanvasBlobBeforeItsObjectURLIsRevoked() async throws {
         let app = NSApplication.shared
         let priorPolicy = app.activationPolicy()
@@ -289,13 +353,14 @@ import ClientCore
         _ = try await page.evaluateJavaScript("""
         (() => {
           if (!window.presentationTest) {
-            let scheduled = false, renders = 0, background = '#18202A';
+            let scheduled = false, renders = 0, background = '#18202A', settings = null;
             const render = () => {
               scheduled = false; renders += 1;
               const state = amplifierWindow.getState();
               if (state) amplifierWindow.postMessage({
-                version:1,type:'layout',revision:state.revision,
-                viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background
+                version:state.version,type:'layout',revision:state.revision,
+                viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background,
+                ...(state.version === 2 ? {settings} : {})
               });
             };
             const schedule = () => {
@@ -310,7 +375,8 @@ import ClientCore
             window.addEventListener('amplifier-window-changed', schedule);
             window.presentationTest = {schedule,
               diagnostics: () => ({scheduled, renders}),
-              setBackground(value) { background = value; schedule(); }};
+              setBackground(value) { background = value; schedule(); },
+              setSettings(value) { settings = value; schedule(); }};
           }
           window.presentationTest.schedule();
         })()

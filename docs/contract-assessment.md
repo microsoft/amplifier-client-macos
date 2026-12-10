@@ -1,24 +1,20 @@
 # Mac contract assessment and work derived from gaps
 
-## Integrated Settings source candidate (2026-12-10)
+## Same-window Settings source candidate (2026-12-10)
 
-MP1/MP5 and MR1/MR2/MR3/MR5 retain their existing owners. The new native entrance
-uses six shared groups, scoped host links and offline native preferences. Menu
-bar service state comes from the installed observation owner, not chat counts.
-Start/Stop/Restart reuse the same installed lifecycle adapter as ordinary Open
-and Quit, with confirmation and unchanged installation/handoff guards.
-Sparkle retains native update verification; its settings move out of the tray.
-Unaccepted saved-message recovery remains reachable in View. Obsolete PWA
-profile setup and its unused adapter are removed.
+MP5 now explicitly covers Settings in the current workspace document, with
+native This Mac controls and the same-window offline chooser. Reset remains
+separate. MP1 and MR1/MR2/MR3/MR5 retain their original action/identity owners.
+The shared v2 mounted-group hint is presentation only; it never writes native
+preferences or grants service, credential or maintenance authority.
 
-Focused source and native surface checks cover exact connection navigation,
-Settings document/draft reuse, local-only controls, startup placement and menu
-simplification. Their execution result is pending disposable Mac qualification
-through the Sandbox Smart Tool; source implementation alone is not native
-readiness. The parent owns that environment and paired web qualification.
-No signing, publication or kept-device action is claimed. Combined installed-part
-maintenance and seamless in-document group changes remain outside this native
-presentation slice and must not be inferred from its desktop-app check button.
+The affected checks cover exact v1/v2 shapes, ordinary URL delivery, same-window
+and document reuse, retained editors, hidden/stale group invalidation, offline
+entry without WebKit, responsive layout and existing native preference/actions.
+These tests must execute on macOS for native acceptance. Local source/protocol
+checks, ordinary native CI, paired installed execution and signed/public delivery
+are distinct; no actual v2 installed journey or delivery is claimed here.
+The earlier frozen native47 composed media remains unchanged and storage-held.
 
 ## Existing-connection package completion candidate (2026-12-09)
 

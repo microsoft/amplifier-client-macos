@@ -1,29 +1,32 @@
 # Contract and host compatibility record
 
-## Integrated Settings source candidate (2026-12-10)
+## Same-window Settings source candidate (2026-12-10)
 
-This candidate follows Amplifier product direction at `1fc4f802eaa3be9ab3ea97e6409fc0b997138ab4`.
-Its native Settings groups use the canonical web pages `chat-input`,
-`ai-connections`, `computers`, `appearance`, `updates` and `privacy` through
-ordinary startup links. The corresponding accepted web selection is pending.
-Existing Reset remains local-only; no native message protocol changes.
-Native login, Sparkle, installation/service, Keychain, connection and journal
-identities are retained. Consumer wording names Amplifier; historical repository,
-file and protocol identities are not renamed by this presentation change.
+This candidate pairs the native adapter with web PR211, accepted revision
+`b235d478096b6da619841bafaf9232a6300a050d` (reviewed `522cf696`). The exact
+[`native-window.md`](https://github.com/microsoft/amplifier-client-web/blob/b235d478096b6da619841bafaf9232a6300a050d/docs/native-window.md)
+version-2 contract supplies only `settings: null | {group: null | groupName}`
+in the closed layout message. Adapter and state versions match. Version 1
+retains its original parser and fallback; version 2 is enabled only with the
+same-window native content factory. No group chooses a host or grants an action.
 
-The paired host at `bac71bba1f8e73196b84fbdc86897ef7bbef18b6` installs
-`bin/amplifier` and retains an exact saved `bin/amplifier-unified` entry for an
-older installation. Native setup accepts either only at the returned root.
-Later observation selects the exact launcher in that installation's existing
-private record and requires the observed result to retain it. It does not try
-alternate names, create aliases, replay setup or change the saved connection
-identity. Native source checks and actual installed adoption remain separate.
+The six presentation names map to the existing host page identifiers
+`chat-input`, `ai-connections`, `computers`, `appearance`, `updates` and `privacy`.
+Warm links share the existing URL-only LaunchQueue with chat links. Host sign-in,
+editor guards and latest navigation remain shared-client decisions. Reset stays
+separate. Native preferences keep the saved keys and login, Sparkle, Keychain,
+connection and journal owners. A mounted group never writes the saved native pane.
 
-The native group index is an intermediate integration: a later native link
-focuses the existing Settings document instead of resetting its current editor.
-This preserves drafts at the cost of using the shared navigation for a different
-group. Source checks, disposable Mac execution and paired release are distinct;
-no kept-Mac adoption or signing is part of this candidate.
+The earlier separate native Settings window and Settings-only WebKit window are
+removed together. The native-only fallback uses the same window; no host means
+no synthetic browser origin/profile. Source checks, ordinary native CI, exact
+paired installed execution and release/adoption remain separate. The earlier
+native47 guest/media is retained unchanged and does not qualify this candidate.
+
+The paired host launcher identity correction remains unchanged: native setup
+accepts the returned root's exact `bin/amplifier` or retained
+`bin/amplifier-unified`; later observation selects only the launcher recorded
+for that installation, without aliases or replay.
 
 ## Recovery navigation and fresh computer choice candidate (2026-12-04)
 

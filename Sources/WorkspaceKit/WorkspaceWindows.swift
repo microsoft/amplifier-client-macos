@@ -4,6 +4,15 @@ import WebKit
 import CryptoKit
 import ClientCore
 
+/// In-process native content only; no preference values cross the web bridge.
+@MainActor public struct WorkspaceLocalSettings {
+    public let view: NSView
+    public let present: (WorkspaceSettingsSection?, RegisteredService?, Bool) -> Void
+    public init(view: NSView, present: @escaping (WorkspaceSettingsSection?, RegisteredService?, Bool) -> Void) {
+        self.view = view; self.present = present
+    }
+}
+
 /// Presentation over the existing app-owned registry, never another catalog.
 @MainActor public final class WorkspaceWindows {
     private var windows: [WorkspaceWindow] = []
@@ -26,6 +35,12 @@ import ClientCore
         }
     }
     public var manageConnections: (() -> Void)?
+    public var makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)?
+    // A native-only workspace has no synthetic destination or browser store.
+    // Its exact NSWindow is adopted when the person chooses a real computer.
+    private var emptyWindow: NSWindowController?
+    private var emptySettings: WorkspaceLocalSettings?
+    public var settingsWindow: NSWindow? { front?.window ?? emptyWindow?.window }
     public convenience init() {
         self.init(fetchProfileIdentifiers: {
             // Cold enumeration uses a public, memory-only WebKit context. Keep
@@ -42,7 +57,7 @@ import ClientCore
          removeProfile: @escaping @MainActor (UUID) async throws -> Void) {
         self.fetchProfileIdentifiers = fetchProfileIdentifiers; self.removeProfile = removeProfile
     }
-    public var hasVisibleWindow: Bool { windows.contains { $0.window?.isVisible == true } }
+    public var hasVisibleWindow: Bool { windows.contains { $0.window?.isVisible == true } || emptyWindow?.window?.isVisible == true }
     public func update(_ services: [RegisteredService]) {
         guard !removingSoftware else { return }
         self.services = services; windows.forEach { $0.update(services) }
@@ -55,7 +70,7 @@ import ClientCore
             if chat != nil {
                 // A chat link changes the frontmost page already displaying
                 // this computer. A cached page in another computer's window is
-                // not that destination, nor is a separate Settings/Reset page.
+                // not that destination, nor is a separate Reset page.
                 let matches = { (window: WorkspaceWindow) in
                     !window.closed && window.purpose == .work && !window.retired
                         && window.destination.profileKey == destination.profileKey
@@ -66,28 +81,56 @@ import ClientCore
                     ?? windows.last(where: matches) {
                     existing.show(); existing.openChat(url); return
                 }
-            } else if let existing = windows.last(where: { !$0.isSettingsWindow && $0.contains(destination, url: nil) }) {
+            } else if let existing = windows.last(where: { $0.purpose == .work && $0.contains(destination, url: nil) }) {
                 existing.select(service); existing.show(); return
             }
         }
-        let controller = make(destination)
+        let controller = make(destination, reuseEmpty: !newWindow)
         controller.webView.load(URLRequest(url: url)); controller.show()
     }
-    /// Settings is an ordinary signed-in page in the captured connection's
-    /// profile. Reopening focuses its existing document, including an unfinished
-    /// editor; it never reloads either that document or the person's work page.
-    public func openSettings(_ service: RegisteredService, section: WorkspaceSettingsSection? = nil) {
+    /// Enter Settings through the current document's ordinary launch consumer.
+    /// Offline entry uses native controls in that same window, without a page load.
+    public func openSettings(_ service: RegisteredService? = nil, section: WorkspaceSettingsSection? = nil, hostAvailable: Bool = true) {
         guard !removingSoftware else { return }
-        guard let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
-        if let existing = windows.last(where: { $0.isSettingsWindow && $0.contains(destination, url: nil) }) {
-            existing.select(service); existing.show(); return
+        let focused = front.flatMap { current in services.first { current.destination.matches($0) } }
+        let selected = service ?? focused
+        if hostAvailable, let selected, let destination = try? WorkspaceDestination(service: selected), services.contains(selected) {
+            let matches = { (candidate: WorkspaceWindow) in
+                !candidate.closed && candidate.purpose == .work && !candidate.retired
+                    && candidate.destination.profileKey == destination.profileKey
+                    && candidate.destination.matches(selected)
+            }
+            let ordered = NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+            let controller = ordered.first(where: { candidate in windows.contains { $0 === candidate } && matches(candidate) })
+                ?? windows.last(where: matches) ?? make(destination, reuseEmpty: true)
+            controller.show(); controller.openSettings(section)
+            return
         }
-        let controller = make(destination)
-        controller.purpose = .settings
-        controller.webView.load(URLRequest(url: destination.settings(section))); controller.show()
+        if let front, front.purpose == .work {
+            front.show(); front.showNativeSettings(section); return
+        }
+        guard let makeLocalSettings else { return }
+        if emptyWindow == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 680),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            window.title = "Amplifier — Settings"; window.minSize = NSSize(width: 620, height: 440)
+            window.center(); window.isReleasedWhenClosed = false
+            emptyWindow = NSWindowController(window: window)
+            let settings = makeLocalSettings(window); emptySettings = settings
+            let scroll = NSScrollView(frame: window.contentView!.bounds)
+            scroll.hasVerticalScroller = true; scroll.autoresizingMask = [.width, .height]
+            scroll.documentView = settings.view; window.contentView = scroll
+        }
+        emptySettings?.present(section, selected, true)
+        if let scroll = emptyWindow?.window?.contentView as? NSScrollView, let document = scroll.documentView {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, document.bounds.height - scroll.contentView.bounds.height)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        emptyWindow?.showWindow(nil); emptyWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
     public var focusedService: RegisteredService? {
-        guard let focused = windows.first(where: { $0.window?.isKeyWindow == true }) else { return nil }
+        guard let focused = front else { return nil }
         return services.first { focused.destination.matches($0) }
     }
     /// Keep existing pages/drafts in place. Reuse only the exact Reset page;
@@ -145,6 +188,8 @@ import ClientCore
         let closing = windows
         windows.removeAll(); services.removeAll()
         closing.forEach { $0.closeForSoftwareRemoval() }
+        emptyWindow?.close(); emptyWindow?.window?.contentView = nil
+        emptyWindow = nil; emptySettings = nil
     }
     /// Deletes named WebKit profiles for this app and account, including
     /// forgotten registrations. Default stores, external browsers, downloaded
@@ -167,8 +212,11 @@ import ClientCore
         try Task.checkCancellation()
         guard remaining.isEmpty else { throw RemovalError.profilesRemain }
     }
-    private func make(_ destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil) -> WorkspaceWindow {
-        let controller = WorkspaceWindow(destination: destination, configuration: configuration)
+    private func make(_ destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil, reuseEmpty: Bool = false) -> WorkspaceWindow {
+        let reusable = reuseEmpty ? emptyWindow?.window : nil
+        if reuseEmpty { emptyWindow?.window = nil; emptyWindow = nil; emptySettings = nil }
+        let controller = WorkspaceWindow(destination: destination, configuration: configuration,
+                                         window: reusable, makeLocalSettings: makeLocalSettings)
         controller.onClose = { [weak self, weak controller] in
             guard let controller, !controller.hasActiveDownloads else { return }
             self?.windows.removeAll { $0 === controller }
@@ -189,13 +237,12 @@ import ClientCore
 /// Each window retains its own pages while switching computers. A page's
 /// destination and delegates never change, including callbacks after a switch.
 @MainActor final class WorkspaceWindow: NSWindowController, NSWindowDelegate {
-    enum Purpose: Equatable { case work, settings, reset }
+    enum Purpose: Equatable { case work, reset }
     private var pages: [String: WorkspacePage] = [:]
     private var retiredDownloadPages: [WorkspacePage] = []
     private var active: WorkspacePage
     private(set) var closed = false
     var purpose = Purpose.work
-    var isSettingsWindow: Bool { purpose == .settings }
     var destination: WorkspaceDestination { active.destination }
     var webView: WKWebView { active.webView }
     var retired: Bool { active.retired }
@@ -208,6 +255,15 @@ import ClientCore
     private var hasRegistrations = false
     private var webConstraints: [NSLayoutConstraint] = []
     private var webTop: NSLayoutConstraint?
+    private let makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)?
+    private var localSettings: WorkspaceLocalSettings?
+    private var settingsScroll: NSScrollView?
+    private var settingsConstraints: [NSLayoutConstraint] = []
+    private(set) var settingsPresentation = WorkspaceSettingsPresentation.hidden
+    private(set) var nativeSettingsVisible = false
+    private var settingsRequested = false
+    private var localSection: WorkspaceSettingsSection?
+    private var lastSettingsLayout: String?
     var onClose: (() -> Void)?
     var onDownloadsChanged: (() -> Void)?
     var onManage: (() -> Void)?
@@ -219,9 +275,11 @@ import ClientCore
         return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
-    init(destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil) {
-        active = WorkspacePage(destination: destination, configuration: configuration)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 800),
+    init(destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil,
+         window suppliedWindow: NSWindow? = nil, makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)? = nil) {
+        self.makeLocalSettings = makeLocalSettings
+        active = WorkspacePage(destination: destination, configuration: configuration, settingsSupported: makeLocalSettings != nil)
+        let window = suppliedWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 800),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: window); active.owner = self; pages[destination.profileKey] = active
         window.title = "Amplifier — " + destination.title; window.minSize = NSSize(width: 620, height: 440)
@@ -249,6 +307,7 @@ import ClientCore
         onClose = nil; onDownloadsChanged = nil; onManage = nil; onPopup = nil
         pages.values.forEach { $0.closeForSoftwareRemoval() }
         retiredDownloadPages.forEach { $0.closeForSoftwareRemoval() }
+        localSettings = nil; settingsScroll = nil
         close(); window?.delegate = nil; window?.contentView = nil; window = nil
         pages.removeAll(); retiredDownloadPages.removeAll()
     }
@@ -258,6 +317,92 @@ import ClientCore
         showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     }
     func openChat(_ url: URL) { if purpose == .work { active.openChat(url) } }
+    func openSettings(_ section: WorkspaceSettingsSection?) {
+        guard purpose == .work else { return }
+        settingsRequested = true
+        _ = prepareSettings()
+        if active.retired || !active.status.isEmpty { showNativeSettings(section); return }
+        if !active.chrome.hasSettingsDocument { showNativeSettings(section) }
+        let target = destination.settings(section)
+        if webView.url == nil { webView.load(URLRequest(url: target)) }
+        else { active.openChat(target) }
+    }
+    private func prepareSettings() -> Bool {
+        guard let window, let makeLocalSettings else { return false }
+        if localSettings == nil {
+            let content = makeLocalSettings(window); localSettings = content
+            let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.isHidden = true
+            scroll.translatesAutoresizingMaskIntoConstraints = false; scroll.documentView = content.view
+            scroll.setAccessibilityLabel("Settings on this Mac")
+            window.contentView?.addSubview(scroll); settingsScroll = scroll
+        }
+        return true
+    }
+    func showNativeSettings(_ section: WorkspaceSettingsSection? = nil) {
+        guard prepareSettings() else { return }
+        settingsRequested = true; nativeSettingsVisible = true
+        if let section { localSection = section }
+        localSettings?.present(localSection, registrations.first { destination.matches($0) }, true)
+        layoutSettings(); scrollSettingsToTop()
+    }
+    private func scrollSettingsToTop() {
+        guard let scroll = settingsScroll, let document = scroll.documentView else { return }
+        let y = document.isFlipped ? 0 : max(0, document.bounds.height - scroll.contentView.bounds.height)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView)
+    }
+    func presentSettings(_ presentation: WorkspaceSettingsPresentation) {
+        guard purpose == .work, !active.retired, active.status.isEmpty else { return }
+        guard settingsPresentation != presentation || nativeSettingsVisible else { return }
+        settingsPresentation = presentation; nativeSettingsVisible = false
+        switch presentation {
+        case .hidden: settingsRequested = false
+        case .index: settingsRequested = true
+        case .group(let section):
+            settingsRequested = true; localSection = section
+            guard prepareSettings() else { return }
+            localSettings?.present(section, registrations.first { destination.matches($0) }, false)
+        }
+        layoutSettings(); scrollSettingsToTop()
+    }
+    func clearSettingsPresentation() {
+        settingsPresentation = .hidden; nativeSettingsVisible = false
+        layoutSettings()
+    }
+    private func layoutSettings() {
+        guard let content = window?.contentView else { return }
+        let groupVisible: Bool
+        if case .group = settingsPresentation { groupVisible = true } else { groupVisible = false }
+        let visible = localSettings != nil && (nativeSettingsVisible || groupVisible)
+        settingsScroll?.isHidden = !visible
+        let beside = visible && content.bounds.width >= 1180
+        let height = min(320, content.bounds.height * 0.45)
+        let key = "\(visible)-\(beside)-\(visible && !beside ? height : 0)"
+        guard lastSettingsLayout != key else { return }
+        lastSettingsLayout = key
+        NSLayoutConstraint.deactivate(webConstraints + settingsConstraints)
+        webConstraints = [webView.leadingAnchor.constraint(equalTo: content.leadingAnchor)]
+        settingsConstraints = []
+        if visible, let scroll = settingsScroll {
+            settingsConstraints = [scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                                   scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
+            if beside {
+                settingsConstraints += [scroll.widthAnchor.constraint(equalToConstant: 540),
+                    scroll.topAnchor.constraint(equalTo: content.topAnchor, constant: 48)]
+                webConstraints += [webView.trailingAnchor.constraint(equalTo: scroll.leadingAnchor),
+                    webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
+            } else {
+                settingsConstraints += [scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                    scroll.heightAnchor.constraint(equalToConstant: height)]
+                webConstraints += [webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                    webView.bottomAnchor.constraint(equalTo: scroll.topAnchor)]
+            }
+        } else {
+            webConstraints += [webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                               webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
+        }
+        NSLayoutConstraint.activate(webConstraints + settingsConstraints)
+        content.layoutSubtreeIfNeeded(); active.chrome.updateGeometry()
+    }
     func contains(_ target: WorkspaceDestination, url: URL?) -> Bool {
         guard !closed, let page = pages[target.profileKey], !page.retired else { return false }
         return url == nil || page.webView.url == url
@@ -288,16 +433,18 @@ import ClientCore
         if target.profileKey == destination.profileKey { refresh(); return }
         let previous = active
         previous.cancelChatLaunch()
+        settingsRequested = false; clearSettingsPresentation()
         previous.chrome.deactivate(); fallbackChrome()
         if let saved = pages[target.profileKey], !saved.retired { active = saved }
         else {
             if let replaced = pages[target.profileKey], replaced.hasActiveDownloads {
                 retiredDownloadPages.append(replaced)
             }
-            active = WorkspacePage(destination: target); active.owner = self
+            active = WorkspacePage(destination: target, settingsSupported: makeLocalSettings != nil); active.owner = self
             pages[target.profileKey] = active; active.webView.load(URLRequest(url: target.url))
         }
         NSLayoutConstraint.deactivate(webConstraints); webTop?.isActive = false; previous.webView.removeFromSuperview()
+        lastSettingsLayout = nil
         attachPage(); refresh(); active.chrome.activate(); window?.makeFirstResponder(webView)
     }
     private func attachPage() {
@@ -306,7 +453,7 @@ import ClientCore
         webConstraints = [webView.leadingAnchor.constraint(equalTo: content.leadingAnchor), webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
         NSLayoutConstraint.activate(webConstraints)
-        layoutNotice()
+        layoutNotice(); layoutSettings()
         dragView.removeFromSuperview(); dragView.frame = content.bounds
         dragView.autoresizingMask = [.width, .height]; content.addSubview(dragView)
         content.layoutSubtreeIfNeeded()
@@ -320,6 +467,7 @@ import ClientCore
         notice.stringValue = active.status; notice.isHidden = active.status.isEmpty
         if active.retired || !active.status.isEmpty { active.chrome.deactivate(); fallbackChrome() }
         layoutNotice()
+        if settingsRequested && (active.retired || !active.status.isEmpty) { showNativeSettings() }
         if hadNotice && notice.isHidden { active.chrome.activate() }
     }
     private func layoutNotice() {
@@ -375,7 +523,7 @@ import ClientCore
     }
     func clearDragRegions() { dragView.regions = [] }
     func fallbackChrome() {
-        clearDragRegions()
+        clearSettingsPresentation(); clearDragRegions()
         guard let window else { return }
         let wasIntegrated = chromeIntegrated; chromeIntegrated = false
         window.styleMask.remove(.fullSizeContentView)
@@ -415,11 +563,11 @@ import ClientCore
     @objc func zoomIn(_ sender: Any?) { webView.pageZoom = min(3, webView.pageZoom + 0.1); active.chrome.updateGeometry() }
     @objc func zoomOut(_ sender: Any?) { webView.pageZoom = max(0.5, webView.pageZoom - 0.1); active.chrome.updateGeometry() }
     @objc func actualSize(_ sender: Any?) { webView.pageZoom = 1; active.chrome.updateGeometry() }
-    func windowDidResize(_ notification: Notification) { active.chrome.updateGeometry() }
+    func windowDidResize(_ notification: Notification) { layoutSettings(); active.chrome.updateGeometry() }
     func windowDidEnterFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowWillClose(_ notification: Notification) {
-        closed = true; active.cancelChatLaunch(); active.chrome.deactivate(); onClose?()
+        closed = true; clearSettingsPresentation(); active.cancelChatLaunch(); active.chrome.deactivate(); onClose?()
     }
 }
 
@@ -439,7 +587,7 @@ import ClientCore
     private var chatDocument: String?
     private var documentRevision = 0
     private var committedURL: URL?
-    private static let chatLaunchFailure = "Couldn't open that chat. Try its notification or chat link again."
+    private static let chatLaunchFailure = "Couldn't open that page. Try the link or Settings command again."
     // A retry may replace its preceding download error, never a later page or
     // download outcome. These witnesses live only with the current WebKit page.
     private var downloadFailure: UUID?
@@ -456,9 +604,9 @@ import ClientCore
         webView.removeFromSuperview()
         replacedDownloadFailures.removeAll(); downloadFailure = nil
     }
-    init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil) {
+    init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil, settingsSupported: Bool = false) {
         self.destination = destination
-        chrome = WorkspaceChrome(origin: destination.url)
+        chrome = WorkspaceChrome(origin: destination.url, settingsSupported: settingsSupported)
         let configuration = supplied ?? WKWebViewConfiguration()
         if supplied == nil { configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: WorkspaceWindow.profileIdentifier(destination)) }
         chrome.install(in: configuration)

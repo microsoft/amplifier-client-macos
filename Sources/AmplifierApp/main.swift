@@ -100,7 +100,9 @@ enum Keychain {
     private var panel: TempoPanel!
     private var surface: TempoSurface!
     private var sprite: SpriteView!
-    private var settings: SettingsWindow?
+    private let settingsContents = NSMapTable<NSWindow, SettingsContent>.weakToWeakObjects()
+    private var allSettings: [SettingsContent] { settingsContents.objectEnumerator()?.allObjects as? [SettingsContent] ?? [] }
+    private var settings: SettingsContent? { workspaces.settingsWindow.flatMap { settingsContents.object(forKey: $0) } }
     private var hostSetup: HostSetupWindow?
     private var hostConnection: HostConnectionWindow?
     private var composer: TempoComposer?
@@ -114,6 +116,7 @@ enum Keychain {
         NSApp.setActivationPolicy(.regular)
         installApplicationMenu()
         workspaces.manageConnections = { [weak self] in self?.showServiceSettings() }
+        workspaces.makeLocalSettings = { [unowned self] window in self.makeSettings(in: window) }
         do {
             do { clientStore = try NativeClientStore(folder: journalURL.deletingLastPathComponent()) }
             catch { NSApp.terminate(nil); return }
@@ -178,7 +181,7 @@ enum Keychain {
         }
         noticeVisibility.onChange = { [weak self] in
             guard let self else { return }
-            self.settings?.updateNoticeVisibility()
+            self.allSettings.forEach { $0.updateNoticeVisibility() }
             self.refreshBubbles(); self.requestVisibleDetails()
         }
         surface.installContextMenu(makeOptionsMenu())
@@ -495,8 +498,8 @@ enum Keychain {
         return snapshot.stopped ? ["start"] : []
     }
     private func updateLocalPresentation() {
-        settings?.updateLocalService(localStatus, actions: localServiceActions,
-            hostAvailable: localSnapshot?.ready == true && !localOperation && !observingLocalService)
+        allSettings.forEach { $0.updateLocalService(localStatus, actions: localServiceActions,
+            hostAvailable: localSnapshot?.ready == true && !localOperation && !observingLocalService) }
     }
     func menuWillOpen(_ menu: NSMenu) { refreshLocalService() }
     /// Read on deliberate menu/Settings entry, completed local registration and
@@ -641,7 +644,7 @@ enum Keychain {
     private func makeOptionsMenu() -> NSMenu {
         let menu = NSMenu()
         noticeOptions = TempoNoticeMenu(menu: menu, defaults: defaults) { [weak self] in
-            self?.settings?.updateNoticeVisibility()
+            self?.allSettings.forEach { $0.updateNoticeVisibility() }
             self?.preferenceChanged("noticeVisibility")
         }
         let settings = menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
@@ -1354,12 +1357,12 @@ enum Keychain {
         rebuildMenu(); requestVisibleDetails()
     }
     private func updateSettingsServices() {
-        settings?.updateServices(registry.services, preferredID: registry.preferredID,
+        allSettings.forEach { $0.updateServices(registry.services, preferredID: registry.preferredID,
             statuses: Dictionary(uniqueKeysWithValues: orderedConnections.map { ($0.registration.id, $0.status + ($0.dismissalStatus.map { " · " + $0 } ?? "")) }),
-            catalogError: registryReady ? nil : "Saved services could not be read. Existing credentials and replies are kept. Keep your settings for recovery before trying again.")
+            catalogError: registryReady ? nil : "Saved services could not be read. Existing credentials and replies are kept. Keep your settings for recovery before trying again.") }
     }
-    @objc private func showServiceSettings() { showSettings(); settings?.showConnection() }
-    @objc private func showUpdateSettings() { showSettings(); settings?.showSection(.updates) }
+    @objc private func showServiceSettings() { showSettings(section: .computers) }
+    @objc private func showUpdateSettings() { showSettings(section: .updates) }
     @objc private func showHelp() {
         NSWorkspace.shared.open(URL(string: "https://github.com/microsoft/amplifier-client-macos/blob/main/SUPPORT.md")!)
     }
@@ -1373,10 +1376,23 @@ enum Keychain {
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertSecondButtonReturn { wake() }
     }
-    @objc private func showSettings() {
+    @objc private func showSettings() { showSettings(section: nil) }
+    private func showSettings(section: WorkspaceSettingsSection?) {
         guard !quitting else { shutdownWindow?.show(); return }
-        if settings == nil {
-            settings = SettingsWindow(defaults: defaults, recoveryPath: storageReady ? nil : journalURL.path,
+        let service = workspaces.focusedService ?? selected?.registration
+        let available = registryReady && (service?.managedLocal == nil || (localSnapshot?.ready == true
+            && localSnapshot?.installation == service?.managedLocal && !localOperation && !observingLocalService))
+        workspaces.openSettings(service, section: section, hostAvailable: available)
+        updateSettingsServices(); updateLocalPresentation(); refreshLocalService()
+    }
+    private func makeSettings(in window: NSWindow) -> WorkspaceLocalSettings {
+        if let existing = settingsContents.object(forKey: window) {
+            return WorkspaceLocalSettings(view: existing.view, present: { [existing] section, service, nativeOnly in
+                existing.present(section: section, service: service, nativeOnly: nativeOnly)
+            })
+        }
+        weak var requestedSettings: SettingsContent?
+        let content = SettingsContent(defaults: defaults, recoveryPath: storageReady ? nil : journalURL.path,
                 artwork: { name, palette, finish in
                     guard let url = Bundle.module.url(forResource: AvatarAppearance.resourceName(name, finish: finish), withExtension: "png", subdirectory: "Resources"),
                           let source = NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
@@ -1417,8 +1433,8 @@ enum Keychain {
                                 // Opening a verified saved destination does not retarget a
                                 // composer, registration, credential or pending reply.
                                 self?.workspaces.open(saved)
-                            }, manual: { [weak self] in self?.settings?.enterAddress() }) { [weak self] origin in
-                            self?.settings?.connectLocalHost(origin)
+                            }, manual: { requestedSettings?.enterAddress() }) { origin in
+                            requestedSettings?.connectLocalHost(origin)
                         }
                     }
                     self.hostConnection?.showWindow(nil)
@@ -1449,10 +1465,6 @@ enum Keychain {
                         if let token = try await client.poll(id: request.id, verifier: verifier) { return token }
                     }
                     throw PairingError.expired
-                }, openHostSettings: { [weak self] service, section in
-                    guard let self, self.registryReady, self.registry.services.contains(service), !service.paused else { return }
-                    if service.managedLocal != nil && self.localSnapshot?.ready != true { return }
-                    self.workspaces.openSettings(service, section: section)
                 }, localServiceAction: { [weak self] command in self?.performLocalService(command) },
                 reconnect: { [weak self] in self?.wake() },
                 removeSoftware: { [weak self] in self?.removeSharedSoftware() },
@@ -1476,13 +1488,12 @@ enum Keychain {
                     state.onChange = { [weak self] in self?.rebuildMenu() }
                     self.start(state); self.rebuildMenu()
                 })
-        }
-        updateSettingsServices()
-        if let focused = workspaces.focusedService { settings?.setContext(focused) }
-        else if settings?.window?.isVisible != true { settings?.setContext(selected?.registration) }
-        updateLocalPresentation(); refreshLocalService()
-        if registry.services.isEmpty { settings?.showConnection() }
-        settings?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
+        requestedSettings = content
+        settingsContents.setObject(content, forKey: window)
+        updateSettingsServices(); updateLocalPresentation()
+        return WorkspaceLocalSettings(view: content.view, present: { [content] section, service, nativeOnly in
+            content.present(section: section, service: service, nativeOnly: nativeOnly)
+        })
     }
 
 }

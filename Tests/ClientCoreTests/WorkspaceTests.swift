@@ -37,6 +37,13 @@ final class WorkspaceTests: XCTestCase {
         var paused = try service(); paused.paused = true
         XCTAssertThrowsError(try WorkspaceDestination(service: paused))
     }
+    func testPresentationGroupsDoNotRenameExistingSettingsPages() {
+        XCTAssertEqual(["general", "ai", "computers", "appearance", "updates", "privacy"]
+            .compactMap(WorkspaceSettingsSection.init(presentationGroup:)), WorkspaceSettingsSection.allCases)
+        for invalid in ["chat-input", "ai-connections", "reset", "General", "", "service.stop"] {
+            XCTAssertNil(WorkspaceSettingsSection(presentationGroup: invalid))
+        }
+    }
     func testWindowIdentityCannotFollowChangedHostOrDefault() throws {
         var first = try service()
         let original = try WorkspaceDestination(service: first)

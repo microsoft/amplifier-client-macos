@@ -10,6 +10,19 @@ public enum WorkspaceSettingsSection: String, CaseIterable {
     case updates
     case privacy
 
+    /// Presentation group names are not the host's existing page identifiers.
+    public init?(presentationGroup: String) {
+        switch presentationGroup {
+        case "general": self = .general
+        case "ai": self = .ai
+        case "computers": self = .computers
+        case "appearance": self = .appearance
+        case "updates": self = .updates
+        case "privacy": self = .privacy
+        default: return nil
+        }
+    }
+
     public var title: String {
         switch self {
         case .general: "General"

@@ -54,20 +54,22 @@ Use color selectively for status, selection and important actions. Keep the artw
 
 Settings has six functional groups matching the shared client: General, AI &
 tools, Computers & connections, Appearance & notifications, Updates & repair,
-and Privacy & data. App-menu Settings, Command-Comma and menu-bar Settings open
-this one native window. Check for Updates opens its Updates & repair group.
-Use native controls and a persistent group list; retain ordinary window level,
-keyboard editing, the last selected pane and explicit scope labels.
+and Privacy & data. App-menu Settings, Command-Comma and menu-bar Settings enter
+the current workspace document. Check for Updates requests its Updates & repair
+group through the same navigation guard, retaining unfinished editors.
 
-Native-only startup, connection and Tempo preferences stay available without a
-service. General distinguishes opening the desktop app at sign-in from the
-background service. Appearance & notifications keeps the existing immediate
-Tempo appearance, desktop notification and activity controls together. The
-named host's existing editors are links, not copied offline forms. The initial
-link selects that group's existing host page; a subsequent link focuses the
-same connection's Settings document without replacing its current editor.
-The shared Settings navigation then selects another group. The original work
-window, draft and computer remain intact.
+The web sidebar is the single online group chooser. Corresponding native
+preferences appear in that same window under This Mac. The mounted view decides
+the group; a refused navigation never advances the native controls on its own.
+Keep ordinary window level, native keyboard editing, focus and explicit scope
+labels. Narrow windows place the scrollable local content below the web view.
+
+Without a usable host, that same window provides the native six-group chooser.
+Local login, connection and Tempo preferences stay available. General distinguishes
+opening the desktop app at sign-in from the background service. Appearance &
+notifications retains immediate Tempo appearance, notification and activity
+controls. Host editors are never copied into offline native forms. Selecting a
+group changes presentation only; it does not start, reconnect or repair a host.
 
 Updates & repair shows the actual local service observation, applicable explicit
 Start or Stop/Restart and Repair. Complete downloads repair with their included
@@ -463,6 +465,6 @@ Opening a notification or native chat link brings forward the frontmost work
 window already showing that computer and opens the chat there, without reloading
 its document. Restore a minimized match. Open a new window only when no work
 window currently shows that saved connection/profile; a computer cached behind
-another computer and separate Settings/Reset windows are not matches. Explicit
+another computer and separate Reset windows are not matches. Explicit
 New Window remains a separate choice. Existing shared-client draft and unsaved
 editor handling owns the navigation.
