@@ -35,5 +35,18 @@ import XCTest
         progress.show()
         XCTAssertTrue(progress.finish())
     }
+    func testServiceActionPresentationKeepsTheSameProgressWindow() throws {
+        _ = NSApplication.shared
+        let progress = WorkspaceStartupWindow(); defer { progress.close() }
+        let window = try XCTUnwrap(progress.window)
+        let content = try XCTUnwrap(window.contentView?.subviews.first as? NSStackView)
+        let label = try XCTUnwrap(content.views.compactMap { $0 as? NSTextField }.first)
+        for (action, title) in [("start", "Starting Amplifier…"), ("stop", "Stopping Amplifier…"), ("restart", "Restarting Amplifier…")] {
+            progress.serviceAction(action)
+            XCTAssertTrue(progress.window === window)
+            XCTAssertEqual(label.stringValue, title)
+            XCTAssertFalse(window.isVisible, "Updating progress must not reopen a closed window")
+        }
+    }
 }
 #endif

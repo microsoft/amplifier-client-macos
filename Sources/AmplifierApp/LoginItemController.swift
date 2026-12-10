@@ -21,10 +21,10 @@ import ServiceManagement
     var detail: String {
         if let error { return error }
         switch status {
-        case .enabled: return "Tempo will open when you sign in to this Mac."
-        case .requiresApproval: return "Allow Tempo in System Settings to finish enabling startup."
-        case .notFound: return "Turn this on to register Tempo for login startup."
-        default: return "Keep Tempo available after signing in to this Mac."
+        case .enabled: return "Amplifier will open when you sign in to this Mac."
+        case .requiresApproval: return "Allow Amplifier in System Settings to finish enabling startup."
+        case .notFound: return "Turn this on to register Amplifier for login startup."
+        default: return "Keep Amplifier available after signing in to this Mac."
         }
     }
     func refresh() {

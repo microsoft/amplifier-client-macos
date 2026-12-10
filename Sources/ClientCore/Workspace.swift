@@ -1,5 +1,27 @@
 import Foundation
 
+/// Ordinary host page links. These select an existing signed-in editor; they
+/// carry neither native authority nor a command to change the installation.
+public enum WorkspaceSettingsSection: String, CaseIterable {
+    case general = "chat-input"
+    case ai = "ai-connections"
+    case computers
+    case appearance
+    case updates
+    case privacy
+
+    public var title: String {
+        switch self {
+        case .general: "General"
+        case .ai: "AI & tools"
+        case .computers: "Computers & connections"
+        case .appearance: "Appearance & notifications"
+        case .updates: "Updates & repair"
+        case .privacy: "Privacy & data"
+        }
+    }
+}
+
 /// A workspace belongs to a saved connection and its authenticated host, never
 /// the preferred connection at the time a later callback happens.
 public struct WorkspaceDestination: Equatable {
@@ -36,6 +58,13 @@ public struct WorkspaceDestination: Equatable {
             && candidate.host?.lowercased() == origin.host?.lowercased() && port(candidate) == port(origin)
     }
     public func chat(_ id: String) -> URL { try! Endpoint(address).chatURL(id) }
+    public func settings(_ section: WorkspaceSettingsSection? = nil) -> URL {
+        var link = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        link.path = "/"
+        link.queryItems = [URLQueryItem(name: "settings", value: section?.rawValue ?? "")]
+        link.fragment = nil
+        return link.url!
+    }
     /// Navigation to the host's signed-in Reset surface, never a maintenance
     /// action or permission conveyed by the native connection.
     public static func resetURL(for service: RegisteredService) throws -> URL {

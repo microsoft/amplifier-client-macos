@@ -1,5 +1,22 @@
 # Contract and host compatibility record
 
+## Integrated Settings source candidate (2026-12-10)
+
+This candidate follows Amplifier product direction at `1fc4f802eaa3be9ab3ea97e6409fc0b997138ab4`.
+Its native Settings groups use the canonical web pages `chat-input`,
+`ai-connections`, `computers`, `appearance`, `updates` and `privacy` through
+ordinary startup links. The corresponding accepted web selection is pending.
+Existing Reset remains local-only; no native message protocol changes.
+Native login, Sparkle, installation/service, Keychain, connection and journal
+identities are retained. Consumer wording names Amplifier; historical repository,
+file and protocol identities are not renamed by this presentation change.
+
+The native group index is an intermediate integration: a later native link
+focuses the existing Settings document instead of resetting its current editor.
+This preserves drafts at the cost of using the shared navigation for a different
+group. Source checks, disposable Mac execution and paired release are distinct;
+no kept-Mac adoption or signing is part of this candidate.
+
 ## Recovery navigation and fresh computer choice candidate (2026-12-04)
 
 The native Reset entry opens only the explicitly managed local installation's

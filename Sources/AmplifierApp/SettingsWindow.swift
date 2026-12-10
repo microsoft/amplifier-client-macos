@@ -7,7 +7,7 @@ import ClientCore
 
 enum ConnectionAction { case pause, resume, forget }
 
-@MainActor final class SettingsWindow: NSWindowController, NSToolbarDelegate {
+@MainActor final class SettingsWindow: NSWindowController {
     private let loginItem = LoginItemController()
     private let loginSwitch = NSSwitch()
     private let loginDetail = NSTextField(wrappingLabelWithString: "")
@@ -33,8 +33,26 @@ enum ConnectionAction { case pause, resume, forget }
     private var swatches: [NSButton] = []
     private let finish = NSSegmentedControl(labels: ["Clear", "Dark"], trackingMode: .selectOne, target: nil, action: nil)
     private let noticeVisibility = NSSegmentedControl(labels: NoticeVisibility.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
-    private let paneNames = ["Appearance", "Notifications", "Computers", "Tempo"]
-    private let paneIcons = ["paintpalette", "bell", "network", "list.bullet"]
+    private let sectionTitle = NSTextField(labelWithString: "")
+    private let scopeLabel = NSTextField(wrappingLabelWithString: "")
+    private let hostSettingsButton = NSButton(title: "Open settings", target: nil, action: nil)
+    private let appearancePanes = NSSegmentedControl(labels: ["Tempo appearance", "Notifications", "Tempo activity"], trackingMode: .selectOne, target: nil, action: nil)
+    private var sectionButtons: [NSButton] = []
+    private var context: RegisteredService?
+    private var catalogAvailable = true
+    private var localHostAvailable = false
+    private let openHostSettings: ((RegisteredService, WorkspaceSettingsSection) -> Void)?
+    private let localServiceAction: ((String) -> Void)?
+    private let reconnect: (() -> Void)?
+    private let removeSoftware: (() -> Void)?
+    private let checkDesktopUpdate: (() -> Void)?
+    private let desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?))?
+    private let automaticDesktopUpdates: ((Bool) -> Void)?
+    private let localStatus = NSTextField(wrappingLabelWithString: "Checking this Mac’s service…")
+    private var serviceButtons: [NSButton] = []
+    private let desktopCheck = NSButton(title: "Check desktop app…", target: nil, action: nil)
+    private let automaticCheck = NSButton(checkboxWithTitle: "Automatically check for desktop app updates", target: nil, action: nil)
+    private let showTempo = NSButton(checkboxWithTitle: "Show Tempo on this Mac", target: nil, action: nil)
     private var serviceHeadingsToggle: NSSwitch?
     private var previewCache: [String: NSImage] = [:]
     private var avatars: [NSButton] = []
@@ -61,31 +79,48 @@ enum ConnectionAction { case pause, resume, forget }
     private let forgetButton = NSButton(title: "Forget…", target: nil, action: nil)
 
     init(defaults: UserDefaults, recoveryPath: String?, artwork: @escaping (String, String, String) -> NSImage?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, connect: @escaping (String, String, String) throws -> Void) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, openHostSettings: ((RegisteredService, WorkspaceSettingsSection) -> Void)? = nil, localServiceAction: ((String) -> Void)? = nil, reconnect: (() -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, connect: @escaping (String, String, String) throws -> Void) {
         self.defaults = defaults; self.artwork = artwork
+        self.openHostSettings = openHostSettings; self.localServiceAction = localServiceAction
+        self.reconnect = reconnect; self.removeSoftware = removeSoftware
+        self.checkDesktopUpdate = checkDesktopUpdate; self.desktopUpdateState = desktopUpdateState
+        self.automaticDesktopUpdates = automaticDesktopUpdates
         self.selectService = selectService; self.renameService = renameService
         self.guidedConnection = guidedConnection
         self.openWorkspace = openWorkspace; self.useThisMac = useThisMac; self.repairLocal = repairLocal
         self.resetLocal = resetLocal
         self.removeLocal = removeLocal
         self.preferenceChanged = preferenceChanged; self.connect = connect; self.connectionAction = connectionAction; self.pair = pair; self.manageDevices = manageDevices
-        let window = EditingWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 508),
+        let window = EditingWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 680),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Amplifier Settings"; window.titlebarAppearsTransparent = true
         window.center(); window.isReleasedWhenClosed = false; window.level = .normal
         super.init(window: window)
         let root = window.contentView!
-        let toolbar = NSToolbar(identifier: "AmplifierSettings")
-        toolbar.delegate = self; toolbar.allowsUserCustomization = false
-        toolbar.displayMode = .iconAndLabel
-        window.toolbarStyle = .preference; window.toolbar = toolbar
+        for (index, section) in WorkspaceSettingsSection.allCases.enumerated() {
+            let button = NSButton(radioButtonWithTitle: section.title, target: self, action: #selector(selectSection(_:)))
+            button.tag = index; button.frame = NSRect(x: 20, y: 622 - index * 48, width: 244, height: 36)
+            button.setAccessibilityIdentifier("settings-" + section.rawValue)
+            root.addSubview(button); sectionButtons.append(button)
+        }
+        sectionTitle.frame = NSRect(x: 284, y: 630, width: 492, height: 26)
+        sectionTitle.font = .systemFont(ofSize: 20, weight: .semibold); root.addSubview(sectionTitle)
+        scopeLabel.frame = NSRect(x: 284, y: 592, width: 492, height: 34)
+        scopeLabel.textColor = .secondaryLabelColor; root.addSubview(scopeLabel)
+        hostSettingsButton.frame = NSRect(x: 284, y: 550, width: 492, height: 32)
+        hostSettingsButton.target = self; hostSettingsButton.action = #selector(openSharedSettings)
+        hostSettingsButton.setAccessibilityIdentifier("openHostSettings"); root.addSubview(hostSettingsButton)
+        appearancePanes.frame = NSRect(x: 284, y: 506, width: 492, height: 28)
+        appearancePanes.target = self; appearancePanes.action = #selector(selectAppearancePane)
+        appearancePanes.setAccessibilityLabel("Appearance and notification preferences on this Mac")
+        root.addSubview(appearancePanes)
         pages.tabViewType = .noTabsNoBorder
         pages.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(pages)
         NSLayoutConstraint.activate([
-            pages.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
+            pages.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 284),
             pages.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            pages.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
+            pages.topAnchor.constraint(equalTo: root.topAnchor, constant: 192),
             pages.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -20)
         ])
         func page(_ name: String) -> NSView {
@@ -153,35 +188,17 @@ enum ConnectionAction { case pause, resume, forget }
             button.font = .systemFont(ofSize: 12, weight: .medium); button.setAccessibilityLabel((name == "d20" ? "d20" : name.capitalized) + " avatar")
             appearance.addSubview(button); avatars.append(button)
         }
-        toggle("Show advanced menu options", detail: "Connection diagnostics in the menu bar menu.", key: "showAdvanced", y: 0, in: appearance)
         refreshAvatars()
+        showTempo.frame = NSRect(x: 0, y: 0, width: 300, height: 28)
+        showTempo.target = self; showTempo.action = #selector(changeTempoVisibility)
+        showTempo.state = defaults.bool(forKey: "hideTempo") ? .off : .on
+        appearance.addSubview(showTempo)
 
         let notifications = page("notifications")
         notifications.addSubview(label("Notifications", y: 436))
         notifications.addSubview(label("Choose how Amplifier keeps you up to date.", y: 398, secondary: true))
         toggle("Desktop notifications", detail: "Replies and requests for your input.", key: "notifications", y: 308, in: notifications)
         toggle("Include all chats", detail: "Otherwise, include pinned chats and chats you use in Amplifier.", key: "notifyAll", y: 220, in: notifications)
-        group(y: 8, height: 104, in: notifications)
-        let loginHeading = label("Open Amplifier at login", x: 16, y: 76, width: 392)
-        loginHeading.font = .systemFont(ofSize: 13, weight: .medium)
-        notifications.addSubview(loginHeading)
-        loginDetail.frame = NSRect(x: 16, y: 36, width: 392, height: 36)
-        loginDetail.font = .systemFont(ofSize: 12); loginDetail.textColor = .secondaryLabelColor
-        notifications.addSubview(loginDetail)
-        loginSwitch.frame = NSRect(x: 430, y: 70, width: 42, height: 28)
-        loginSwitch.identifier = NSUserInterfaceItemIdentifier("openAtLogin")
-        loginSwitch.setAccessibilityLabel("Open Amplifier at login")
-        loginSwitch.target = self; loginSwitch.action = #selector(changeLoginItem(_:))
-        notifications.addSubview(loginSwitch)
-        loginSettings.frame = NSRect(x: 16, y: 12, width: 240, height: 24)
-        loginSettings.isBordered = false; loginSettings.alignment = .left
-        loginSettings.contentTintColor = .linkColor
-        loginSettings.target = self; loginSettings.action = #selector(reviewLoginItem)
-        notifications.addSubview(loginSettings)
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshLoginItem),
-            name: NSApplication.didBecomeActiveNotification, object: nil)
-        refreshLoginItem()
-
         let connection = page("connection")
         connection.addSubview(label("Your computers", y: 436))
         if useThisMac != nil {
@@ -221,20 +238,7 @@ enum ConnectionAction { case pause, resume, forget }
             file.frame = NSRect(x: 232, y: 244, width: 260, height: 32); file.bezelStyle = .rounded
             connection.addSubview(file)
         }
-        connection.addSubview(label(openWorkspace == nil ? "Approve this Mac in that service’s browser. Other connections stay active." : "Sign in normally in the workspace. Tempo uses separate device approval.", y: 202, width: repairLocal == nil ? 492 : 232, secondary: true))
-        if repairLocal != nil {
-            repairButton.frame = NSRect(x: 246, y: 204, width: resetLocal == nil ? 246 : 150, height: 28)
-            repairButton.bezelStyle = .rounded; repairButton.target = self; repairButton.action = #selector(repairSelectedComputer)
-            repairButton.setAccessibilityLabel("Repair Amplifier on the selected local computer")
-            connection.addSubview(repairButton)
-        }
-        if resetLocal != nil {
-            resetButton.frame = NSRect(x: 402, y: 204, width: 90, height: 28)
-            resetButton.bezelStyle = .rounded; resetButton.target = self; resetButton.action = #selector(resetSelectedComputer)
-            resetButton.setAccessibilityLabel("Reset Amplifier on the selected local computer")
-            resetButton.toolTip = "Review what Reset will clear. Chats are kept by default."
-            connection.addSubview(resetButton)
-        }
+        connection.addSubview(label(openWorkspace == nil ? "Approve this Mac in that service’s browser. Other connections stay active." : "Sign in normally in the workspace. Tempo uses separate device approval.", y: 202, width: 492, secondary: true))
         manualButton.frame = NSRect(x: 16, y: 174, width: 210, height: 28)
         manualButton.isBordered = false; manualButton.alignment = .left; manualButton.contentTintColor = .linkColor
         manualButton.target = self; manualButton.action = #selector(toggleManual)
@@ -260,13 +264,7 @@ enum ConnectionAction { case pause, resume, forget }
         forgetButton.setAccessibilityLabel("Forget this host credential")
         connection.addSubview(forgetButton)
         refreshConnectionActions()
-        if removeLocal != nil {
-            removeButton.frame = NSRect(x: 246, y: 42, width: 246, height: 28)
-            removeButton.bezelStyle = .rounded; removeButton.target = self; removeButton.action = #selector(removeSelectedComputer)
-            removeButton.setAccessibilityLabel("Remove this account’s host on the selected local computer")
-            connection.addSubview(removeButton)
-        }
-        result.frame = NSRect(x: 0, y: 20, width: removeLocal == nil ? 492 : 232, height: 60); result.font = .systemFont(ofSize: 12); connection.addSubview(result)
+        result.frame = NSRect(x: 0, y: 20, width: 492, height: 60); result.font = .systemFont(ofSize: 12); connection.addSubview(result)
         if let recoveryPath { result.stringValue = "Saved messages need recovery: \(recoveryPath)"; result.textColor = .systemRed }
         let tempo = page("tempo")
         tempo.addSubview(label("Tempo activity", y: 436))
@@ -285,23 +283,93 @@ enum ConnectionAction { case pause, resume, forget }
         serviceHeadingsToggle?.state = (defaults.object(forKey: "showNoticeServiceHeadings") as? Bool ?? true) ? .on : .off
         serviceHeadingsToggle?.isEnabled = defaults.bool(forKey: "groupNoticesByService")
         tempo.addSubview(label("Requests for input and errors come first, then unread updates, then ongoing work.", y: 2, secondary: true))
-        selectPage(at: min(paneNames.count - 1, max(0, defaults.integer(forKey: "settingsPane"))))
+        let general = page("general")
+        general.addSubview(label("On this Mac", y: 436))
+        general.addSubview(label("Startup controls the desktop app. The local service has its own lifecycle under Updates & repair.", y: 390, secondary: true))
+        let about = NSButton(title: "About Amplifier", target: NSApp, action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        about.frame = NSRect(x: 0, y: 186, width: 180, height: 32); general.addSubview(about)
+        group(y: 250, height: 104, in: general)
+        let loginHeading = label("Open Amplifier at login", x: 16, y: 318, width: 392)
+        loginHeading.font = .systemFont(ofSize: 13, weight: .medium)
+        general.addSubview(loginHeading)
+        loginDetail.frame = NSRect(x: 16, y: 278, width: 392, height: 36)
+        loginDetail.font = .systemFont(ofSize: 12); loginDetail.textColor = .secondaryLabelColor
+        general.addSubview(loginDetail)
+        loginSwitch.frame = NSRect(x: 430, y: 312, width: 42, height: 28)
+        loginSwitch.identifier = NSUserInterfaceItemIdentifier("openAtLogin")
+        loginSwitch.setAccessibilityLabel("Open Amplifier at login")
+        loginSwitch.target = self; loginSwitch.action = #selector(changeLoginItem(_:))
+        general.addSubview(loginSwitch)
+        loginSettings.frame = NSRect(x: 16, y: 254, width: 240, height: 24)
+        loginSettings.isBordered = false; loginSettings.alignment = .left
+        loginSettings.contentTintColor = .linkColor
+        loginSettings.target = self; loginSettings.action = #selector(reviewLoginItem)
+        general.addSubview(loginSettings)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshLoginItem),
+            name: NSApplication.didBecomeActiveNotification, object: nil)
+        refreshLoginItem()
+
+
+        let ai = page("ai")
+        ai.addSubview(label("AI & tools", y: 436))
+        ai.addSubview(label("Open the named computer’s settings above to manage its AI connections and tools. Those settings stay with that computer.", y: 380, secondary: true))
+        let updates = page("updates")
+        updates.addSubview(label("On this Mac", y: 436))
+        localStatus.frame = NSRect(x: 0, y: 374, width: 492, height: 52)
+        localStatus.setAccessibilityIdentifier("localServiceStatus"); updates.addSubview(localStatus)
+        for (index, action) in ["start", "stop", "restart"].enumerated() {
+            let button = NSButton(title: action.capitalized + " Amplifier", target: self, action: #selector(changeLocalService(_:)))
+            button.identifier = NSUserInterfaceItemIdentifier(action)
+            button.frame = NSRect(x: index * 164, y: 330, width: 156, height: 32)
+            button.isHidden = true; updates.addSubview(button); serviceButtons.append(button)
+        }
+        if repairLocal != nil {
+            repairButton.frame = NSRect(x: 0, y: 282, width: 220, height: 32)
+            repairButton.target = self; repairButton.action = #selector(repairSelectedComputer)
+            updates.addSubview(repairButton)
+        }
+        let reconnectButton = NSButton(title: "Reconnect", target: self, action: #selector(reconnectHost))
+        reconnectButton.frame = NSRect(x: 260, y: 282, width: 160, height: 32)
+        reconnectButton.isEnabled = reconnect != nil; updates.addSubview(reconnectButton)
+        updates.addSubview(label("Desktop app", y: 210))
+        updates.addSubview(label("The desktop app and the viewed computer may have separate updates. Check the named computer’s settings above for its service and tools.", y: 162, secondary: true))
+        desktopCheck.frame = NSRect(x: 0, y: 116, width: 230, height: 32)
+        desktopCheck.target = self; desktopCheck.action = #selector(checkAppUpdate); updates.addSubview(desktopCheck)
+        automaticCheck.frame = NSRect(x: 0, y: 72, width: 492, height: 28)
+        automaticCheck.target = self; automaticCheck.action = #selector(changeAutomaticUpdates)
+        updates.addSubview(automaticCheck)
+        let privacy = page("privacy")
+        privacy.addSubview(label("On this Mac", y: 436))
+        privacy.addSubview(label("Host data and access controls belong to the named computer’s settings above. The local actions below keep their separate confirmations.", y: 380, secondary: true))
+        if resetLocal != nil {
+            resetButton.frame = NSRect(x: 0, y: 310, width: 230, height: 32)
+            resetButton.target = self; resetButton.action = #selector(resetSelectedComputer)
+            privacy.addSubview(resetButton)
+        }
+        if removeLocal != nil {
+            removeButton.frame = NSRect(x: 0, y: 254, width: 300, height: 32)
+            removeButton.target = self; removeButton.action = #selector(removeSelectedComputer)
+            privacy.addSubview(removeButton)
+        }
+        let removeApp = NSButton(title: "Remove Amplifier from This Mac…", target: self, action: #selector(removeApplication))
+        removeApp.frame = NSRect(x: 0, y: 198, width: 330, height: 32)
+        removeApp.isEnabled = removeSoftware != nil; privacy.addSubview(removeApp)
+        refreshDesktopUpdates()
+        selectPage(at: min(7, max(0, defaults.object(forKey: "settingsPane") == nil ? 4 : defaults.integer(forKey: "settingsPane"))))
         if recoveryPath != nil { showConnection() }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     @objc private func openLocalComputer() { useThisMac?() }
     @objc private func repairSelectedComputer() {
-        guard repairButton.isEnabled, pairingTask == nil, let record = editedService, record.managedLocal != nil else { return }
+        guard catalogAvailable, repairButton.isEnabled, pairingTask == nil, let record = localRecord else { return }
         repairLocal?(record.id)
     }
     @objc private func resetSelectedComputer() {
-        guard resetButton.isEnabled, pairingTask == nil, let record = editedService,
-              record.managedLocal != nil, !record.paused else { return }
+        guard catalogAvailable, resetButton.isEnabled, pairingTask == nil, let record = localRecord, !record.paused else { return }
         resetLocal?(record.id)
     }
     @objc private func removeSelectedComputer() {
-        guard removeButton.isEnabled, pairingTask == nil, let record = editedService,
-              record.managedLocal != nil else { return }
+        guard catalogAvailable, removeButton.isEnabled, pairingTask == nil, let record = localRecord else { return }
         removeLocal?(record.id)
     }
     @objc private func openSelectedWorkspace() {
@@ -309,9 +377,12 @@ enum ConnectionAction { case pause, resume, forget }
         catch { result.textColor = .systemRed; result.stringValue = error.localizedDescription }
     }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {
+        catalogAvailable = catalogError == nil
         if let catalogError {
+            refreshContext()
             result.stringValue = catalogError; result.textColor = .systemRed
             [servicePicker, defaultButton, addServiceButton, pairingButton, manualButton, renameButton, pauseButton, forgetButton, repairButton, resetButton, removeButton].forEach { $0.isEnabled = false }
+            serviceButtons.forEach { $0.isEnabled = false }
             manualControls.forEach { ($0 as? NSControl)?.isEnabled = false }
             return
         }
@@ -335,9 +406,14 @@ enum ConnectionAction { case pause, resume, forget }
         } else if !addingService {
             selectRecord(records.first { $0.id == preferredID } ?? records.first)
         }
-        refreshConnectionActions()
+        refreshConnectionActions(); refreshContext()
     }
     private var editedService: RegisteredService? { services.first { $0.id == editingID } }
+    private var localRecord: RegisteredService? {
+        if let selected = editedService, selected.managedLocal != nil { return selected }
+        let local = services.filter { $0.managedLocal != nil }
+        return local.count == 1 ? local.first : nil
+    }
     private func selectRecord(_ record: RegisteredService?) {
         editingID = record?.id; addingService = record == nil
         address.stringValue = record?.address ?? ""; serviceName.stringValue = record?.name ?? ""; token.stringValue = ""
@@ -348,7 +424,7 @@ enum ConnectionAction { case pause, resume, forget }
     @objc private func chooseService() {
         guard services.indices.contains(servicePicker.indexOfSelectedItem), pairingTask == nil else { return }
         let record = services[servicePicker.indexOfSelectedItem]
-        selectRecord(record); result.stringValue = ""
+        selectRecord(record); context = record; refreshContext(); result.stringValue = ""
     }
     @objc private func makeDefault() {
         guard pairingTask == nil, let record = editedService, record.id != displayedPreferredID else { return }
@@ -376,7 +452,8 @@ enum ConnectionAction { case pause, resume, forget }
         selectRecord(catalog.service(address: target) ?? services.first { $0.id == editingID })
     }
     override func showWindow(_ sender: Any?) {
-        refreshLoginItem()
+        refreshLoginItem(); refreshDesktopUpdates()
+        showTempo.state = defaults.bool(forKey: "hideTempo") ? .off : .on
         super.showWindow(sender)
     }
     @objc private func refreshLoginItem() {
@@ -405,25 +482,105 @@ enum ConnectionAction { case pause, resume, forget }
         serviceName.stringValue = URLComponents(string: origin)?.host == "localhost" ? "This Mac" : "Amplifier"
         beginPairing()
     }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        paneNames.map { NSToolbarItem.Identifier($0) }
+    private var section: WorkspaceSettingsSection {
+        switch pages.indexOfTabViewItem(pages.selectedTabViewItem!) {
+        case 2: .computers
+        case 4: .general
+        case 5: .ai
+        case 6: .updates
+        case 7: .privacy
+        default: .appearance
+        }
     }
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarAllowedItemIdentifiers(toolbar) }
-    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarAllowedItemIdentifiers(toolbar) }
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar: Bool) -> NSToolbarItem? {
-        guard let index = paneNames.firstIndex(of: id.rawValue) else { return nil }
-        let item = NSToolbarItem(itemIdentifier: id)
-        item.label = id.rawValue; item.paletteLabel = id.rawValue
-        item.image = NSImage(systemSymbolName: paneIcons[index], accessibilityDescription: id.rawValue)
-        item.target = self; item.action = #selector(selectPane(_:)); item.tag = index
-        return item
+    func showSection(_ section: WorkspaceSettingsSection) {
+        let index: Int
+        switch section {
+        case .general: index = 4
+        case .ai: index = 5
+        case .computers: index = 2
+        case .appearance: index = 0
+        case .updates: index = 6
+        case .privacy: index = 7
+        }
+        selectPage(at: index)
     }
-    @objc private func selectPane(_ sender: NSToolbarItem) { selectPage(at: sender.tag) }
+    @objc private func selectSection(_ sender: NSButton) {
+        guard WorkspaceSettingsSection.allCases.indices.contains(sender.tag) else { return }
+        showSection(WorkspaceSettingsSection.allCases[sender.tag])
+    }
+    @objc private func selectAppearancePane() {
+        guard (0...2).contains(appearancePanes.selectedSegment) else { return }
+        selectPage(at: [0, 1, 3][appearancePanes.selectedSegment])
+    }
     private func selectPage(at index: Int) {
         pages.selectTabViewItem(at: index)
-        window?.toolbar?.selectedItemIdentifier = NSToolbarItem.Identifier(paneNames[index])
-        window?.title = paneNames[index]
+        let current = section
+        sectionTitle.stringValue = current.title
+        window?.title = "Amplifier Settings — " + current.title
+        for (number, button) in sectionButtons.enumerated() {
+            button.state = WorkspaceSettingsSection.allCases[number] == current ? .on : .off
+        }
+        appearancePanes.isHidden = current != .appearance
+        appearancePanes.selectedSegment = [0, 1, 3].firstIndex(of: index) ?? 0
         defaults.set(index, forKey: "settingsPane")
+        refreshContext(); refreshDesktopUpdates()
+    }
+    func setContext(_ service: RegisteredService?) {
+        context = service
+        if !addingService && pairingTask == nil { selectRecord(service) }
+        refreshContext()
+    }
+    private var contextService: RegisteredService? {
+        context.flatMap { captured in
+            services.first { $0.id == captured.id && $0.address == captured.address &&
+                $0.workspaceProfileID == captured.workspaceProfileID &&
+                $0.workspaceHostIdentity == captured.workspaceHostIdentity && $0.hostIdentity == captured.hostIdentity }
+        }
+    }
+    private func refreshContext() {
+        let current = contextService
+        scopeLabel.stringValue = current.map { "Host settings: " + $0.displayName + ". Desktop preferences below stay on this Mac." }
+            ?? "Desktop preferences stay on this Mac. Choose a saved computer in Computers & connections for host settings."
+        if let current, current.paused {
+            scopeLabel.stringValue = current.displayName + " is disconnected. Resume it in Computers & connections. Local preferences stay available."
+        } else if let current, current.managedLocal != nil, !localHostAvailable {
+            scopeLabel.stringValue = "Host settings on " + current.displayName + " are unavailable. Start or check its service in Updates & repair."
+        }
+        hostSettingsButton.title = current.map { "Open settings on " + $0.displayName } ?? "Choose a computer for host settings"
+        hostSettingsButton.toolTip = current?.address
+        hostSettingsButton.isEnabled = catalogAvailable && (current?.managedLocal == nil || localHostAvailable)
+            && current?.paused == false && openHostSettings != nil
+    }
+    @objc private func openSharedSettings() {
+        guard hostSettingsButton.isEnabled, let current = contextService, !current.paused else { return }
+        openHostSettings?(current, section)
+    }
+    func updateLocalService(_ message: String, actions: [String], hostAvailable: Bool = true) {
+        localStatus.stringValue = message
+        localHostAvailable = hostAvailable
+        for button in serviceButtons {
+            button.isHidden = !actions.contains(button.identifier!.rawValue)
+            button.isEnabled = !button.isHidden && localServiceAction != nil
+        }
+        refreshContext()
+    }
+    @objc private func changeLocalService(_ sender: NSButton) {
+        guard sender.isEnabled, !sender.isHidden, let action = sender.identifier?.rawValue,
+              ["start", "stop", "restart"].contains(action) else { return }
+        localServiceAction?(action)
+    }
+    @objc private func reconnectHost() { reconnect?() }
+    @objc private func removeApplication() { removeSoftware?() }
+    private func refreshDesktopUpdates() {
+        let state = desktopUpdateState?()
+        desktopCheck.isEnabled = checkDesktopUpdate != nil && state?.canCheck != false
+        automaticCheck.isHidden = state?.automatic == nil
+        automaticCheck.state = state?.automatic == true ? .on : .off
+    }
+    @objc private func checkAppUpdate() { checkDesktopUpdate?(); refreshDesktopUpdates() }
+    @objc private func changeAutomaticUpdates() { automaticDesktopUpdates?(automaticCheck.state == .on); refreshDesktopUpdates() }
+    @objc private func changeTempoVisibility() {
+        defaults.set(showTempo.state != .on, forKey: "hideTempo"); preferenceChanged("hideTempo")
     }
     @objc private func changeToggle(_ sender: NSSwitch) {
         guard let key = sender.identifier?.rawValue else { return }
@@ -471,9 +628,9 @@ enum ConnectionAction { case pause, resume, forget }
     private func refreshConnectionActions() {
         let busy = pairingTask != nil
         let record = editedService
-        repairButton.isEnabled = !busy && record?.managedLocal != nil && repairLocal != nil
-        resetButton.isEnabled = !busy && record?.managedLocal != nil && record?.paused == false && resetLocal != nil
-        removeButton.isEnabled = !busy && record?.managedLocal != nil && removeLocal != nil
+        repairButton.isEnabled = catalogAvailable && !busy && localRecord != nil && repairLocal != nil
+        resetButton.isEnabled = catalogAvailable && !busy && localRecord != nil && localRecord?.paused == false && resetLocal != nil
+        removeButton.isEnabled = catalogAvailable && !busy && localRecord != nil && removeLocal != nil
         let available = connectionAction != nil && record != nil && !busy
         pauseButton.title = record?.paused == true ? "Resume" : "Disconnect"
         pauseButton.isEnabled = available; forgetButton.isEnabled = available

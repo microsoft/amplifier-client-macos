@@ -21,7 +21,7 @@ Amplifier.app
   Workspace -> native windows serving the connected host’s web experience
   Quick interaction -> menu bar / notification reply / composer
   Tempo -> avatar / status pill / collapsed or expanded notices
-  Settings -> appearance / notifications / connection
+  Settings -> six shared groups / scoped native preferences / host page links
 ```
 
 ## The promises

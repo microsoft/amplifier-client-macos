@@ -1,5 +1,25 @@
 # Mac contract assessment and work derived from gaps
 
+## Integrated Settings source candidate (2026-12-10)
+
+MP1/MP5 and MR1/MR2/MR3/MR5 retain their existing owners. The new native entrance
+uses six shared groups, scoped host links and offline native preferences. Menu
+bar service state comes from the installed observation owner, not chat counts.
+Start/Stop/Restart reuse the same installed lifecycle adapter as ordinary Open
+and Quit, with confirmation and unchanged installation/handoff guards.
+Sparkle retains native update verification; its settings move out of the tray.
+Unaccepted saved-message recovery remains reachable in View. Obsolete PWA
+profile setup and its unused adapter are removed.
+
+Focused source and native surface checks cover exact connection navigation,
+Settings document/draft reuse, local-only controls, startup placement and menu
+simplification. Their execution result is pending disposable Mac qualification
+through the Sandbox Smart Tool; source implementation alone is not native
+readiness. The parent owns that environment and paired web qualification.
+No signing, publication or kept-device action is claimed. Combined installed-part
+maintenance and seamless in-document group changes remain outside this native
+presentation slice and must not be inferred from its desktop-app check button.
+
 ## Existing-connection package completion candidate (2026-12-09)
 
 MR4 requires paired package updates to preserve the approved connection. The
@@ -249,7 +269,7 @@ conformance score.
 | MP2 | DJ7; CX8 | Can't check fully: E1 gallery/finish/swatch controls and E2 persisted preferences | MAC3: full keyboard/assistive-technology and appearance matrix |
 | MP3 | DJ1/7; DC1/2 | Kept (bounded): E1 classification/status checks, E3 explicit canonical receipt cleared summary; full read journey can't check | MAC2, MAC3 |
 | MP4 | DJ4/7; DC3, CX8 | Can't check fully: E1 surface checks; not a new full physical scrolling/edge/drag run | MAC3 |
-| MP5 | DJ2; DC4 | Can't check fully: E1 origin/scope/profile and encoded URL checks; E4 earlier warm navigation | MAC1 |
+| MP5 | DJ2; DC4 | Can't check fully: Earlier E1/E4 browser-adapter evidence is historical; native workspace/settings draft and identity qualification is recorded per candidate | MAC1 |
 | MR1 | DJ5; CS1/8 | Kept (bounded): E1 unsupported-host/redirect/scope checks; E3 approval, revoke and Forget | MAC4: released-host matrix and additional pending-admission revocation |
 | MR2 | DJ3; DC6, CS1/4 | Can't check fully: E1 restart/identity/callback cases and E3 quick-chat delivery | MAC1: cold native Reply and uncertain saved-message recovery |
 | MR3 | DJ5/6; CS1/4 | Kept (bounded): E3 disconnect/resume/revoke/Forget; source guards in-flight changes | MAC1, MAC4: delayed-send/connection-change races |
@@ -261,7 +281,7 @@ conformance score.
 
 | Item / owner | Source clauses | Acceptance and evidence required |
 | --- | --- | --- |
-| MAC1 — Mac integration maintainer | MP1/5, MR2/3/4; DJ2/3/4/6 | Exact public-identity cold notification Reply, repeated callback, offline/restart/uncertain intent and signed upgrade; warm/cold PWA navigation with window counts, preserved document/drafts, exact target and foreground result |
+| MAC1 — Mac integration maintainer | MP1/5, MR2/3/4; DJ2/3/4/6 | Exact public-identity cold notification Reply, repeated callback, offline/restart/uncertain intent and signed upgrade; warm/cold native workspace and explicit browser navigation with window counts, preserved document/drafts, exact target and foreground result |
 | MAC2 — Mac + host integration maintainers | MP3; DC1, DJ1 | Real completion event followed by focused/latest-content reading in web clears the same desktop fingerprint within its five-second normal poll bound; separate working-only and unread/error cases |
 | MAC3 — Mac UI maintainer | MP1–4, MR5; DJ4/6/7 | Physical keyboard/VoiceOver, appearances, reduced motion/transparency, bright backgrounds, screen margins, transparent gap scrolling, Spaces/multiple displays and sleep/network recovery; record platform matrix and failures |
 | MAC4 — Host + Mac integration maintainers | MR1/3/6; CD3, DJ5/6 | Pristine released-host matrix with exact source/package versions, supported capabilities, old-host pairing absence, protocol rejection, revocation races and pagination; establish the minimum only after testing |

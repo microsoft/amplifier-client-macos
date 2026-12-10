@@ -143,6 +143,45 @@ import ClientCore
         XCTAssertEqual(draft, "keep this draft")
         XCTAssertEqual(registry.services.first { $0.id == service.id }, service)
     }
+    func testSettingsReopensOneConnectionDocumentWithoutReloadingAnyDraft() async throws {
+        _ = NSApplication.shared
+        let (service, _) = try destination()
+        let other = try RegisteredService(address: "https://other.example.test", name: "Other")
+        let manager = WorkspaceWindows(); manager.update([service, other])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(service)
+        let work = try XCTUnwrap(owned().first)
+        try await loadDocument(work.webView)
+        _ = try await work.webView.evaluateJavaScript("document.querySelector('textarea').value = 'unsent work'")
+        manager.openSettings(service, section: .updates)
+        let settings = try XCTUnwrap(owned().first { $0.isSettingsWindow })
+        let page = settings.webView
+        try await loadDocument(page)
+        _ = try await page.evaluateJavaScript("document.querySelector('textarea').value = 'unfinished setting'; window.name = 'retained settings navigation'")
+        // A consumed startup query is not a reason to navigate or reload again.
+        manager.openSettings(service, section: .privacy)
+        XCTAssertEqual(owned().count, 2)
+        XCTAssertTrue(settings.webView === page)
+        let draft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        let navigation = try await page.evaluateJavaScript("window.name") as? String
+        let workDraft = try await work.webView.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        XCTAssertEqual(draft, "unfinished setting")
+        XCTAssertEqual(navigation, "retained settings navigation")
+        XCTAssertEqual(workDraft, "unsent work")
+        manager.open(service)
+        XCTAssertFalse(try XCTUnwrap(NSApp.keyWindow?.windowController as? WorkspaceWindow).isSettingsWindow)
+        manager.openSettings(other)
+        XCTAssertEqual(owned().count, 3)
+        XCTAssertEqual(Set(owned().filter(\.isSettingsWindow).map { $0.destination.serviceID }), Set([service.id, other.id]))
+        var paused = service; paused.paused = true
+        manager.update([paused, other]); manager.openSettings(paused)
+        XCTAssertEqual(owned().count, 3)
+    }
     func testComputerMenuAnchorUsesWebKitCoordinatesAtNormalAndEnlargedZoom() throws {
         _ = NSApplication.shared
         let (_, target) = try destination()

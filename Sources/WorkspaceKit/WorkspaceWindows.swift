@@ -51,11 +51,28 @@ import ClientCore
         guard !removingSoftware else { return }
         guard let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
         let url = chat.map { destination.chat($0) } ?? destination.url
-        if !newWindow, let existing = windows.last(where: { $0.contains(destination, url: chat == nil ? nil : url) }) {
+        if !newWindow, let existing = windows.last(where: { !$0.isSettingsWindow && $0.contains(destination, url: chat == nil ? nil : url) }) {
             existing.select(service); existing.show(); return
         }
         let controller = make(destination)
         controller.webView.load(URLRequest(url: url)); controller.show()
+    }
+    /// Settings is an ordinary signed-in page in the captured connection's
+    /// profile. Reopening focuses its existing document, including an unfinished
+    /// editor; it never reloads either that document or the person's work page.
+    public func openSettings(_ service: RegisteredService, section: WorkspaceSettingsSection? = nil) {
+        guard !removingSoftware else { return }
+        guard let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
+        if let existing = windows.last(where: { $0.isSettingsWindow && $0.contains(destination, url: nil) }) {
+            existing.select(service); existing.show(); return
+        }
+        let controller = make(destination)
+        controller.isSettingsWindow = true
+        controller.webView.load(URLRequest(url: destination.settings(section))); controller.show()
+    }
+    public var focusedService: RegisteredService? {
+        guard let focused = windows.first(where: { $0.window?.isKeyWindow == true }) else { return nil }
+        return services.first { focused.destination.matches($0) }
     }
     /// Keep existing pages/drafts in place. Reuse only the exact Reset page;
     /// otherwise open a separate window in this registration's normal profile.
@@ -159,6 +176,7 @@ import ClientCore
     private var retiredDownloadPages: [WorkspacePage] = []
     private var active: WorkspacePage
     private(set) var closed = false
+    var isSettingsWindow = false
     var destination: WorkspaceDestination { active.destination }
     var webView: WKWebView { active.webView }
     var retired: Bool { active.retired }

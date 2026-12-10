@@ -5,6 +5,36 @@ Shared promises and reviewed API references are indexed in
 [MP/MR](../contracts/README.md). This document describes implementation choices,
 not a separate authority for attention, permissions or recovery.
 
+## Integrated Settings and menu presentation
+
+The native Settings window is the common native entrance to the six shared
+functional groups. Its native-only preferences keep their existing defaults,
+login, registry and Keychain owners. It captures the viewed connection on
+explicit open; catalog refresh cannot substitute the default for a removed or
+changed host. The selected computer's existing Settings editors open through
+ordinary `?settings=` links in its normal WebKit profile. No native wire,
+command bridge, offline host form or second preference store is added.
+
+`WorkspaceWindows` distinguishes a Settings document from work documents. It
+reuses that connection's Settings window after startup consumes the link,
+without reloading its unsaved editor or the original chat. Subsequent native
+links focus that document; ordinary shared navigation changes its group.
+Menu and keyboard entry use the same local window, including when the service
+cannot answer. Updates is a group there, not an independent tray policy menu.
+
+Local status is a bounded `HostSetupRunner.observeInstalled` read on deliberate
+menu/Settings entry and wake, never a new timer or a read on every chat update.
+Only the unchanged, explicitly managed installation can offer Start or
+Stop/Restart. The installed owner rechecks the registration and health around
+its existing command. Native admission retains the current operation/handoff
+and saved-draft guards; unknown results are reported without replay. Existing
+Sparkle, Installer Repair and Quit/stop owners are unchanged.
+
+The old PWA app-shim/profile override adapter has no production consumer in the
+native workspace path and is removed with its private helpers and tests.
+Default-browser handoff and isolated WebKit profiles remain. Unaccepted native
+reply recovery moves intact to View → Saved messages.
+
 ## Workspace windows
 
 `WorkspaceKit` presents the host-served UI in public `WKWebView` windows.
