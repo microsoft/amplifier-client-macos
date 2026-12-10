@@ -1361,8 +1361,8 @@ enum Keychain {
             statuses: Dictionary(uniqueKeysWithValues: orderedConnections.map { ($0.registration.id, $0.status + ($0.dismissalStatus.map { " · " + $0 } ?? "")) }),
             catalogError: registryReady ? nil : "Saved services could not be read. Existing credentials and replies are kept. Keep your settings for recovery before trying again.") }
     }
-    @objc private func showServiceSettings() { showSettings(section: .computers) }
-    @objc private func showUpdateSettings() { showSettings(section: .updates) }
+    @objc private func showServiceSettings() { openSettings(section: .computers) }
+    @objc private func showUpdateSettings() { openSettings(section: .updates) }
     @objc private func showHelp() {
         NSWorkspace.shared.open(URL(string: "https://github.com/microsoft/amplifier-client-macos/blob/main/SUPPORT.md")!)
     }
@@ -1376,8 +1376,8 @@ enum Keychain {
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertSecondButtonReturn { wake() }
     }
-    @objc private func showSettings() { showSettings(section: nil) }
-    private func showSettings(section: WorkspaceSettingsSection?) {
+    @objc private func showSettings() { openSettings(section: nil) }
+    private func openSettings(section: WorkspaceSettingsSection?) {
         guard !quitting else { shutdownWindow?.show(); return }
         let service = workspaces.focusedService ?? selected?.registration
         let available = registryReady && (service?.managedLocal == nil || (localSnapshot?.ready == true
