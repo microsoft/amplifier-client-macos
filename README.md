@@ -115,6 +115,15 @@ An explicit `AMPLIFIER_SETTINGS_SOURCE` is needed only for a local dist without
 that receipt. Staging refuses a missing Settings entry or mismatched assets.
 The same inputs apply to the online package. No npm or network fetch runs here.
 
+Ordinary CI and signed packaging use `shared-settings.source.json` to select one
+immutable published application wheel. They run
+`python3 scripts/prepare-settings-input.py --output /path/to/settings`, then pass
+that directory to the staging command. The helper verifies the wheel digest and
+the canonical client receipt; it never installs the wheel or builds the client.
+Pass `--wheel /path/to/already-acquired.whl` to reuse the exact local original.
+Updating this build input is deliberate source selection, separate from the
+running service's channel and preferences.
+
 Use an isolated development account or disposable Mac: the app keeps the normal
 bundle identity and can see that account's existing Amplifier preferences.
 
