@@ -827,11 +827,12 @@ MainActor.assumeIsolated {
     surface.handle.update(connected: false, working: true, attention: true)
     precondition(surface.handle.activeAnimations.isEmpty, "Offline must clear stale work and attention")
     var serviceActions: [String] = []
-    var appChecks = 0; var automaticChanges: [Bool] = []
+    var appChecks = 0, amplifierUpdates = 0; var automaticChanges: [Bool] = []
     let unifiedSettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil },
         preferenceChanged: { _ in },
         localServiceAction: { serviceActions.append($0) }, checkDesktopUpdate: { appChecks += 1 },
         desktopUpdateState: { (true, false) }, automaticDesktopUpdates: { automaticChanges.append($0) },
+        updateAmplifier: { amplifierUpdates += 1 }, maintenanceState: { ("You're up to date", true) },
         connect: { _, _, _ in preconditionFailure("Settings navigation must not connect or grant access") }))
     unifiedSettings.updateServices([], preferredID: nil, statuses: [:])
     unifiedSettings.updateLocalService("This Mac: no managed local service", actions: [], hostAvailable: false)
@@ -876,8 +877,19 @@ MainActor.assumeIsolated {
     precondition(!onlineChoice.isHidden && integratedTabs.selectedTabViewItem?.identifier as? String == "general")
     precondition(beforePresentation.isEqual(to: preferences.dictionaryRepresentation()))
     unifiedSettings.showSection(.updates)
-    updateButtons.first { $0.title == "Check desktop app…" }!.performClick(nil)
+    updateButtons.first { $0.title == "Check for updates" }!.performClick(nil)
     precondition(appChecks == 1)
+    updateButtons.first { $0.title == "Update Amplifier" }!.performClick(nil)
+    precondition(amplifierUpdates == 1)
+    precondition(unifiedSettings.readyForAppRestart)
+    unifiedSettings.enterAddress()
+    let computersPage = integratedTabs.tabViewItems[2].view!
+    let restartAddress = computersPage.subviews.compactMap { $0 as? NSTextField }
+        .first { $0.accessibilityLabel() == "Amplifier address" }!
+    restartAddress.stringValue = "https://unfinished.example.test"
+    precondition(!unifiedSettings.readyForAppRestart, "Unsubmitted connection edits stay in this app process")
+    restartAddress.stringValue = ""
+    precondition(unifiedSettings.readyForAppRestart)
     let automatic = updateButtons.first { $0.title == "Automatically check for desktop app updates" }!
     automatic.performClick(nil)
     precondition(automaticChanges == [true])

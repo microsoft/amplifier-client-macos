@@ -204,7 +204,7 @@ import ClientCore
         XCTAssertTrue(controller.retired)
     }
 
-    func testPairedVersionTwoShowsOnlyBoundMountedSettingsAndResetsOnInvalidMessage() async throws {
+    func testPairedVersionThreeShowsOnlyBoundMountedSettingsAndResetsOnInvalidMessage() async throws {
         let app = NSApplication.shared
         let priorPolicy = app.activationPolicy()
         app.setActivationPolicy(.regular); app.finishLaunching()
@@ -225,7 +225,13 @@ import ClientCore
         try await eventually(page: page, controller: controller) { try await self.state(page) != nil }
         let adapter = try await page.evaluateJavaScript("amplifierWindow.version") as? Int
         let initial = try await state(page)
-        XCTAssertEqual(adapter, 2); XCTAssertEqual(initial?["version"] as? Int, 2)
+        XCTAssertEqual(adapter, 3); XCTAssertEqual(initial?["version"] as? Int, 3)
+        XCTAssertEqual(initial?["localMaintenance"] as? Bool, false)
+        controller.localMaintenance = { $0 == service }
+        (page.navigationDelegate as? WorkspacePage)?.chrome.updateGeometry(force: true)
+        try await eventually(page: page, controller: controller) {
+            try await self.state(page)?["localMaintenance"] as? Bool == true
+        }
         try await sendLayout(page)
         _ = try await page.evaluateJavaScript("presentationTest.setSettings({group:'updates'})")
         try await eventually(page: page, controller: controller) { controller.settingsPresentation == .group(.updates) }
@@ -263,7 +269,7 @@ import ClientCore
         _ = try await page.evaluateJavaScript("presentationTest.setSettings({group:'updates'})")
         try await eventually(page: page, controller: controller) { controller.settingsPresentation == .group(.updates) }
         _ = try await page.evaluateJavaScript("""
-        window.retainedLayout = {version:2,type:'layout',revision:amplifierWindow.getState().revision,
+        window.retainedLayout = {version:3,type:'layout',revision:amplifierWindow.getState().revision,
           viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:null,settings:{group:'updates'}};
         """)
         controller.showNativeSettings(.updates)
@@ -411,6 +417,77 @@ import ClientCore
                            file: file, line: line)
         }
     }
+    func testRestartUsesExistingWebLifecycleAndCancelsWithoutReload() async throws {
+        let app = NSApplication.shared
+        let priorPolicy = app.activationPolicy()
+        app.setActivationPolicy(.regular); app.finishLaunching()
+        defer { app.setActivationPolicy(priorPolicy) }
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        let manager = WorkspaceWindows()
+        manager.update([service]); manager.open(service)
+        let controller = try XCTUnwrap(NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+            .first { $0.destination.matches(service) })
+        defer { controller.window?.close() }
+        let page = controller.webView
+        let suite = "restart-check-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try await eventually(page: page, controller: controller) {
+            try await page.evaluateJavaScript("!!window.amplifierView && !!document.querySelector('textarea')") as? Bool == true
+        }
+        let id = try await page.evaluateJavaScript("amplifierView.id") as? String
+        _ = try await page.evaluateJavaScript("""
+        document.querySelector('textarea').value = 'keep this draft';
+        window.restartCalls = [];
+        window.amplifierViewLifecycle = {
+          prepareRestart(requestId) {
+            restartCalls.push(['prepare', requestId]);
+            return {version:1,viewId:amplifierView.id,requestId,ready:!window.unsaved,
+              ...(window.unsaved ? {reason:'unsaved-editor'} : {})};
+          },
+          cancelRestart(requestId) { restartCalls.push(['cancel',requestId]); }
+        };
+        window.unsaved = true;
+        """)
+        let refused = await manager.prepareRestart(defaults: defaults)
+        XCTAssertFalse(refused); XCTAssertFalse(manager.restarting)
+        XCTAssertNil(defaults.data(forKey: WorkspaceRestartState.defaultsKey))
+        _ = try await page.evaluateJavaScript("window.unsaved=false")
+        let prepared = await manager.prepareRestart(defaults: defaults)
+        XCTAssertTrue(prepared); XCTAssertTrue(manager.readyToExit)
+        let encoded = try XCTUnwrap(defaults.data(forKey: WorkspaceRestartState.defaultsKey))
+        let saved = try JSONDecoder().decode(WorkspaceRestartState.self, from: encoded)
+        XCTAssertEqual(saved.windows.first?.activeViewID, id)
+        manager.open(service, newWindow: true)
+        XCTAssertEqual(NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+            .filter { $0.destination.matches(service) }.count, 1)
+        await manager.cancelRestart()
+        XCTAssertFalse(manager.restarting); XCTAssertFalse(manager.readyToExit)
+        XCTAssertNil(defaults.data(forKey: WorkspaceRestartState.defaultsKey))
+        XCTAssertTrue(controller.webView === page)
+        let draft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        XCTAssertEqual(draft, "keep this draft")
+        let calls = try await page.evaluateJavaScript("restartCalls.map(row=>row[0])") as? [String]
+        XCTAssertEqual(calls, ["prepare", "cancel", "prepare", "cancel"])
+
+        // A new native owner restores only the opaque ID. Browser data remains
+        // with WebKit/the web lifecycle; this is not a two-process acceptance.
+        controller.window?.close()
+        defaults.set(encoded, forKey: WorkspaceRestartState.defaultsKey)
+        let restored = WorkspaceWindows(); restored.update([service])
+        XCTAssertTrue(try restored.restoreRestart(defaults: defaults))
+        XCTAssertNil(defaults.data(forKey: WorkspaceRestartState.defaultsKey))
+        let next = try XCTUnwrap(NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+            .first { $0.destination.matches(service) && $0 !== controller })
+        defer { next.window?.close() }
+        try await eventually(page: next.webView, controller: next) {
+            try await next.webView.evaluateJavaScript("window.amplifierView?.id") as? String == id
+        }
+        XCTAssertFalse(next.webView === page)
+    }
+
     private func state(_ page: WKWebView) async throws -> [String: Any]? {
         try await page.evaluateJavaScript("window.amplifierWindow?.getState() ?? null") as? [String: Any]
     }
@@ -425,7 +502,7 @@ import ClientCore
               if (state) amplifierWindow.postMessage({
                 version:state.version,type:'layout',revision:state.revision,
                 viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background,
-                ...(state.version === 2 ? {settings} : {})
+                ...(state.version >= 2 ? {settings} : {})
               });
             };
             const schedule = () => {

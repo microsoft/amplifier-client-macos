@@ -50,9 +50,13 @@ enum ConnectionAction { case pause, resume, forget }
     private let checkDesktopUpdate: (() -> Void)?
     private let desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?))?
     private let automaticDesktopUpdates: ((Bool) -> Void)?
+    private let updateAmplifier: (() -> Void)?
+    private let maintenanceState: (() -> (summary: String, canUpdate: Bool))?
     private let localStatus = NSTextField(wrappingLabelWithString: "Checking this Mac’s service…")
     private var serviceButtons: [NSButton] = []
-    private let desktopCheck = NSButton(title: "Check desktop app…", target: nil, action: nil)
+    private let desktopCheck = NSButton(title: "Check for updates", target: nil, action: nil)
+    private let updateButton = NSButton(title: "Update Amplifier", target: nil, action: nil)
+    private let maintenanceSummary = NSTextField(wrappingLabelWithString: "")
     private let automaticCheck = NSButton(checkboxWithTitle: "Automatically check for desktop app updates", target: nil, action: nil)
     private let showTempo = NSButton(checkboxWithTitle: "Show Tempo on this Mac", target: nil, action: nil)
     private var serviceHeadingsToggle: NSSwitch?
@@ -81,12 +85,13 @@ enum ConnectionAction { case pause, resume, forget }
     private let forgetButton = NSButton(title: "Forget…", target: nil, action: nil)
 
     init(defaults: UserDefaults, recoveryPath: String?, artwork: @escaping (String, String, String) -> NSImage?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, reconnect: (() -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, connect: @escaping (String, String, String) throws -> Void) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, reconnect: (() -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, updateAmplifier: (() -> Void)? = nil, maintenanceState: (() -> (summary: String, canUpdate: Bool))? = nil, connect: @escaping (String, String, String) throws -> Void) {
         self.defaults = defaults; self.artwork = artwork
         self.localServiceAction = localServiceAction
         self.reconnect = reconnect; self.removeSoftware = removeSoftware
         self.checkDesktopUpdate = checkDesktopUpdate; self.desktopUpdateState = desktopUpdateState
         self.automaticDesktopUpdates = automaticDesktopUpdates
+        self.updateAmplifier = updateAmplifier; self.maintenanceState = maintenanceState
         self.selectService = selectService; self.renameService = renameService
         self.guidedConnection = guidedConnection
         self.openWorkspace = openWorkspace; self.useThisMac = useThisMac; self.repairLocal = repairLocal
@@ -326,10 +331,13 @@ enum ConnectionAction { case pause, resume, forget }
         let reconnectButton = NSButton(title: "Reconnect", target: self, action: #selector(reconnectHost))
         reconnectButton.frame = NSRect(x: 260, y: 282, width: 160, height: 32)
         reconnectButton.isEnabled = reconnect != nil; updates.addSubview(reconnectButton)
-        updates.addSubview(label("Desktop app", y: 210))
-        updates.addSubview(label("These controls update this Mac’s desktop app. The connected computer owns its service and tool updates.", y: 162, secondary: true))
+        maintenanceSummary.frame = NSRect(x: 0, y: 158, width: 492, height: 106)
+        maintenanceSummary.setAccessibilityIdentifier("localMaintenanceStatus")
+        updates.addSubview(maintenanceSummary)
         desktopCheck.frame = NSRect(x: 0, y: 116, width: 230, height: 32)
         desktopCheck.target = self; desktopCheck.action = #selector(checkAppUpdate); updates.addSubview(desktopCheck)
+        updateButton.frame = NSRect(x: 252, y: 116, width: 240, height: 32)
+        updateButton.target = self; updateButton.action = #selector(updateThisMac); updates.addSubview(updateButton)
         automaticCheck.frame = NSRect(x: 0, y: 72, width: 492, height: 28)
         automaticCheck.target = self; automaticCheck.action = #selector(changeAutomaticUpdates)
         updates.addSubview(automaticCheck)
@@ -403,6 +411,14 @@ enum ConnectionAction { case pause, resume, forget }
         refreshConnectionActions(); refreshContext()
     }
     private var editedService: RegisteredService? { services.first { $0.id == editingID } }
+    /// These fields have no saved owner until Connect/Rename completes. Do not
+    /// put credentials or unfinished native forms into a restart checkpoint.
+    var readyForAppRestart: Bool {
+        pairingTask == nil && window?.attachedSheet == nil && token.stringValue.isEmpty
+            && address.stringValue == (editedService?.address ?? "")
+            && serviceName.stringValue == (editedService?.name ?? "")
+    }
+    var showingUpdates: Bool { window?.isVisible == true && section == .updates }
     private var localRecord: RegisteredService? {
         if let selected = editedService, selected.managedLocal != nil { return selected }
         let local = services.filter { $0.managedLocal != nil }
@@ -566,12 +582,16 @@ enum ConnectionAction { case pause, resume, forget }
     }
     @objc private func reconnectHost() { reconnect?() }
     @objc private func removeApplication() { removeSoftware?() }
-    private func refreshDesktopUpdates() {
+    func refreshDesktopUpdates() {
         let state = desktopUpdateState?()
         desktopCheck.isEnabled = checkDesktopUpdate != nil && state?.canCheck != false
+        let maintenance = maintenanceState?()
+        maintenanceSummary.stringValue = maintenance?.summary ?? "Updates affect this Mac. Connected computers keep their own updates."
+        updateButton.isEnabled = updateAmplifier != nil && maintenance?.canUpdate == true
         automaticCheck.isHidden = state?.automatic == nil
         automaticCheck.state = state?.automatic == true ? .on : .off
     }
+    @objc private func updateThisMac() { updateAmplifier?(); refreshDesktopUpdates() }
     @objc private func checkAppUpdate() { checkDesktopUpdate?(); refreshDesktopUpdates() }
     @objc private func changeAutomaticUpdates() { automaticDesktopUpdates?(automaticCheck.state == .on); refreshDesktopUpdates() }
     @objc private func changeTempoVisibility() {
