@@ -91,7 +91,7 @@ final class SoftwareUseTests: XCTestCase {
         XCTAssertNotEqual(before.st_uid, 0)
         var shared: ExecutableLease? = try ExecutableLease(executable: file, exclusive: false, owner: nil)
         try XCTUnwrap(shared).verifyUnchanged()
-        withExtendedLifetime(shared) {
+        try withExtendedLifetime(shared) {
             XCTAssertThrowsError(try ExecutableLease(executable: file, exclusive: true, owner: before.st_uid)) { error in
                 XCTAssertEqual(error.localizedDescription, SoftwareUse.busy.localizedDescription)
             }
