@@ -146,6 +146,7 @@ class PublicationTests(unittest.TestCase):
         from test_full_updates import FullUpdateTests
         from full_update_channels import configure_composed, names
         selected = []
+        (self.root / 'SHA256SUMS').write_text('')
         for target in publisher.TARGETS:
             fixture = FullUpdateTests(); fixture.setUp(); self.addCleanup(fixture.doCleanups)
             fixture.base['sourceRevision'] = self.metadata['sourceRevision']
@@ -166,6 +167,8 @@ class PublicationTests(unittest.TestCase):
                     path = self.root / files[name]
                     stream.write(publisher.digest(path) + '  ' + path.name + '\n')
             selected.append(fixture.selection)
+        (self.root / publisher.ARCHIVE).unlink()
+        (self.root / publisher.DISK_IMAGE).unlink()
         self.metadata.update(distribution=publisher.COMPLETE, minimumSystemVersion='26.0', fullPackages=selected)
         self.write_info()
         (self.root / 'appcast.xml').write_bytes(publisher.informational_feed(self.root))
@@ -181,6 +184,12 @@ class PublicationTests(unittest.TestCase):
                  json.dumps({'build': '23', 'distribution': publisher.PAIRED}), '', '']) as gh:
             publisher.main()
         self.assertEqual(gh.call_args_list[-1].args[:3], ('release', 'edit', 'v1.2.3'))
+        create = gh.call_args_list[-2].args
+        self.assertNotIn(str(self.root / publisher.ARCHIVE), create)
+        self.assertNotIn(str(self.root / publisher.DISK_IMAGE), create)
+        for row in self.metadata['fullPackages']:
+            for name in publisher.names(row['target']).values():
+                self.assertIn(str(self.root / name), create)
         feed = ET.fromstring((self.root / 'appcast.xml').read_bytes())
         self.assertEqual(feed.findall('.//enclosure'), [])
         self.assertEqual(feed.findtext('./channel/item/link'), publisher.ROOT + '/tag/v1.2.3')
@@ -198,7 +207,7 @@ class PublicationTests(unittest.TestCase):
             publisher.validate(self.root, 'v1.2.3', 'revision')
         self.metadata['fullPackages'] = selected; self.write_info()
         name = publisher.names(selected[0]['target'])['archive']
-        (self.root / name).write_bytes((self.root / publisher.ARCHIVE).read_bytes())
+        (self.root / name).write_bytes(b'substituted app-only archive')
         with self.assertRaises(ValueError):
             publisher.validate(self.root, 'v1.2.3', 'revision')
 

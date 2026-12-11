@@ -149,10 +149,15 @@ def qualify(target, output):
         receipt['updaterTool'] = cli_receipt
         run(['ditto', '-x', '-k', archive, baseline], 'extract')
         baseline_metadata(app)
+        # Sparkle's external-bundle CLI reads this local identity; the fixture
+        # is never launched or distributed. Only the final candidate needs an
+        # archive and Apple notarization. sign-app also verifies the signature.
+        receipt['baseline'] = {
+            'scope': 'local-only-non-distribution',
+            'sourceArchiveSha256': receipt['candidateArchiveSha256'],
+            'changedFiles': {name: digest(app / name) for name in
+                             ('Contents/Info.plist', 'Contents/Resources/BUILD-INFO.json')}}
         run(['bash', 'sign-app.sh', app], 'baseline-sign')
-        baseline_zip = root / 'Amplifier-full-upgrade-baseline.zip'
-        run(['ditto', '-c', '-k', '--keepParent', app, baseline_zip], 'baseline-archive')
-        run(['bash', 'notarize-app.sh', app, baseline_zip], 'baseline-notary')
         shutil.copyfile(archive, feed / files['archive'])
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=str(feed)))
         server.daemon_threads = True
@@ -174,7 +179,7 @@ def qualify(target, output):
         run(['spctl', '--assess', '--type', 'execute', '--verbose=2', app], 'installed-assessment')
         receipt.update(ok=True, fullChannelPreserved=True, hostPayloadPreserved=True,
                        fromBuild='0', toBuild=str(metadata['build']),
-                       baselineArchiveSha256=digest(baseline_zip), feedSha256=digest(feed / 'appcast.xml'))
+                       feedSha256=digest(feed / 'appcast.xml'))
     except Exception as exc:
         receipt['error'] = str(exc)
         raise

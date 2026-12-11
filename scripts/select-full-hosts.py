@@ -11,7 +11,7 @@ from full_update_channels import HOST_REPO, REPO, TARGETS, host_selection, prese
 
 
 def gh(*args):
-    return subprocess.check_output(['gh', *args], text=True)
+    return subprocess.check_output(['gh', *args])
 
 
 def published_host(tag, target):
@@ -23,17 +23,18 @@ def published_host(tag, target):
     source = json.loads(gh('api', f'repos/{HOST_REPO}/commits/{tag}'))['sha']
     stem = f'amplifier-unified-{tag[1:]}-{target}'
     assets = {row['name']: row for row in release['assets']}
-    required = (stem + '.zip', stem + '.manifest.json', 'SHA256SUMS')
+    required = (stem + '.zip', stem + '.manifest.json')
     if any(name not in assets for name in required):
         raise ValueError('The selected Unified release has no complete standalone host for ' + target)
-    manifest = gh('api', assets[stem + '.manifest.json']['url'], '-H', 'Accept: application/octet-stream').encode()
-    checksum_text = gh('api', assets['SHA256SUMS']['url'], '-H', 'Accept: application/octet-stream')
-    rows = [line.split() for line in checksum_text.splitlines()]
-    if any(len(row) != 2 for row in rows) or len({row[1] for row in rows}) != len(rows):
-        raise ValueError('Host release checksums are ambiguous')
-    checksums = {name: digest for digest, name in rows}
-    if checksums.get(stem + '.manifest.json') != hashlib.sha256(manifest).hexdigest():
-        raise ValueError('Host release manifest does not match its published checksum')
+    digests = {}
+    for name in required:
+        value = assets[name].get('digest')
+        if not isinstance(value, str) or not re.fullmatch(r'sha256:[a-f0-9]{64}', value):
+            raise ValueError('The published host asset needs its exact GitHub SHA256 digest')
+        digests[name] = value.removeprefix('sha256:')
+    manifest = gh('api', assets[stem + '.manifest.json']['url'], '-H', 'Accept: application/octet-stream')
+    if digests[stem + '.manifest.json'] != hashlib.sha256(manifest).hexdigest():
+        raise ValueError('Host release manifest does not match its published asset digest')
     value = json.loads(manifest)
     signing = value.get('build_inputs', {}).get('signing', {})
     if (value.get('product') != 'amplifier-unified' or value.get('version') != tag[1:]
@@ -41,8 +42,8 @@ def published_host(tag, target):
             or signing.get('adHoc') is not False
             or not str(signing.get('identity', '')).startswith('Developer ID Application:')):
         raise ValueError('Select the exact released Developer ID host payload')
-    return host_selection(dict(value, asset_name=stem + '.zip', archive_sha256=checksums.get(stem + '.zip'),
-                               manifest_sha256=checksums[stem + '.manifest.json']))
+    return host_selection(dict(value, asset_name=stem + '.zip', archive_sha256=digests[stem + '.zip'],
+                               manifest_sha256=digests[stem + '.manifest.json']))
 
 
 def select(requested, previous):

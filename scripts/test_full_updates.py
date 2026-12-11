@@ -96,6 +96,41 @@ class FullUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'selection changed'):
                 selector.select('', [self.selection])
 
+    def published_host(self, changes=None, *, manifest=None, source=None):
+        raw = (self.host / 'host.manifest.json').read_bytes() if manifest is None else manifest
+        assets = []
+        for name, sha in ((self.selection['asset_name'], self.selection['archive_sha256']),
+                          (self.selection['asset_name'].replace('.zip', '.manifest.json'),
+                           self.selection['manifest_sha256'])):
+            row = {'name': name, 'url': 'https://api.github.com/synthetic/' + name,
+                   'digest': 'sha256:' + sha}
+            if changes and name in changes:
+                row.update(changes[name])
+            assets.append(row)
+        with patch.object(selector, 'gh', side_effect=[
+                json.dumps({'draft': False, 'prerelease': False, 'assets': assets}),
+                json.dumps({'sha': source or self.selection['source']}), raw]):
+            return selector.published_host('v1.2.0', self.selection['target'])
+
+    def test_published_host_uses_asset_digests_without_replacing_release_checksums(self):
+        self.assertEqual(self.published_host(), self.selection)
+
+    def test_published_host_requires_each_exact_sha256_asset_digest(self):
+        for name in (self.selection['asset_name'], self.selection['asset_name'].replace('.zip', '.manifest.json')):
+            for value in (None, '', 'md5:' + 'a' * 32, 'sha256:' + 'A' * 64, 'sha256:' + 'a' * 63):
+                with self.subTest(name=name, digest=value), self.assertRaisesRegex(ValueError, 'GitHub SHA256 digest'):
+                    self.published_host({name: {'digest': value}})
+
+    def test_published_host_rejects_manifest_bytes_or_tag_source_mismatch(self):
+        with self.assertRaisesRegex(ValueError, 'published asset digest'):
+            self.published_host(manifest=(self.host / 'host.manifest.json').read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'exact released Developer ID'):
+            self.published_host(source='c' * 40)
+        self.manifest['build_inputs']['signing']['adHoc'] = True
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, 'exact released Developer ID'):
+            self.published_host()
+
     def test_publisher_will_not_switch_latest_to_a_release_missing_an_existing_full_feed(self):
         original = test_public_release.PublicationTests('test_expected_artifact')
         original.setUp(); self.addCleanup(original.doCleanups)

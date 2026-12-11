@@ -291,9 +291,9 @@ def validate(directory, tag, revision):
     build = int(info['build'])
     if build < 1:
         raise ValueError('Build number must be positive')
-    archive = directory / ARCHIVE
     full = selections(info.get('fullPackages', []))
-    artifacts = [ARCHIVE, DISK_IMAGE] + [names(row['target'])[key] for row in full for key in ('archive', 'diskImage')]
+    artifacts = [] if info.get('distribution') == COMPLETE else [ARCHIVE, DISK_IMAGE]
+    artifacts += [names(row['target'])[key] for row in full for key in ('archive', 'diskImage')]
     expected = {}
     for name in artifacts:
         with (directory / name).open('rb') as stream:
@@ -310,6 +310,7 @@ def validate(directory, tag, revision):
         if ET.tostring(feed) != ET.tostring(expected):
             raise ValueError('The complete installer offer must not install an app-only update')
     else:
+        archive = directory / ARCHIVE
         enclosures = feed.findall('./channel/item/enclosure')
         if len(enclosures) != 1:
             raise ValueError('Expected exactly one update')
@@ -381,6 +382,8 @@ def main():
         if published_installer(receipt, original) != info['pairedInstaller']:
             raise ValueError('The public paired installer changed before feed publication')
         artifacts = (*paired_artifacts(receipt), 'SHA256SUMS', 'BUILD-INFO.json', 'appcast.xml')
+    elif info.get('distribution') == COMPLETE:
+        artifacts = ('SHA256SUMS', 'BUILD-INFO.json', 'appcast.xml')
     else:
         artifacts = (ARCHIVE, DISK_IMAGE, 'SHA256SUMS', 'BUILD-INFO.json', 'appcast.xml')
     assets = [str(directory / name) for name in artifacts]

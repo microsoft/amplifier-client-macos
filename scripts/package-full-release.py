@@ -86,8 +86,7 @@ def build(rows, output):
     base_info['minimumSystemVersion'] = plistlib.loads(
         (output / 'Amplifier.app/Contents/Info.plist').read_bytes())['LSMinimumSystemVersion']
     (output / 'BUILD-INFO.json').write_text(json.dumps(base_info, indent=2) + '\n')
-    assets = ['Amplifier-macOS.zip', 'Amplifier-macOS.dmg']
-    assets += [names(row['target'])[kind] for row in rows for kind in ('archive', 'diskImage')]
+    assets = [names(row['target'])[kind] for row in rows for kind in ('archive', 'diskImage')]
     with (output / 'SHA256SUMS').open('w') as stream:
         for name in assets:
             with (output / name).open('rb') as asset:
