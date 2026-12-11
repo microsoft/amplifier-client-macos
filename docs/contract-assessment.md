@@ -1,5 +1,16 @@
 # Mac contract assessment and work derived from gaps
 
+## Embedded Repair admission source candidate (2026-12-10)
+
+A stopped disposable installation was refused before bundled discovery, although
+its saved identity and ordinary macOS verification's exact leaf/CA chain matched.
+The discarded inner error remains unknown. MR4 now delegates embedded Repair
+admission to the canonical owner, removing old-launcher and trust prerequisites;
+the independent online helper remains unchanged. Focused tests cover missing
+launcher/certificate files, selected-root/operation binding, canonical refusals,
+no replay and stopped completion without trust or pairing. Native CI and installed
+repair remain pending; source changes do not establish a successful repair.
+
 ## Same-window Settings source candidate (2026-12-10)
 
 MP5 now explicitly covers Settings in the current workspace document, with
@@ -30,9 +41,9 @@ canonical completed `consumer` or `script` result may reuse effective macOS SSL
 trust after private certificate, exact hostname and returned fingerprint checks.
 It returns no new trust request and keeps Apple Installer's parent result
 exchange. Unified retains discovery, confirmation, network preservation and
-operation authority. Explicit menu Repair retains its pre-effect and final
-witness checks; fresh/browser-wide trust and stopped-installation meanings stay
-unchanged. No native registry discovery or new trust mechanism is introduced.
+operation authority. For native-only downloads, explicit menu Repair retains its
+pre-effect and final witness checks; fresh/browser-wide trust and stopped-installation
+meanings stay unchanged. No native registry discovery or new trust mechanism is introduced.
 
 Affected cases cover both retained kinds, exact certificate/hostname inputs,
 fresh exclusion, failed trust, changed fingerprint, unsafe files and stopped

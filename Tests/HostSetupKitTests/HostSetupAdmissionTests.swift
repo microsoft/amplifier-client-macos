@@ -140,13 +140,16 @@ final class HostSetupAdmissionTests: XCTestCase {
         _ = try session.observe(XCTUnwrap(found.operation))
         XCTAssertEqual(actions, ["discover", "observe"])
     }
-    func testEmbeddedRepairKeepsSelectedInstallationAndRechecksExistingWitness() throws {
+    func testEmbeddedRepairUsesCanonicalSelectionWithoutOldLauncherOrTrustPrerequisites() throws {
         let fixture = try fixture()
         let local = try ManagedLocalInstallation(root: fixture.root.path,
             home: fixture.directory.appendingPathComponent("retained-home").path, origin: "https://localhost:8941")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("bin/amplifier").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: local.home)
+            .appendingPathComponent("config/tls/ca.crt").path))
         var actions = [String]()
         let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
-            repairing: local, verifyRepair: { actions.append("verify") },
+            repairing: local,
             chooseFreshPort: { XCTFail("Repair retains the existing port"); return 49152 }) { executable, args, _ in
             if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
@@ -167,8 +170,9 @@ final class HostSetupAdmissionTests: XCTestCase {
         let found = try session.discover()
         XCTAssertEqual(actions, ["discover"])
         let prepared = try session.prepare(found)
-        _ = try session.activate(XCTUnwrap(prepared.operation))
-        XCTAssertEqual(actions, ["discover", "verify", "prepare", "verify", "activate", "verify"])
+        let completed = try session.activate(XCTUnwrap(prepared.operation))
+        XCTAssertFalse(completed.ready); XCTAssertEqual(completed.canStart, true)
+        XCTAssertEqual(actions, ["discover", "prepare", "activate"])
         XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
     }
     func testEmbeddedRepairRefusesFreshScriptOrDifferentRootWithoutEffects() throws {
@@ -179,7 +183,7 @@ final class HostSetupAdmissionTests: XCTestCase {
                 home: root.appendingPathComponent("app").path, origin: "https://localhost:8941")
             var actions = [String]()
             let session = HostSetupRunner.SetupSession(destination: root, support: fixture.support,
-                repairing: local, verifyRepair: { XCTFail("No mutation witness for another installation") }) { executable, args, _ in
+                repairing: local) { executable, args, _ in
                 if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
                 let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
                 actions.append(try XCTUnwrap(request["action"] as? String))
@@ -190,24 +194,28 @@ final class HostSetupAdmissionTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: fixture.original), Data("retained chat and Stop".utf8))
         }
     }
-    func testChangedRepairWitnessRefusesPreparationButDoesNotBlockUnknownObservation() throws {
+    func testEmbeddedRepairKeepsCanonicalRefusalAndDoesNotRepeatPreparation() throws {
         let fixture = try fixture()
         let local = try ManagedLocalInstallation(root: fixture.root.path,
             home: fixture.root.appendingPathComponent("app").path, origin: "https://localhost:8941")
-        var actions = [String](), checks = 0
+        var actions = [String]()
+        let reason = "The installation changed. Check it again before continuing."
         let session = HostSetupRunner.SetupSession(destination: fixture.root, support: fixture.support,
-            repairing: local, verifyRepair: { checks += 1; throw HostSetupError.invalidPackage }) { executable, args, _ in
+            repairing: local) { executable, args, _ in
             if executable.path == "/usr/bin/ditto" { try fixture.unpack(args); return (0, Data()) }
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args.last!))) as? [String: Any])
             let action = try XCTUnwrap(request["action"] as? String); actions.append(action)
             if action == "discover" { return (0, try fixture.discovery(kind: "consumer", status: "installed", canRepair: true)) }
-            XCTAssertEqual(action, "observe")
-            return (0, try fixture.result("unknown"))
+            XCTAssertEqual(action, "prepare")
+            return (1, try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "ok": false,
+                "status": "setup-failed", "message": reason]))
         }
-        XCTAssertThrowsError(try session.prepare(session.discover()))
-        let unknown = try HostSetupResult(data: fixture.result("unknown"), destination: fixture.root)
-        _ = try session.observe(XCTUnwrap(unknown.operation))
-        XCTAssertEqual(checks, 1); XCTAssertEqual(actions, ["discover", "observe"])
+        let found = try session.discover()
+        XCTAssertThrowsError(try session.prepare(found)) { error in
+            XCTAssertEqual(error.localizedDescription, reason, "Keep the canonical reason instead of a generic trust refusal")
+        }
+        XCTAssertThrowsError(try session.prepare(found))
+        XCTAssertEqual(actions, ["discover", "prepare"])
     }
     func testFreshSetupUsesItsOpaqueSelectionAndRequestsBackgroundStartup() throws {
         let fixture = try fixture()
@@ -448,7 +456,7 @@ final class HostSetupAdmissionTests: XCTestCase {
                     probe.record("activate")
                     return try HostSetupResult(data: fixture.result(stopped ? "installed" : "ready", canStart: stopped), destination: fixture.root)
                 }, starter: { _ in XCTFail("Repair preserves Stop"); throw HostSetupError.invalidPackage },
-                browserTrust: { _, _ in XCTFail("Existing repair witness owns connection verification") },
+                browserTrust: { _, _ in XCTFail("Repair preserves connection settings without importing browser trust") },
                 repairFinished: { completions += 1 }, didClose: { incompleteCloses += 1 },
                 connect: { _ in XCTFail("Repair must retain registration") })
             let (window, primary, other, _) = try controls(controller)

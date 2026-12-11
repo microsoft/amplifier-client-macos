@@ -50,9 +50,8 @@ import ClientCore
                   observer: { try session.observe($0) }, starter: { try session.start($0) }, recovery: repair, connect: connect)
     }
     public convenience init(repairing installation: ManagedLocalInstallation,
-                            verify: @escaping @Sendable () throws -> Void,
                             completed: @escaping () -> Void, closed: @escaping () -> Void) {
-        let session = HostSetupRunner.SetupSession(repairing: installation, verify: verify)
+        let session = HostSetupRunner.SetupSession(repairing: installation)
         self.init(browserOnly: false, repairing: installation,
                   discoverer: { try session.discover() }, preparer: { try session.prepare($0) },
                   activator: { try session.activate($0) }, observer: { try session.observe($0) },

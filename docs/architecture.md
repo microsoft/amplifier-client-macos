@@ -593,6 +593,15 @@ The client neither searches legacy paths nor treats a service registration as
 authority to execute or replace it. Unified validates the discovered identity
 again before making changes and owns work preservation, handover and rollback.
 
+Explicit Repair from a complete app passes the saved local root to this same
+bundled owner. Native code checks that discovery selects that consumer root and
+round-trips the owner's opaque selection. It does not first run the old launcher
+or evaluate certificate trust: those are not ownership of the local program files
+that need repair. Unified validates the installation and preserves its home,
+configuration, connection and stopped state. Native completion follows the
+original operation without adding a trust request or a Start action. The
+independently installed online helper retains its separate witness protocol.
+
 After adoption starts, the window observes the original operation. When the
 host reports that replacement has not begun, its waiting instruction can offer
 **Continue update** for the same operation. The initial Update action activates

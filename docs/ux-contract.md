@@ -208,9 +208,13 @@ local installation; if more than one is present, open Computers to choose one.
 The selected local computer's **Repair Amplifier…** control never chooses the
 default or a remote computer instead. Repair opens the existing native plan,
 with no generic preliminary Continue. It preserves paused connections and
-stopped services; unverified identity or HTTPS trust leads to clear signed-package
-guidance rather than an automatic elevated or repeated operation. Web settings
-has no native Repair bridge and must not imply otherwise.
+stopped services. A complete download uses its included installer to check and
+repair the selected local installation, even if its old program or browser
+connection does not work. Trust is checked separately when opening the connection;
+repair never imports it. Native-only downloads retain the installed online
+helper's connection checks and signed-package guidance. Neither route elevates
+or repeats an uncertain operation automatically. Web settings has no native Repair
+bridge and must not imply otherwise.
 
 The standard online package uses Apple Installer and one confirmation of the
 actual **Install Amplifier**, **Update Amplifier** or **Repair Amplifier** action

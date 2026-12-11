@@ -20,6 +20,19 @@ than a separate browser shortcut.
 
 ## Ownership and recovery
 
+Complete downloads use their included setup owner for **Repair Amplifier**.
+The native registration selects the local installation root; bundled discovery
+must confirm that same consumer root before the person can approve repair.
+Its opaque selection and durable operation remain authoritative through
+preparation, replacement and completion. This route does not execute the old
+launcher or evaluate browser trust as admission requirements. The canonical owner
+preserves the existing home, connection, saved work and stopped-service choice.
+Repair does not import trust or reconnect the app; connection readiness remains
+a separate check when the person opens that connection.
+
+For native-only downloads, the independently installed online helper keeps its
+existing protocol:
+
 The native **Repair This Mac…** menu and the selected local computer's
 **Repair Amplifier…** control enter the same confirmation flow through the fixed
 installed Installer app. This same-account route is limited to a freshly observed

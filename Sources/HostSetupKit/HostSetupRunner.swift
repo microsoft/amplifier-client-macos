@@ -288,7 +288,6 @@ public enum HostSetupRunner {
         private var operationRoot: URL
         private let support: URL?
         private let repairing: ManagedLocalInstallation?
-        private let verifyRepair: (() throws -> Void)?
         private let chooseFreshPort: () throws -> Int
         private let execute: (URL, [String], URL) throws -> (Int32, Data)
         private var stage: URL?
@@ -302,18 +301,18 @@ public enum HostSetupRunner {
         }
 
         public convenience init() { self.init(destination: HostSetupRunner.destination, support: HostSetupRunner.support) }
-        public convenience init(repairing installation: ManagedLocalInstallation, verify: @escaping () throws -> Void) {
+        public convenience init(repairing installation: ManagedLocalInstallation) {
             self.init(destination: URL(fileURLWithPath: installation.root), support: HostSetupRunner.support,
-                      repairing: installation, verifyRepair: verify)
+                      repairing: installation)
         }
         init(destination: URL, support: URL?,
-             repairing: ManagedLocalInstallation? = nil, verifyRepair: (() throws -> Void)? = nil,
+             repairing: ManagedLocalInstallation? = nil,
              chooseFreshPort: @escaping () throws -> Int = { try FreshHostPort.choose() },
              execute: ((URL, [String], URL) throws -> (Int32, Data))? = nil) {
             self.root = destination.resolvingSymlinksInPath()
             self.operationRoot = self.root
             self.support = support
-            self.repairing = repairing; self.verifyRepair = verifyRepair
+            self.repairing = repairing
             self.chooseFreshPort = chooseFreshPort
             self.execute = execute ?? { try run($0, $1, directory: $2) }
         }
@@ -386,6 +385,9 @@ public enum HostSetupRunner {
             let found = try HostSetupDiscovery(data: output.1, destination: root)
             guard output.0 == 0 || !found.ok else { throw HostSetupError.invalidPackage }
             if let repairing {
+                // The saved registration selects a root. Its included installer
+                // owns repair admission even when the old launcher or browser
+                // connection needs repair; neither is an extra prerequisite.
                 guard found.kind == .consumer, found.root == repairing.root else { throw HostSetupError.invalidPackage }
             }
             operationRoot = URL(fileURLWithPath: found.root, isDirectory: true)
@@ -399,9 +401,7 @@ public enum HostSetupRunner {
                 throw HostSetupError.incomplete("Check the existing update’s progress before starting anything else.")
             }
             if let repairing {
-                guard discovery.kind == .consumer, discovery.root == repairing.root,
-                      let verifyRepair else { throw HostSetupError.invalidPackage }
-                try verifyRepair()
+                guard discovery.kind == .consumer, discovery.root == repairing.root else { throw HostSetupError.invalidPackage }
             }
             let (payload, stage) = try preparePayload()
             guard let support else { throw HostSetupError.unavailable }
@@ -445,18 +445,10 @@ public enum HostSetupRunner {
         private func operationCall(_ action: HostSetupOperation.Action, operation: HostSetupOperation) throws -> HostSetupResult {
             lock.lock(); defer { lock.unlock() }
             guard operation.valid, operation.root == operationRoot.path else { throw HostSetupError.invalidPackage }
-            if repairing != nil, action == .activate || action == .start {
-                guard let verifyRepair else { throw HostSetupError.invalidPackage }
-                try verifyRepair()
-            }
             let (_, stage) = try preparePayload()
             let output = try call(operation.request(action), stage: stage)
             let result = try HostSetupResult(data: output.1, destination: operationRoot)
             guard result.operation == operation, output.0 == 0 || !result.ok else { throw HostSetupError.invalidPackage }
-            if repairing != nil, result.ok, result.ready || result.status == "installed" && result.canStart == true {
-                guard let verifyRepair else { throw HostSetupError.invalidPackage }
-                try verifyRepair()
-            }
             return result
         }
     }
