@@ -230,8 +230,12 @@ import ClientCore
         _ = NSApplication.shared
         let (service, target) = try destination()
         var renders = 0
+        let lowerControl = NSButton(title: "Lower setting", target: nil, action: nil)
+        lowerControl.frame = NSRect(x: 24, y: 10, width: 220, height: 32)
         let controller = WorkspaceWindow(destination: target, makeLocalSettings: { _ in
-            WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680))
+            view.addSubview(lowerControl)
+            return WorkspaceLocalSettings(view: view,
                 present: { _, _, _ in renders += 1 })
         })
         controller.update([service]); controller.show(); defer { controller.close() }
@@ -264,11 +268,16 @@ import ClientCore
             controller.refresh()
             XCTAssertTrue(controller.webView.isHidden, "A status refresh cannot uncover the retained page")
             XCTAssertTrue(controller.nativeSettingsVisible)
-            let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
-                                             wheelCount: 1, wheel1: -600, wheel2: 0, wheel3: 0))
-            scroll.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
-            XCTAssertLessThanOrEqual(scroll.documentVisibleRect.minY, 20,
-                                     "Ordinary scrolling must reach the document's lower controls")
+            // Ask AppKit to expose a real control through its enclosing scroll
+            // view. Dispatching a wheel event does not establish completed
+            // scrolling, nor does an arbitrary document origin prove reachability.
+            _ = lowerControl.scrollToVisible(lowerControl.bounds)
+            content.layoutSubtreeIfNeeded()
+            XCTAssertTrue(scroll.documentVisibleRect.contains(document.convert(lowerControl.bounds, from: lowerControl)),
+                          "AppKit scrolling must expose the whole lower control")
+            let point = lowerControl.convert(NSPoint(x: lowerControl.bounds.midX, y: lowerControl.bounds.midY), to: content.superview)
+            XCTAssertTrue(content.hitTest(point) === lowerControl,
+                          "The exposed native control must receive input instead of the retained page")
             XCTAssertTrue(scroll.documentView === document)
             controller.presentSettings(.group(.appearance))
             content.layoutSubtreeIfNeeded()
