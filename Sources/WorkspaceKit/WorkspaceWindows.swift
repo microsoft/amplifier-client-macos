@@ -478,7 +478,9 @@ import ClientCore
         settingsRequested = true
         _ = prepareSettings()
         if active.retired || !active.status.isEmpty { showNativeSettings(section); return }
-        if !active.chrome.hasSettingsDocument {
+        // An injected script is not a client layout. Keep local Settings usable
+        // until this document has actually supplied its native presentation.
+        if !chromeIntegrated {
             showNativeSettings(section)
             active.chrome.activate()
         }

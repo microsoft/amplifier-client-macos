@@ -169,6 +169,7 @@ import ClientCore
         try await launchEventually(page) { try await page.evaluateJavaScript("amplifierWindow.getState() !== null") as? Bool == true }
         let originalDocument = try await page.evaluateJavaScript("__amplifierWorkspaceLaunch.documentID") as? String
         _ = try await page.evaluateJavaScript("document.querySelector('textarea').value = 'unfinished editor'; window.name = 'kept navigation'")
+        work.integrateChrome(regions: [], background: nil)
         manager.openSettings(service, section: .updates)
         try await launchEventually(page) { try await page.evaluateJavaScript("received.length") as? Int == 1 }
         XCTAssertEqual(owned().count, 1); XCTAssertTrue(work.webView === page); XCTAssertTrue(work.window === window)
