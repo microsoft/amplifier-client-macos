@@ -128,11 +128,11 @@ enum WorkspaceChromeMessage {
     case computers(WorkspaceChromeRect)
 
     static func read(_ value: [String: Any], geometry: WorkspaceChromeGeometry, version: Int = 1) -> Self? {
-        guard [1, 2].contains(version), WorkspaceChromeRect.number(value["version"]) == Double(version) else { return nil }
+        guard [1, 2, 3].contains(version), WorkspaceChromeRect.number(value["version"]) == Double(version) else { return nil }
         if value["type"] as? String == "layout" {
             let keys: Set<String> = ["version", "type", "revision", "viewport", "dragRegions", "background"]
-            let presentation = version == 2 ? WorkspaceSettingsPresentation.read(value["settings"]) : .hidden
-            guard let presentation, Set(value.keys) == (version == 2 ? keys.union(["settings"]) : keys),
+            let presentation = version >= 2 ? WorkspaceSettingsPresentation.read(value["settings"]) : .hidden
+            guard let presentation, Set(value.keys) == (version >= 2 ? keys.union(["settings"]) : keys),
                   let viewport = value["viewport"] as? [String: Any], Set(viewport.keys) == ["width", "height"],
                   let width = WorkspaceChromeRect.number(viewport["width"]), width > 0,
                   let height = WorkspaceChromeRect.number(viewport["height"]), height > 0,
@@ -201,10 +201,10 @@ enum WorkspaceChromeMessage {
     private var geometry: WorkspaceChromeGeometry?
     private var origin: String
     let version: Int
-    var hasSettingsDocument: Bool { version == 2 && committed && document != nil }
+    var hasSettingsDocument: Bool { version >= 2 && committed && document != nil }
 
     init(origin: URL, settingsSupported: Bool = false) {
-        version = settingsSupported ? 2 : 1
+        version = settingsSupported ? 3 : 1
         var parts = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
         if parts.port == (parts.scheme == "https" ? 443 : 80) { parts.port = nil }
         parts.path = ""; parts.query = nil; parts.fragment = nil
@@ -290,9 +290,11 @@ enum WorkspaceChromeMessage {
         let title: Any = next.title.map { $0.json as Any } ?? NSNull()
         let name = String((page.owner?.displayTitle ?? page.destination.title).components(separatedBy: .controlCharacters)
             .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
-        publish(["version": version, "revision": revision, "origin": origin,
+        var state: [String: Any] = ["version": version, "revision": revision, "origin": origin,
                  "visible": next.title != nil, "rect": title, "scale": next.scale,
-                 "computerName": name.isEmpty ? "This computer" : name], document: document)
+                 "computerName": name.isEmpty ? "This computer" : name]
+        if version >= 3 { state["localMaintenance"] = page.owner?.hasLocalMaintenance == true }
+        publish(state, document: document)
     }
     private func publish(_ state: [String: Any]?, document: String) {
         page?.webView.callAsyncJavaScript("window.__amplifierPresentation?.publish(documentID, state)",

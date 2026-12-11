@@ -66,6 +66,11 @@ enum Keychain {
     private var observingLocalService = false
     private var localSnapshot: InstalledHostSnapshot?
     private var localStatus = "Checking this Mac’s service…"
+    private var maintenanceBusy = false
+    private var maintenanceReading = false
+    private var maintenanceRevision = 0
+    private var maintenanceMessage = "Service updates have not been checked."
+    private var explicitQuit = false
     private let savedMessagesMenu = NSMenu(title: "Saved messages")
     private var startupWindow: WorkspaceStartupWindow?
     private var shutdownWindow: WorkspaceShutdownWindow?
@@ -117,6 +122,14 @@ enum Keychain {
         installApplicationMenu()
         workspaces.manageConnections = { [weak self] in self?.showServiceSettings() }
         workspaces.makeLocalSettings = { [unowned self] window in self.makeSettings(in: window) }
+        workspaces.localMaintenance = { [weak self] service in
+            guard let self, self.registryReady, let local = service.managedLocal,
+                  !service.paused, let managed = try? self.registry.managedWorkspace() else { return false }
+            return managed == service && managed.managedLocal == local
+        }
+        updater.changed = { [weak self] in self?.allSettings.forEach { $0.refreshDesktopUpdates() } }
+        updater.prepareRelaunch = { [weak self] in await self?.prepareAppUpdateRestart() == true }
+        updater.cancelRelaunch = { [weak self] in await self?.workspaces.cancelRestart() }
         do {
             do { clientStore = try NativeClientStore(folder: journalURL.deletingLastPathComponent()) }
             catch { NSApp.terminate(nil); return }
@@ -203,6 +216,11 @@ enum Keychain {
             name: NSWorkspace.didWakeNotification, object: nil)
         updater.start()
         connect()
+        do {
+            if try workspaces.restoreRestart(defaults: defaults) {
+                refreshLocalService(); return // Observe only; never auto-start after an app-only restart.
+            }
+        } catch { showLocalError(error); return }
         refreshLocalService()
         let opensWorkspace = LaunchIntent.opensWorkspace(userInfo: notification.userInfo,
             appleEvent: NSAppleEventManager.shared().currentAppleEvent)
@@ -239,7 +257,7 @@ enum Keychain {
         app.addItem(withTitle: "Check for Updates…", action: #selector(showUpdateSettings), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "Hide Amplifier", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "Quit Amplifier", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: "Quit Amplifier", action: #selector(quitAmplifier), keyEquivalent: "q").target = self
         let file = section("File")
         file.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "n").target = self
         file.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
@@ -491,7 +509,7 @@ enum Keychain {
         }
     }
     private var localServiceActions: [String] {
-        guard !quitting, !localOperation, !observingLocalService, registryReady,
+        guard !quitting, !workspaces.restarting, !maintenanceBusy, !localOperation, !observingLocalService, registryReady,
               let saved = try? registry.managedWorkspace(), let local = saved.managedLocal,
               !saved.paused, let snapshot = localSnapshot, snapshot.installation == local, snapshot.registered else { return [] }
         if snapshot.ready { return ["stop", "restart"] }
@@ -530,8 +548,99 @@ enum Keychain {
                 }
                 localSnapshot = observed
                 localStatus = observed.ready ? "This Mac: running" : (observed.stopped ? "This Mac: stopped" : "This Mac: service needs attention")
+                refreshMaintenance(local)
             } catch { localStatus = "This Mac: service could not be confirmed — open Settings" }
         }
+    }
+    private func refreshMaintenance(_ installation: ManagedLocalInstallation) {
+        guard !maintenanceReading, !maintenanceBusy, !quitting else { return }
+        maintenanceReading = true
+        let revision = maintenanceRevision
+        Task {
+            defer {
+                maintenanceReading = false; allSettings.forEach { $0.refreshDesktopUpdates() }
+                if revision != maintenanceRevision { refreshMaintenance(installation) }
+            }
+            repeat { do {
+                let data = try await Task.detached { try HostSetupRunner.maintenance(installation: installation) }.value
+                let value = try InstalledMaintenance(data: data)
+                guard !quitting, !maintenanceBusy, revision == maintenanceRevision,
+                      (try? registry.managedWorkspace())?.managedLocal == installation else { return }
+                maintenanceMessage = value.title + (value.detail.isEmpty ? "" : "\n" + value.detail)
+                // Reconciliation reads the owner's existing intent; it never sends it.
+                _ = try InstalledMaintenanceRequest.observePending(in: defaults, installation: installation, current: value)
+                allSettings.forEach { $0.refreshDesktopUpdates() }
+                // Observe only while the person is viewing active maintenance.
+                // This is not another update scheduler, retry or startup action.
+                guard value.ready, value.working, allSettings.contains(where: \.showingUpdates),
+                      !workspaces.restarting, !maintenanceBusy else { return }
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+            } catch {
+                if revision == maintenanceRevision && !maintenanceBusy {
+                    maintenanceMessage = "Service status is unavailable. Desktop updates remain available."
+                }
+                return
+            } } while !quitting && !maintenanceBusy && !workspaces.restarting && allSettings.contains(where: \.showingUpdates)
+        }
+    }
+    private func performMaintenance(check: Bool) {
+        guard !maintenanceBusy, !localOperation, !quitting, !workspaces.restarting else { return }
+        if updater.awaitingRelaunch { updater.check(); return }
+        maintenanceBusy = true; maintenanceRevision += 1
+        allSettings.forEach { $0.refreshDesktopUpdates() }
+        Task {
+            defer { maintenanceBusy = false; allSettings.forEach { $0.refreshDesktopUpdates() } }
+            if let saved = try? registry.managedWorkspace(), let local = saved.managedLocal,
+               !saved.paused, localSnapshot?.installation == local, localSnapshot?.ready == true {
+                do {
+                    let observed = try await Task.detached { try HostSetupRunner.maintenance(installation: local) }.value
+                    let current = try InstalledMaintenance(data: observed)
+                    maintenanceMessage = current.title + (current.detail.isEmpty ? "" : "\n" + current.detail)
+                    guard !quitting, registry.services.contains(saved) else { throw CompanionError.changedService }
+                    let pending = try InstalledMaintenanceRequest.observePending(in: defaults, installation: local, current: current)
+                    if !pending && current.ready && (check || current.canInstall) {
+                        let request = check ? nil : InstalledMaintenanceRequest(installation: local)
+                        if let request {
+                            defaults.set(try JSONEncoder().encode(request), forKey: InstalledMaintenanceRequest.defaultsKey)
+                            guard defaults.synchronize() else {
+                                request.retire(in: defaults) // No command has been sent.
+                                throw CompanionError.uncertain
+                            }
+                        }
+                        let data = try await Task.detached {
+                            try HostSetupRunner.maintenance(installation: local, check: check, request: request)
+                        }.value
+                        guard registry.services.contains(saved) else { throw CompanionError.changedService }
+                        let result = try InstalledMaintenanceRequest.result(data, action: check ? "updates.check" : "updates.install", id: request?.id)
+                        if result != "unknown" { request?.retire(in: defaults) }
+                        maintenanceMessage = result == "accepted" ? "Checking the service’s current update result…"
+                            : result == "rejected" ? "The service did not accept the request. Its current result is in Details."
+                            : result == "unavailable" ? "The service is unavailable. No update request was sent."
+                            : "The service request is unconfirmed. Checking its current status does not repeat it."
+                    }
+                } catch { maintenanceMessage = "The service request could not be confirmed. Check its current status; it will not be repeated automatically." }
+            } else { maintenanceMessage = "The local service is stopped or unavailable. Desktop updates remain available; Start or Repair stays separate." }
+            // The native app and the service have different replacement owners.
+            // A component refusal is not a dependency of desktop replacement.
+            maintenanceBusy = false
+            guard !quitting, !explicitQuit else { return }
+            updater.check()
+            if let local = (try? registry.managedWorkspace())?.managedLocal { refreshMaintenance(local) }
+        }
+    }
+    private var nativeReadyForAppRestart: Bool {
+        !quitting && !localOperation && !maintenanceBusy && sends.isEmpty && notificationWaits.isEmpty
+            && allSettings.allSatisfy(\.readyForAppRestart) && hostConnection?.window?.isVisible != true
+    }
+    private func prepareAppUpdateRestart() async -> Bool {
+        guard nativeReadyForAppRestart else { return false }
+        if workspaces.readyToExit { return true }
+        do { try preserveComposerDraft() } catch { showLocalError(error); return false }
+        return await workspaces.prepareRestart(defaults: defaults)
+    }
+    @objc private func quitAmplifier() {
+        explicitQuit = true
+        Task { await workspaces.cancelRestart(); NSApp.terminate(nil) }
     }
     @objc private func changeLocalService(_ sender: NSMenuItem) {
         guard let command = sender.representedObject as? String else { return }
@@ -632,7 +741,7 @@ enum Keychain {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Amplifier", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Amplifier", action: #selector(quitAmplifier), keyEquivalent: "q").target = self
         item.menu = menu; sprite.setAccessibilityLabel("Amplifier: " + detail)
         surface.updateStatus(connected: connected, working: work, unread: unread, visibleChats: bubbleCount,
                              error: attention.contains { $0.isError },
@@ -913,6 +1022,7 @@ enum Keychain {
         if alert.runModal() == .alertSecondButtonReturn { openReplyChat(sender) }
     }
     private func requireIdle(_ address: String) throws {
+        guard !workspaces.restarting else { throw CompanionError.uncertain }
         guard !journal.replies.contains(where: { $0.endpoint == address && (sends.contains($0.id) || notificationWaits.contains($0.id)) }) else {
             throw NSError(domain: "Tempo", code: 3, userInfo: [NSLocalizedDescriptionKey: "Wait for this service's current message delivery to finish."])
         }
@@ -963,6 +1073,7 @@ enum Keychain {
         else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
     }
     private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false, reset: Bool = false) {
+        guard !workspaces.restarting else { return }
         guard !quitting else { shutdownWindow?.show(); return }
         guard !service.paused else { showServiceSettings(); return }
         if reset && (try? WorkspaceDestination.resetURL(for: service)) == nil { showServiceSettings(); return }
@@ -1160,6 +1271,7 @@ enum Keychain {
         }
     }
     private func repairLocalComputer(_ id: String) {
+        guard !workspaces.restarting, !maintenanceBusy else { return }
         if let hostSetup, hostSetup.window?.isVisible == true { hostSetup.showWindow(nil); return }
         guard registryReady, !localOperation, !quitting,
               let service = registry.services.first(where: { $0.id == id }), let local = service.managedLocal else { return }
@@ -1199,6 +1311,7 @@ enum Keychain {
         }
     }
     @objc private func showLocalComputer() {
+        guard !workspaces.restarting, !maintenanceBusy else { return }
         guard !localOperation else { startupWindow?.show(); return }
         guard registryReady else { showServiceSettings(); return }
         do {
@@ -1246,7 +1359,7 @@ enum Keychain {
         }
     }
     @objc private func removeSharedSoftware() {
-        guard !quitting, !localOperation, sends.isEmpty, syncingDismissals.isEmpty,
+        guard !quitting, !workspaces.restarting, !maintenanceBusy, !localOperation, sends.isEmpty, syncingDismissals.isEmpty,
               notificationWaits.isEmpty, storageReady, registryReady else {
             showLocalError(PackageFailure.refused("Finish the current native action before removing Amplifier. No work was stopped.")); return
         }
@@ -1270,12 +1383,28 @@ enum Keychain {
         } catch { showLocalError(error) }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if updater.relaunching && !explicitQuit {
+            Task {
+                let ready = await prepareAppUpdateRestart()
+                var committed = false
+                do {
+                    try preserveComposerDraft()
+                    committed = ready && nativeReadyForAppRestart && workspaces.commitRestart()
+                } catch { showLocalError(error) }
+                if !committed { await workspaces.cancelRestart() }
+                else { quitting = true }
+                sender.reply(toApplicationShouldTerminate: committed)
+            }
+            return .terminateLater
+        }
+        explicitQuit = false
         do { try preserveComposerDraft() }
         catch { showLocalError(error); return .terminateCancel }
         if exitingForSoftwareRemoval { return .terminateNow }
+        guard !maintenanceBusy else { return .terminateCancel }
         let installations = registry.services.compactMap(\.managedLocal)
         guard !installations.isEmpty else { return .terminateNow }
-        guard !quitting, !localOperation else { return .terminateCancel }
+        guard !quitting, !localOperation, !maintenanceBusy else { return .terminateCancel }
         quitting = true
         Task {
             var allowTermination = false
@@ -1469,9 +1598,15 @@ enum Keychain {
                 }, localServiceAction: { [weak self] command in self?.performLocalService(command) },
                 reconnect: { [weak self] in self?.wake() },
                 removeSoftware: { [weak self] in self?.removeSharedSoftware() },
-                checkDesktopUpdate: { [weak self] in self?.updater.check() },
+                checkDesktopUpdate: { [weak self] in self?.performMaintenance(check: true) },
                 desktopUpdateState: { [weak self] in (self?.updater.canCheck ?? false, self?.updater.automaticallyChecks) },
                 automaticDesktopUpdates: { [weak self] enabled in self?.updater.setAutomaticallyChecks(enabled) },
+                updateAmplifier: { [weak self] in self?.performMaintenance(check: false) },
+                maintenanceState: { [weak self] in
+                    guard let self else { return ("Updates unavailable", false) }
+                    return (self.maintenanceMessage + "\n" + self.updater.summary,
+                        !self.maintenanceBusy && !self.localOperation && !self.workspaces.restarting && !self.quitting && self.updater.canCheck)
+                },
                 connect: { [weak self] address, token, name in
                     guard let self, self.registryReady, self.storageReady else { throw CompanionError.uncertain }
                     let endpoint = try Endpoint(address)

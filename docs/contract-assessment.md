@@ -1,5 +1,25 @@
 # Mac contract assessment and work derived from gaps
 
+## Integrated maintenance and app-only restart candidate
+
+The existing Settings owner now presents one local Check/Update route. It uses
+the installed service's public command and leaves desktop replacement with
+Sparkle. Current service results can retire unanswered transport state; an old
+request cannot permanently block a new explicit update when the owner reports
+idle eligibility. No automatic replay or failure dismissal is added.
+
+Sparkle restart preserves opaque view IDs and window/registration metadata in
+existing Preferences; the selected web client keeps draft and reading-state
+ownership. App-only replacement does not invoke Quit-and-Stop. Unsaved current
+editors, native connection forms and active local submissions still defer exit.
+Remote workspaces retain their host's maintenance controls. This implements the
+existing MP5/MR4 continuity promises and common integrated-experience direction.
+
+Focused source cases cover exact flat CLI replies, lost replies/current-state
+recovery, original Sparkle continuation, view identity and cancellation. Portable
+adapter checks passed. Native compilation, actual two-process restoration with
+populated drafts, signed delivery and installed adoption remain pending.
+
 ## Current private qualification (0.1.24 preparation)
 
 The native source through `d2053686` passed 400 native tests and the ordinary

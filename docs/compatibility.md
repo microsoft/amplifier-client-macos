@@ -1,5 +1,40 @@
 # Contract and host compatibility record
 
+## One local Update and app-only restart source candidate (2026-12-11)
+
+The native presentation pairs with web revision
+`18466d34d9b31cb1737ad343171f13c857c8c481` (reviewed `7d322f2`). Version 3
+adds the native-owned `localMaintenance` boolean. Only the exact managed local
+registration suppresses the web page's duplicate primary maintenance controls;
+remote computers retain their own controls. Version 1/2 parsing is unchanged.
+
+One local Update uses the installed launcher's existing `service status --json`
+and `update --json --request-id` interfaces from Unified
+`62552af0ca16a5b511c0999f60414845fa6f43f2`. It submits the service request once
+and leaves Sparkle responsible for the desktop package. A stopped service stays
+stopped; a component refusal does not prevent desktop replacement. Status reads
+reconcile the saved request without replaying it, using current owner results.
+The public command result is flat, as printed by `cli._maintenance`; the internal
+status reader's nested command record is not another supported schema. A click
+with an unanswered request observes only. Confirmed admission or refusal retires
+that transport record; current success or the owner's explicit idle eligibility
+also retires it after a check clears the old intent. The observing click sends
+nothing; a later explicit Update can make a new request. Unavailable, working or
+ineligible state grants no new request. There is no failure-dismissal workflow.
+
+Sparkle relaunch uses the selected client's fixed `amplifierViewLifecycle`
+interface. Native Preferences retain opaque view IDs, exact registration/profile
+bindings and window frames; the web client owns drafts and reading state. A
+changed registration is never retargeted. Current unsaved editors, connection
+forms and local submissions can keep the app open; service-side work and past
+failures cannot. Normal Quit keeps its existing Quit-and-Stop meaning. App-only
+restart does not stop, start or repair the service.
+
+The source adds existing-fixture WebKit, installed-command and Settings checks.
+Native compilation, the actual paired two-process restart with service unchanged,
+signed delivery and installed adoption remain separate pending results. Saved
+window frames do not claim restoration of full-screen or minimized OS state.
+
 ## Complete-installation transition candidate (0.1.24)
 
 Existing paired installations receive an informational Sparkle offer linking to

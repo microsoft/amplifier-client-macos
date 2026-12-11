@@ -19,6 +19,15 @@ import ClientCore
     private var services: [RegisteredService] = []
     private var removingSoftware = false
     private var clearingProfiles = false
+    private var restartRequest: String?
+    private var restartPages: [WorkspacePage] = []
+    private var restartWindows: [WorkspaceWindow] = []
+    private var restartDefaults: UserDefaults?
+    private var restartCommitted = false
+    private var cancellingRestart = false
+    public var restarting: Bool { restartRequest != nil || cancellingRestart }
+    /// Availability is supplied by the native owner, never a page or URL.
+    public var localMaintenance: ((RegisteredService) -> Bool)?
     let fetchProfileIdentifiers: @MainActor () async -> [UUID]
     private let removeProfile: @MainActor (UUID) async throws -> Void
     static let maximumProfilesForRemoval = 1024
@@ -38,7 +47,7 @@ import ClientCore
     public var makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)?
     // A native-only workspace has no synthetic destination or browser store.
     // Its exact NSWindow is adopted when the person chooses a real computer.
-    private var emptyWindow: NSWindowController?
+    private var emptyWindow: SettingsWindowController?
     private var emptySettings: WorkspaceLocalSettings?
     public var settingsWindow: NSWindow? { front?.window ?? emptyWindow?.window }
     public convenience init() {
@@ -63,7 +72,7 @@ import ClientCore
         self.services = services; windows.forEach { $0.update(services) }
     }
     public func open(_ service: RegisteredService, chat: String? = nil, newWindow: Bool = false) {
-        guard !removingSoftware else { return }
+        guard !removingSoftware, !restarting else { return }
         guard let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
         let url = chat.map { destination.chat($0) } ?? destination.url
         if !newWindow {
@@ -91,7 +100,7 @@ import ClientCore
     /// Enter Settings through the current document's ordinary launch consumer.
     /// Offline entry uses native controls in that same window, without a page load.
     public func openSettings(_ service: RegisteredService? = nil, section: WorkspaceSettingsSection? = nil, hostAvailable: Bool = true) {
-        guard !removingSoftware else { return }
+        guard !removingSoftware, !restarting else { return }
         let focused = front.flatMap { current in services.first { current.destination.matches($0) } }
         let selected = service ?? focused
         if hostAvailable, let selected, let destination = try? WorkspaceDestination(service: selected), services.contains(selected) {
@@ -115,7 +124,7 @@ import ClientCore
                 styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = "Amplifier — Settings"; window.minSize = NSSize(width: 620, height: 440)
             window.center(); window.isReleasedWhenClosed = false
-            emptyWindow = NSWindowController(window: window)
+            emptyWindow = SettingsWindowController(window: window)
             let settings = makeLocalSettings(window); emptySettings = settings
             let scroll = NSScrollView(frame: window.contentView!.bounds)
             scroll.hasVerticalScroller = true; scroll.autoresizingMask = [.width, .height]
@@ -136,7 +145,7 @@ import ClientCore
     /// Keep existing pages/drafts in place. Reuse only the exact Reset page;
     /// otherwise open a separate window in this registration's normal profile.
     public func openReset(_ service: RegisteredService) {
-        guard !removingSoftware else { return }
+        guard !removingSoftware, !restarting else { return }
         guard let url = try? WorkspaceDestination.resetURL(for: service),
               let destination = try? WorkspaceDestination(service: service) else { manageConnections?(); return }
         if let existing = windows.last(where: { $0.purpose == .reset && $0.contains(destination, url: url) }) {
@@ -151,12 +160,12 @@ import ClientCore
     }
     public func openBrowser() { front?.openBrowser(nil) }
     public func showComputers() {
-        guard !removingSoftware else { return }
+        guard !removingSoftware, !restarting else { return }
         guard let front else { manageConnections?(); return }
         front.showComputers(anchor: WorkspaceChromeRect(x: 12, y: 0, width: 1, height: 1))
     }
     public func newWindow() {
-        guard !removingSoftware else { return }
+        guard !removingSoftware, !restarting else { return }
         guard let front, let service = services.first(where: { front.destination.matches($0) }) else {
             manageConnections?(); return
         }
@@ -166,7 +175,7 @@ import ClientCore
     /// false open restores this same owner and its pages, not a new empty owner.
     /// No host lifecycle or profile deletion is part of this handoff.
     public func openSoftwareRemover(using open: () -> Bool) throws -> Bool {
-        guard !removingSoftware, !clearingProfiles else { throw RemovalError.removalInProgress }
+        guard !removingSoftware, !clearingProfiles, !restarting else { throw RemovalError.removalInProgress }
         guard !windows.contains(where: \.hasActiveDownloads) else { throw RemovalError.downloadsInProgress }
         removingSoftware = true
         let accepted = open()
@@ -212,11 +221,103 @@ import ClientCore
         try Task.checkCancellation()
         guard remaining.isEmpty else { throw RemovalError.profilesRemain }
     }
-    private func make(_ destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil, reuseEmpty: Bool = false) -> WorkspaceWindow {
+    /// A single finite preparation. Browser content stays in its existing owner.
+    public func prepareRestart(defaults: UserDefaults) async -> Bool {
+        guard !restarting, !removingSoftware, !clearingProfiles,
+              !windows.contains(where: \.hasActiveDownloads) else { return false }
+        let request = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        restartRequest = request; restartDefaults = defaults; restartCommitted = false
+        restartWindows = windows; restartPages = windows.flatMap(\.retainedPages)
+        for window in restartWindows { window.freezeForRestart(true) }
+        emptyWindow?.freeze(true)
+        for page in restartPages {
+            page.cancelChatLaunch()
+            guard restartCurrent(request), await page.restart.prepare(request, page: page) else {
+                await cancelRestart(); return false
+            }
+        }
+        guard restartCurrent(request), restartPages.allSatisfy({ $0.restart.isReady(request) }) else {
+            await cancelRestart(); return false
+        }
+        var states = restartWindows.map { $0.restartState() }
+        if let window = emptyWindow?.window {
+            let frame = window.frame
+            states.append(WorkspaceWindowState(views: [], activeViewID: nil,
+                x: frame.minX, y: frame.minY, width: frame.width, height: frame.height, settings: "computers"))
+        }
+        let state = WorkspaceRestartState(requestID: request, windows: states)
+        do {
+            guard state.matches(services) else { throw CompanionError.changedService }
+            defaults.set(try JSONEncoder().encode(state), forKey: WorkspaceRestartState.defaultsKey)
+            guard defaults.synchronize() else { throw CompanionError.uncertain }
+            if readyToExit { return true }
+            await cancelRestart(); return false
+        } catch { await cancelRestart(); return false }
+    }
+    private func restartCurrent(_ request: String) -> Bool {
+        !cancellingRestart && restartRequest == request && windows.map(ObjectIdentifier.init) == restartWindows.map(ObjectIdentifier.init)
+            && !windows.contains(where: \.hasActiveDownloads)
+            && windows.flatMap(\.retainedPages).map(ObjectIdentifier.init) == restartPages.map(ObjectIdentifier.init)
+            && restartPages.allSatisfy { page in !page.retired && services.contains { page.destination.matches($0) } }
+    }
+    public var readyToExit: Bool {
+        guard let request = restartRequest, restartCurrent(request),
+              restartPages.allSatisfy({ $0.restart.isReady(request) }),
+              let data = restartDefaults?.data(forKey: WorkspaceRestartState.defaultsKey),
+              let state = try? JSONDecoder().decode(WorkspaceRestartState.self, from: data) else { return false }
+        return state.requestID == request && state.matches(services)
+    }
+    public func commitRestart() -> Bool {
+        guard readyToExit else { return false }
+        restartCommitted = true; return true
+    }
+    public func cancelRestart() async {
+        guard !restartCommitted, !cancellingRestart, let request = restartRequest else { return }
+        // Invalidate admission before awaiting any renderer cancellation.
+        cancellingRestart = true
+        let pages = restartPages, captured = restartWindows
+        restartPages = []; restartWindows = []
+        for page in pages { await page.restart.cancel(page: page) }
+        if let defaults = restartDefaults,
+           let data = defaults.data(forKey: WorkspaceRestartState.defaultsKey),
+           let state = try? JSONDecoder().decode(WorkspaceRestartState.self, from: data), state.requestID == request {
+            defaults.removeObject(forKey: WorkspaceRestartState.defaultsKey)
+        }
+        restartDefaults = nil
+        for window in captured { window.freezeForRestart(false) }
+        emptyWindow?.freeze(false)
+        restartRequest = nil; cancellingRestart = false
+    }
+    /// App-only reopen never starts a host. Invalid registrations are omitted,
+    /// and no retained view is retargeted to the currently preferred computer.
+    public func restoreRestart(defaults: UserDefaults) throws -> Bool {
+        guard let data = defaults.data(forKey: WorkspaceRestartState.defaultsKey) else { return false }
+        defaults.removeObject(forKey: WorkspaceRestartState.defaultsKey)
+        guard defaults.synchronize() else { throw CompanionError.uncertain }
+        guard let state = try? JSONDecoder().decode(WorkspaceRestartState.self, from: data), state.valid else {
+            openSettings(hostAvailable: false); return true
+        }
+        let retained = state.retained(in: services)
+        // Restore the native-only window first so it cannot reuse a host window.
+        for saved in retained.sorted(by: { $0.views.isEmpty && !$1.views.isEmpty }) {
+            guard let first = saved.views.first, let destination = first.destination(in: services) else {
+                openSettings(section: saved.settings.flatMap(WorkspaceSettingsSection.init(rawValue:)), hostAvailable: false)
+                continue
+            }
+            let controller = make(destination, viewID: first.id)
+            controller.restoreRestart(saved, services: services)
+            controller.show()
+        }
+        if !state.windows.isEmpty && retained.isEmpty { openSettings(hostAvailable: false) }
+        return true
+    }
+    private func make(_ destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil, reuseEmpty: Bool = false, viewID: String? = nil) -> WorkspaceWindow {
         let reusable = reuseEmpty ? emptyWindow?.window : nil
         if reuseEmpty { emptyWindow?.window = nil; emptyWindow = nil; emptySettings = nil }
         let controller = WorkspaceWindow(destination: destination, configuration: configuration,
-                                         window: reusable, makeLocalSettings: makeLocalSettings)
+                                         window: reusable, makeLocalSettings: makeLocalSettings, viewID: viewID)
+        controller.localMaintenance = { [weak self] service in self?.localMaintenance?(service) == true }
+        controller.canClose = { [weak self] in self?.restarting != true || self?.restartCommitted == true }
         controller.onClose = { [weak self, weak controller] in
             guard let controller, !controller.hasActiveDownloads else { return }
             self?.windows.removeAll { $0 === controller }
@@ -227,7 +328,7 @@ import ClientCore
         }
         controller.onManage = { [weak self] in self?.manageConnections?() }
         controller.onPopup = { [weak self] target, configuration, url in
-            guard let self, !self.removingSoftware, self.services.contains(where: { target.matches($0) }), target.contains(url) else { return nil }
+            guard let self, !self.removingSoftware, !self.restarting, self.services.contains(where: { target.matches($0) }), target.contains(url) else { return nil }
             let next = self.make(target, configuration: configuration); next.show(); return next.webView
         }
         windows.append(controller); controller.update(services); return controller
@@ -268,6 +369,57 @@ import ClientCore
     var onDownloadsChanged: (() -> Void)?
     var onManage: (() -> Void)?
     var onPopup: ((WorkspaceDestination, WKWebViewConfiguration, URL) -> WKWebView?)?
+    var localMaintenance: ((RegisteredService) -> Bool)?
+    var canClose: (() -> Bool)?
+    private var restartShield: RestartInputShield?
+    private weak var previousResponder: NSResponder?
+    var retainedPages: [WorkspacePage] { pages.values.sorted { $0.restart.id < $1.restart.id } }
+    var hasLocalMaintenance: Bool {
+        guard let service = registrations.first(where: { destination.matches($0) }) else { return false }
+        return localMaintenance?(service) == true
+    }
+    func freezeForRestart(_ frozen: Bool) {
+        if frozen, let window, let content = window.contentView, restartShield == nil {
+            previousResponder = window.firstResponder
+            let shield = RestartInputShield(frame: content.bounds); shield.autoresizingMask = [.width, .height]
+            content.addSubview(shield, positioned: .above, relativeTo: nil)
+            restartShield = shield; window.makeFirstResponder(shield)
+        } else if !frozen {
+            restartShield?.removeFromSuperview(); restartShield = nil
+            if let previousResponder { window?.makeFirstResponder(previousResponder) }
+            previousResponder = nil
+        }
+    }
+    func restartState() -> WorkspaceWindowState {
+        let frame = window?.frame ?? NSRect(x: 0, y: 0, width: 1160, height: 800)
+        return WorkspaceWindowState(views: retainedPages.map { WorkspaceViewState(id: $0.restart.id, destination: $0.destination) },
+            activeViewID: active.restart.id, x: frame.minX, y: frame.minY, width: frame.width, height: frame.height,
+            reset: purpose == .reset, settings: nativeSettingsVisible ? localSection?.rawValue : nil)
+    }
+    func restoreRestart(_ state: WorkspaceWindowState, services: [RegisteredService]) {
+        purpose = state.reset ? .reset : .work
+        for saved in state.views where !pages.values.contains(where: { $0.restart.id == saved.id }) {
+            guard let destination = saved.destination(in: services) else { continue }
+            let page = WorkspacePage(destination: destination, settingsSupported: makeLocalSettings != nil, viewID: saved.id)
+            page.owner = self; pages[destination.profileKey] = page
+        }
+        let old = active
+        if let current = pages.values.first(where: { $0.restart.id == state.activeViewID }) { active = current }
+        if old !== active { NSLayoutConstraint.deactivate(webConstraints); webTop?.isActive = false; old.webView.removeFromSuperview(); attachPage() }
+        for page in retainedPages {
+            var url = page.destination.url
+            if state.reset { var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!; parts.query = "settings=reset"; url = parts.url! }
+            page.webView.load(URLRequest(url: url))
+        }
+        if let section = state.settings.flatMap(WorkspaceSettingsSection.init(rawValue:)) { showNativeSettings(section) }
+        else if state.activeViewID == nil { showNativeSettings(.computers) }
+        if let screen = window?.screen ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            let width = min(state.width, visible.width), height = min(state.height, visible.height)
+            window?.setFrame(NSRect(x: min(max(state.x, visible.minX), visible.maxX - width),
+                y: min(max(state.y, visible.minY), visible.maxY - height), width: width, height: height), display: true)
+        }
+    }
 
     static func profileIdentifier(_ destination: WorkspaceDestination) -> UUID {
         var bytes = Array(SHA256.hash(data: Data(destination.profileKey.utf8)).prefix(16))
@@ -276,9 +428,9 @@ import ClientCore
                            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
     init(destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil,
-         window suppliedWindow: NSWindow? = nil, makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)? = nil) {
+         window suppliedWindow: NSWindow? = nil, makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)? = nil, viewID: String? = nil) {
         self.makeLocalSettings = makeLocalSettings
-        active = WorkspacePage(destination: destination, configuration: configuration, settingsSupported: makeLocalSettings != nil)
+        active = WorkspacePage(destination: destination, configuration: configuration, settingsSupported: makeLocalSettings != nil, viewID: viewID)
         let window = suppliedWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 800),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: window); active.owner = self; pages[destination.profileKey] = active
@@ -446,7 +598,7 @@ import ClientCore
         if previousTitle != displayTitle { active.chrome.updateGeometry(force: true) }
     }
     func select(_ service: RegisteredService) {
-        guard registrations.contains(service), let target = try? WorkspaceDestination(service: service) else { return }
+        guard restartShield == nil, registrations.contains(service), let target = try? WorkspaceDestination(service: service) else { return }
         if target.profileKey == destination.profileKey {
             if nativeSettingsVisible { clearSettingsPresentation(); active.chrome.activate() }
             refresh(); return
@@ -589,12 +741,41 @@ import ClientCore
     func windowWillClose(_ notification: Notification) {
         closed = true; clearSettingsPresentation(); active.cancelChatLaunch(); active.chrome.deactivate(); onClose?()
     }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { canClose?() ?? true }
+}
+
+@MainActor private final class RestartInputShield: NSView {
+    override var acceptsFirstResponder: Bool { true }
+    override func mouseDown(with event: NSEvent) {}
+    override func keyDown(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
+}
+
+@MainActor private final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+    private var shield: RestartInputShield?
+    private weak var responder: NSResponder?
+    override init(window: NSWindow?) { super.init(window: window); window?.delegate = self }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { shield == nil }
+    func freeze(_ frozen: Bool) {
+        if frozen, shield == nil, let window, let content = window.contentView {
+            responder = window.firstResponder
+            let view = RestartInputShield(frame: content.bounds); view.autoresizingMask = [.width, .height]
+            content.addSubview(view, positioned: .above, relativeTo: nil); shield = view
+            window.makeFirstResponder(view)
+        } else if !frozen {
+            shield?.removeFromSuperview(); shield = nil
+            if let responder { window?.makeFirstResponder(responder) }
+            responder = nil
+        }
+    }
 }
 
 @MainActor final class WorkspacePage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let destination: WorkspaceDestination
     let webView: WKWebView
     let chrome: WorkspaceChrome
+    let restart: WorkspaceViewRestart
     weak var owner: WorkspaceWindow?
     private(set) var retired = false
     private(set) var status = ""
@@ -624,13 +805,15 @@ import ClientCore
         webView.removeFromSuperview()
         replacedDownloadFailures.removeAll(); downloadFailure = nil
     }
-    init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil, settingsSupported: Bool = false) {
+    init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil, settingsSupported: Bool = false, viewID: String? = nil) {
         self.destination = destination
+        restart = viewID.map(WorkspaceViewRestart.init(id:)) ?? WorkspaceViewRestart()
         chrome = WorkspaceChrome(origin: destination.url, settingsSupported: settingsSupported)
         let configuration = supplied ?? WKWebViewConfiguration()
         if supplied == nil { configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: WorkspaceWindow.profileIdentifier(destination)) }
         chrome.install(in: configuration)
         configuration.userContentController.addUserScript(WorkspaceLaunch.script(origin: destination.url))
+        restart.install(in: configuration, destination: destination)
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init(); chrome.page = self; webView.navigationDelegate = self; webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -638,7 +821,7 @@ import ClientCore
     }
     func validate(_ service: RegisteredService?) {
         guard !retired, !destination.matches(service) else { return }
-        cancelChatLaunch()
+        cancelChatLaunch(); restart.invalidate()
         chrome.invalidate(); retired = true; webView.stopLoading()
         message("This connection changed. Open Computers in Settings to reconnect. Your other pages are unchanged.")
     }
@@ -730,6 +913,7 @@ import ClientCore
         expectDownload(); decisionHandler(.download)
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        restart.invalidate()
         // A first load may have received a newer native link while starting.
         // A replacement document cancels old offers rather than replaying them.
         let waitingForSignIn = chatLaunch?.offered == false && committedURL?.path == "/login"

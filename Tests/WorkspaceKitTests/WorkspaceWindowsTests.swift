@@ -24,7 +24,7 @@ import ClientCore
         XCTAssertNotEqual(WorkspaceWindow.profileIdentifier(target), WorkspaceWindow.profileIdentifier(replacement))
         XCTAssertNotEqual(first.webView, second.webView)
         let scripts = first.webView.configuration.userContentController.userScripts
-        XCTAssertEqual(scripts.count, 3)
+        XCTAssertEqual(scripts.filter { $0.source.contains("'amplifierView'") }.count, 1)
         XCTAssertTrue(scripts.allSatisfy(\.isForMainFrameOnly))
         XCTAssertFalse(first.chromeIntegrated)
         XCTAssertFalse(first.window!.styleMask.contains(.fullSizeContentView))

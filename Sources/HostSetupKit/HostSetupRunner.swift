@@ -130,6 +130,25 @@ public enum HostSetupRunner {
             return after
         }
     }
+    public static func maintenance(installation: ManagedLocalInstallation, check: Bool = false,
+                                   request: InstalledMaintenanceRequest? = nil) throws -> Data {
+        let root = URL(fileURLWithPath: installation.root, isDirectory: true)
+        let observed = try observeInstalled(at: root)
+        guard observed.installation == installation, observed.registered,
+              request == nil || request?.installation == installation else { throw CompanionError.changedService }
+        return try installedCall(root: root) { stage in
+            let launcher = try installedLauncher(root)
+            guard launcher == observed.launcher else { throw CompanionError.changedService }
+            let arguments: [String]
+            if let request { arguments = ["update", "--json", "--request-id", request.id] }
+            else if check { arguments = ["update", "--check", "--json"] }
+            else { arguments = ["service", "status", "--json"] }
+            let (_, data) = try run(launcher, arguments, directory: stage, timeout: 45)
+            // The installed owner carries refusal/unknown facts in JSON. No
+            // second command follows an uncertain or rejected submission.
+            return data
+        }
+    }
     /// A closed continuation through the exact installed owner. Native code
     /// carries no control token and never calls Reach or asks for OS grants.
     public static func computerSetup(_ handoff: InstalledAppHandoff,

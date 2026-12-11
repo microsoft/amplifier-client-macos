@@ -38,6 +38,9 @@ final class InstalledHostLifecycleTests: XCTestCase {
           --consumer-setup-observe) /bin/cat state.json ;;
           'service start --json') /bin/cp running.json state.json; /bin/echo start >> calls ;;
           'service stop --json') /bin/cp stopped.json state.json; /bin/echo stop >> calls ;;
+          'service status --json') /bin/cat state.json ;;
+          'update --check --json') /bin/echo check >> maintenance-calls; /bin/cat check.json ;;
+          'update --json --request-id '*) /bin/echo "$4" >> maintenance-calls; /bin/cat command.json ;;
           *) exit 4 ;;
         esac
         """
@@ -61,6 +64,21 @@ final class InstalledHostLifecycleTests: XCTestCase {
         XCTAssertEqual(try HostSetupRunner.observeInstalled(at: directory).installation, initial.installation)
         XCTAssertTrue(try HostSetupRunner.service(.start, installation: initial.installation).ready)
         XCTAssertTrue(try HostSetupRunner.service(.start, installation: initial.installation).ready)
+        let observed = try InstalledMaintenance(data: HostSetupRunner.maintenance(installation: initial.installation))
+        XCTAssertTrue(observed.ready)
+        let update = InstalledMaintenanceRequest(installation: initial.installation)
+        let command: [String: Any] = ["ok": true, "id": update.id, "action": "updates.install",
+            "status": "accepted", "accepted": true, "completed": false]
+        try JSONSerialization.data(withJSONObject: command).write(to: root.appendingPathComponent("command.json"))
+        var check = command; check["action"] = "updates.check"
+        try JSONSerialization.data(withJSONObject: check).write(to: root.appendingPathComponent("check.json"))
+        let checked = try HostSetupRunner.maintenance(installation: initial.installation, check: true)
+        XCTAssertEqual(try InstalledMaintenanceRequest.result(checked, action: "updates.check"), "accepted")
+        let receipt = try HostSetupRunner.maintenance(installation: initial.installation, request: update)
+        XCTAssertEqual(try update.readResult(receipt), "accepted")
+        // Observing the original request does not submit another effect.
+        _ = try HostSetupRunner.maintenance(installation: initial.installation)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("maintenance-calls"), encoding: .utf8), "check\n" + update.id + "\n")
         XCTAssertTrue(try HostSetupRunner.service(.stop, installation: initial.installation).stopped)
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "start\nstop\n")
         let changed = try ManagedLocalInstallation(root: root.path, home: "/different/home", origin: initial.installation.origin)
