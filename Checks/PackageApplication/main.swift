@@ -1,7 +1,9 @@
 import AppKit
 import Darwin
 import WebKit
+import CryptoKit
 import ClientCore
+import HostProcess
 @testable import WorkspaceKit
 
 private enum ProgressCheckFailure: Error { case expected, stalled }
@@ -374,9 +376,224 @@ private final class InvocationCount: @unchecked Sendable {
     }
 }
 
+// Run these two roles consecutively against the same installed-package
+// message_interactions_ui_server fixture. This is deliberately check-only:
+// it uses the real page and restart owners, but does not pretend to exercise
+// AppController or Sparkle. The fixture supplies its synthetic session cookie.
+@MainActor private enum WorkspaceRestartCheck {
+    static let mode = "--workspace-restart-check"
+    struct Request: Decodable {
+        let service: RegisteredService
+        let cookie: String
+        let hostPID: Int32
+        let appVersion, appRevision, clientBuild, nonce: String
+    }
+    struct Host: Codable, Equatable {
+        let pid: Int32
+        let birthSeconds, birthMicroseconds: Int64
+        let instance, revision, version, clientBuild, history: String
+    }
+    struct View: Codable {
+        let id, client, session, draft, anchor: String
+        let offset: Double
+    }
+    struct Seed: Codable {
+        let requestDigest: String
+        let pid: Int32
+        let host: Host
+        let profile: UUID
+        let views: [View]
+    }
+    struct Failure: Error { let stage: String }
+    static func require(_ condition: Bool, _ stage: String) throws {
+        if !condition { throw Failure(stage: stage) }
+    }
+    static func digest(_ value: Data) -> String {
+        SHA256.hash(data: value).map { String(format: "%02x", $0) }.joined()
+    }
+    static func enter(_ arguments: [String]) -> Never {
+        guard arguments.count == 4, ["seed", "restore"].contains(arguments[2]) else {
+            fputs("Use --workspace-restart-check seed|restore private-request.json\n", stderr); exit(2)
+        }
+        // A stalled renderer or fixture is a failed original, never a retry.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 180) {
+            fputs("WORKSPACE_RESTART_CHECK_FAILED stage=deadline\n", stderr); _exit(124)
+        }
+        _ = PackageApplication.shared
+        Task { @MainActor in
+            do {
+                try await run(role: arguments[2], requestURL: URL(fileURLWithPath: arguments[3]))
+                print("WORKSPACE_RESTART_CHECK_PASS role=\(arguments[2])"); exit(0)
+            } catch {
+                // Synthetic text and the session cookie stay out of CI output.
+                print("WORKSPACE_RESTART_CHECK_FAILED stage=\((error as? Failure)?.stage ?? "native-or-fixture")")
+                exit(1)
+            }
+        }
+        NSApplication.shared.run()
+        exit(1)
+    }
+    static func json(_ request: Request, path: String) async throws -> [String: Any] {
+        let origin = try WorkspaceDestination(service: request.service).url
+        var query = URLRequest(url: origin.appendingPathComponent(path))
+        query.timeoutInterval = 10
+        query.setValue("Bearer fixture-browser-control-token", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: query)
+        try require((response as? HTTPURLResponse)?.statusCode == 200 && response.url == query.url, "fixture-response")
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure(stage: "fixture-json") }
+        return result
+    }
+    static func host(_ request: Request) async throws -> Host {
+        // Read the existing process birth identity; never start/stop the host.
+        var process = amplifier_software_use()
+        var path = [CChar](repeating: 0, count: 4096)
+        let status = amplifier_process_identity(request.hostPID, &path, 4096, &process)
+        try require(status == 0 && process.pid == request.hostPID && process.uid == getuid(), "host-process")
+        let health = try await json(request, path: "api/health")
+        let build = try await json(request, path: "build.json")
+        let source = try await json(request, path: "fixture/message-source")
+        try require(health["ok"] as? Bool == true && health["version"] as? String == request.appVersion
+                    && health["revision"] as? String == request.appRevision && build["id"] as? String == request.clientBuild,
+                    "paired-package-identity")
+        guard let instance = health["instanceId"] as? String, !instance.isEmpty,
+              let sessions = source["sessions"] as? [[String: Any]], !sessions.isEmpty,
+              let sends = source["sends"] as? [Any], sends.isEmpty,
+              let edits = source["edits"] as? [Any], edits.isEmpty else { throw Failure(stage: "fixture-effects") }
+        return Host(pid: request.hostPID, birthSeconds: Int64(process.start_seconds),
+                    birthMicroseconds: Int64(process.start_microseconds), instance: instance,
+                    revision: request.appRevision, version: request.appVersion, clientBuild: request.clientBuild,
+                    history: digest(try JSONSerialization.data(withJSONObject: sessions, options: .sortedKeys)))
+    }
+    static func script(_ page: WKWebView, _ source: String, _ arguments: [String: Any] = [:]) async throws -> Any? {
+        try await page.callAsyncJavaScript(source, arguments: arguments, in: nil, in: .page)
+    }
+    static func until(_ stage: String, _ ready: () async throws -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ContinuousClock.now < deadline {
+            if try await ready() { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw Failure(stage: stage)
+    }
+    static func controllers(_ service: RegisteredService) -> [WorkspaceWindow] {
+        NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+            .filter { !$0.closed && $0.destination.matches(service) }
+    }
+    static let observe = """
+        const state = window.amplifier?.getState(), pane = document.querySelector('.a-messages');
+        const input = document.querySelector('[role="textbox"][aria-label="Message Amplifier"]');
+        if (!state?.client?.historyScope || !pane || !input || !window.amplifierViewLifecycle) return null;
+        const top = pane.getBoundingClientRect().top;
+        const row = [...pane.querySelectorAll('[data-message-id]')].find(n => !n.closest('[hidden]') && n.getBoundingClientRect().bottom > top);
+        if (!row || pane.scrollHeight <= pane.clientHeight + 100) return null;
+        return {id:window.amplifierView.id, client:state.client.id, session:state.selectedSessionId,
+            draft:input.textContent, anchor:row.dataset.messageId, offset:row.getBoundingClientRect().top-top};
+        """
+    static func view(_ page: WKWebView) async throws -> View? {
+        guard let value = try await script(page, observe), !(value is NSNull) else { return nil }
+        return try JSONDecoder().decode(View.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+    static func run(role: String, requestURL: URL) async throws {
+        let input = try Data(contentsOf: requestURL)
+        let request = try JSONDecoder().decode(Request.self, from: input)
+        let destination = try WorkspaceDestination(service: request.service)
+        try require(destination.url.scheme == "http" && destination.url.host == "127.0.0.1"
+                    && destination.url.port != nil && !request.cookie.isEmpty
+                    && ViewRestartReceipt.identifier(request.nonce), "synthetic-request")
+        let suite = "Amplifier-workspace-restart-check." + request.nonce
+        guard let defaults = UserDefaults(suiteName: suite) else { throw Failure(stage: "defaults") }
+        let receiptURL = requestURL.deletingLastPathComponent().appendingPathComponent("workspace-restart-seed.json")
+        let profile = WorkspaceWindow.profileIdentifier(destination)
+        let manager = WorkspaceWindows(); manager.update([request.service])
+        let original = try await host(request)
+        if role == "seed" {
+            let existingProfiles = await manager.fetchProfileIdentifiers()
+            try require(defaults.persistentDomain(forName: suite) == nil
+                        && !FileManager.default.fileExists(atPath: receiptURL.path)
+                        && !existingProfiles.contains(profile), "fresh-synthetic-state")
+            // Only fixture authentication is seeded. Drafts, selection and
+            // reading state go through the actual client's public UI owners.
+            guard let cookie = HTTPCookie(properties: [.domain: "127.0.0.1", .path: "/",
+                .name: "amplifier_unified_session", .value: request.cookie, .expires: Date(timeIntervalSinceNow: 3600)])
+            else { throw Failure(stage: "fixture-cookie") }
+            await WKWebsiteDataStore(forIdentifier: profile).httpCookieStore.setCookie(cookie)
+            let source = try await json(request, path: "fixture/message-source")
+            guard let sessions = source["sessions"] as? [[String: Any]],
+                  let session = sessions.first(where: { (($0["messages"] as? [Any])?.count ?? 0) > 20 }),
+                  let sessionID = session["id"] as? String else { throw Failure(stage: "seeded-history") }
+            var views: [View] = []
+            for index in 0..<2 {
+                manager.open(request.service, chat: sessionID, newWindow: true)
+                guard let controller = controllers(request.service).first(where: { candidate in
+                    !views.contains { $0.id == candidate.restartState().activeViewID }
+                }) else { throw Failure(stage: "new-window") }
+                let page = controller.webView
+                try await until("client-ready") { try await view(page)?.session == sessionID }
+                let draft = "Unsent native restart check \(index)"
+                _ = try await script(page, """
+                    const input = document.querySelector('[role="textbox"][aria-label="Message Amplifier"]');
+                    input.focus();
+                    if (!input.isContentEditable || !document.execCommand('insertText', false, draft)) throw Error('Fixture editor is not editable');
+                    const pane = document.querySelector('.a-messages');
+                    pane.dispatchEvent(new WheelEvent('wheel', {bubbles:true, deltaY:-400}));
+                    pane.scrollTop = (pane.scrollHeight-pane.clientHeight) * fraction;
+                    pane.dispatchEvent(new Event('scroll'));
+                    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                    return true;
+                    """, ["draft": draft, "fraction": index == 0 ? 0.3 : 0.6])
+                try await until("draft-and-reading") {
+                    guard let observed = try await view(page) else { return false }
+                    return observed.draft == draft && observed.session == sessionID
+                }
+                guard let observed = try await view(page) else { throw Failure(stage: "view-observation") }
+                views.append(observed)
+            }
+            try require(Set(views.map(\.id)).count == 2 && Set(views.map(\.client)).count == 2, "distinct-view-identities")
+            let prepared = await manager.prepareRestart(defaults: defaults)
+            try require(prepared, "production-prepare")
+            try require(manager.readyToExit && manager.commitRestart(), "production-commit")
+            try require(try await host(request) == original, "host-unchanged-after-prepare")
+            let seed = Seed(requestDigest: digest(input), pid: getpid(), host: original, profile: profile, views: views)
+            try JSONEncoder().encode(seed).write(to: receiptURL, options: .withoutOverwriting)
+            // exit(0) ends this native process. No close/stop/restart command
+            // reaches the host, and no browser lifecycle replacement is used.
+        } else {
+            let seed = try JSONDecoder().decode(Seed.self, from: Data(contentsOf: receiptURL))
+            try require(seed.requestDigest == digest(input) && seed.pid != getpid() && seed.host == original
+                        && seed.profile == profile && seed.views.count == 2, "original-seed-and-host")
+            try require(kill(seed.pid, 0) == -1 && errno == ESRCH, "seed-process-exited")
+            try require(try manager.restoreRestart(defaults: defaults), "production-restore")
+            let windows = controllers(request.service)
+            try require(windows.count == 2 && defaults.data(forKey: WorkspaceRestartState.defaultsKey) == nil, "restored-windows")
+            for expected in seed.views {
+                guard let controller = windows.first(where: { $0.restartState().activeViewID == expected.id })
+                else { throw Failure(stage: "restored-view-identity") }
+                controller.show()
+                try await until("restored-draft-selection-reading") {
+                    guard let actual = try await view(controller.webView) else { return false }
+                    return actual.id == expected.id && actual.session == expected.session && actual.draft == expected.draft
+                        && actual.anchor == expected.anchor && abs(actual.offset-expected.offset) <= 3
+                }
+            }
+            try require(try await host(request) == original, "host-and-history-unchanged-after-restore")
+            defaults.removePersistentDomain(forName: suite)
+            try require(defaults.synchronize(), "defaults-cleanup")
+            try JSONSerialization.data(withJSONObject: ["passed": true, "twoProcesses": true, "windows": 2,
+                "hostUnchanged": true, "historyUnchanged": true, "draftsRestored": true,
+                "readingRestored": true, "modelCalls": 0, "sparkleQualified": false], options: .sortedKeys)
+                .write(to: requestURL.deletingLastPathComponent().appendingPathComponent("workspace-restart-result.json"), options: .withoutOverwriting)
+            // Named WebKit data is retained until this process exits, then
+            // removed by the disposable account's existing cleanup owner.
+        }
+    }
+}
+
 // AppKit launch is process-global. Other tests construct windows, so exercise
 // this lifecycle in its own process, like the existing native editing checks.
 MainActor.assumeIsolated {
+    if CommandLine.arguments.dropFirst().first == WorkspaceRestartCheck.mode {
+        WorkspaceRestartCheck.enter(CommandLine.arguments)
+    }
     if Array(CommandLine.arguments.dropFirst()) == [WebKitProfileCheck.mode] {
         WebKitProfileCheck.enter()
     }

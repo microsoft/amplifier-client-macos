@@ -98,6 +98,9 @@ if [[ "${AMPLIFIER_REQUIRE_NOTARIZATION:-0}" == 1 ]]; then
     bash notarize-app.sh "$companion_app" "$PWD/dist/Amplifier-macOS.zip"
 fi
 bash scripts/package-dmg.sh
-(cd dist && shasum -a 256 Amplifier-macOS.zip Amplifier-macOS.dmg > SHA256SUMS)
+# Reuse this exact compiled check for paired installed-client restoration in
+# disposable Macs. It is not included in the app or consumer installer.
+cp "$tempo_check_dir/package-application-check" "$PWD/dist/package-application-check"
+(cd dist && shasum -a 256 Amplifier-macOS.zip Amplifier-macOS.dmg package-application-check > SHA256SUMS)
 echo "Built: $companion_app"
 echo 'Check BUILD-INFO.json and release notes for distribution qualification.'

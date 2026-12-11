@@ -43,6 +43,7 @@ jobs:
             dist/BUILD-INFO.json
             dist/CLIENT-INFO.json
             dist/Amplifier-Host-Setup-template.zip
+            dist/package-application-check
           if-no-files-found: error
   artifact-transfer:
     needs: build
