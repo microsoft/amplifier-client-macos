@@ -61,6 +61,9 @@ swiftc -target "$tempo_check_arch-apple-macosx26.0" \
   Checks/PackageApplication/main.swift "${tempo_check_objects[@]}" \
   -o "$tempo_check_dir/package-application-check"
 "$tempo_check_dir/package-application-check"
+# Exercise pre-document/loading/loaded WebKit results before any paired host
+# restoration trial. This reuses the same native check and a nonpersistent page.
+"$tempo_check_dir/package-application-check" --workspace-view-readiness-check
 # One ordinary cold process must qualify the same product-owned enumeration
 # path used by removal. Preserve its original failure and owned seed evidence.
 tempo_check_user=$(id -un)
