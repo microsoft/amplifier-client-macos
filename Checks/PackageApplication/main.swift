@@ -409,6 +409,15 @@ private final class InvocationCount: @unchecked Sendable {
     static func require(_ condition: Bool, _ stage: String) throws {
         if !condition { throw Failure(stage: stage) }
     }
+    static func requireFixtureCookie(_ cookie: HTTPCookie, in store: WKWebsiteDataStore) async throws {
+        let cookies: [HTTPCookie] = await withCheckedContinuation { done in
+            store.httpCookieStore.getAllCookies { done.resume(returning: $0) }
+        }
+        try require(cookies.contains {
+            $0.name == cookie.name && $0.value == cookie.value
+                && $0.domain == cookie.domain && $0.path == cookie.path
+        }, "fixture-cookie-readback")
+    }
     static func digest(_ value: Data) -> String {
         SHA256.hash(data: value).map { String(format: "%02x", $0) }.joined()
     }
@@ -566,6 +575,14 @@ private final class InvocationCount: @unchecked Sendable {
         configuration.setURLSchemeHandler(document, forURLScheme: "amplifier-readiness")
         let page = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 320), configuration: configuration)
         defer { page.stopLoading() }
+        guard let cookie = HTTPCookie(properties: [.domain: "workspace.example.test", .path: "/",
+            .name: "synthetic-restart", .value: "check-only"]) else { throw Failure(stage: "readiness-cookie") }
+        var missingCookieRefused = false
+        do { try await requireFixtureCookie(cookie, in: page.configuration.websiteDataStore) }
+        catch let failure as Failure { missingCookieRefused = failure.stage == "fixture-cookie-readback" }
+        try require(missingCookieRefused, "readiness-missing-cookie-refused")
+        await configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+        try await requireFixtureCookie(cookie, in: page.configuration.websiteDataStore)
         try require(page.url == nil && !page.isLoading, "readiness-initial-state")
         try require(try await view(page) == nil, "readiness-before-document")
         let url = URL(string: "amplifier-readiness://fixture/document")!
@@ -617,7 +634,12 @@ private final class InvocationCount: @unchecked Sendable {
             guard let cookie = HTTPCookie(properties: [.domain: "127.0.0.1", .path: "/",
                 .name: "amplifier_unified_session", .value: request.cookie, .expires: Date(timeIntervalSinceNow: 3600)])
             else { throw Failure(stage: "fixture-cookie") }
-            await WKWebsiteDataStore(forIdentifier: profile).httpCookieStore.setCookie(cookie)
+            // WebKit's cookie store does not retain its owning data store.
+            // Keep this named store alive until the actual windows own it.
+            let fixtureStore = WKWebsiteDataStore(forIdentifier: profile)
+            defer { withExtendedLifetime(fixtureStore) {} }
+            await fixtureStore.httpCookieStore.setCookie(cookie)
+            try await requireFixtureCookie(cookie, in: fixtureStore)
             let source = try await json(request, path: "fixture/message-source")
             guard let sessions = source["sessions"] as? [[String: Any]],
                   let session = sessions.first(where: { (($0["messages"] as? [Any])?.count ?? 0) > 20 }),
@@ -629,6 +651,7 @@ private final class InvocationCount: @unchecked Sendable {
                     !views.contains { $0.id == candidate.restartState().activeViewID }
                 }) else { throw Failure(stage: "new-window") }
                 let page = controller.webView
+                try await requireFixtureCookie(cookie, in: page.configuration.websiteDataStore)
                 try await until("client-ready") { try await view(page)?.session == sessionID }
                 let draft = "Unsent native restart check \(index)"
                 _ = try await script(page, """
