@@ -644,6 +644,10 @@ MainActor.assumeIsolated {
     try! act(managed, "repair"); try! act(managed, "reset"); try! act(managed, "remove-host")
     precondition(repairIDs == [lab.id] && resetIDs == [lab.id] && removalIDs == [lab.id])
     managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [:], catalogError: "Saved computers are unreadable")
+    try! act(managed, "preference", ["key": "tempoEnabled", "value": false])
+    precondition(preferences.bool(forKey: "hideTempo"), "A broken computer list does not block an app-only preference")
+    let unavailableRevision = managed.read()["revision"] as! Int
+    precondition(managed.read()["revision"] as! Int == unavailableRevision)
     refused { try act(managed, "repair") }; refreshServices()
     precondition(local(managed)["canRepair"] as? Bool == true)
 

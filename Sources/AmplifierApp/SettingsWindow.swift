@@ -116,6 +116,7 @@ enum ConnectionAction { case pause, resume, forget }
     /// Remote workspaces never acquire this Mac's service authority by rendering
     /// Settings. Offline Settings can select the one exact managed local owner.
     private var localRecord: RegisteredService? {
+        guard catalogAvailable else { return nil }
         if context != nil { return contextService?.managedLocal != nil ? contextService : nil }
         let local = services.filter { $0.managedLocal != nil }
         return local.count == 1 ? local.first : nil
@@ -179,6 +180,7 @@ enum ConnectionAction { case pause, resume, forget }
     }
     private func publish() { bridge?.publish(read()); changed?() }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {
+        if catalogError == nil && !catalogAvailable { notice = "" }
         catalogAvailable = catalogError == nil
         if let catalogError { notice = catalogError }
         else { services = records; self.preferredID = preferredID; self.statuses = statuses }
@@ -224,12 +226,16 @@ enum ConnectionAction { case pause, resume, forget }
         if action == "connection-tempo", args["id"] as? String == pairingConnectionID, let pairingTask {
             pairingTask.cancel(); notice = "Cancelling approval…"; publish(); return read()
         }
-        guard catalogAvailable, pairingTask == nil, window?.attachedSheet == nil else { throw SettingsError.unavailable }
+        guard window?.attachedSheet == nil else { throw SettingsError.unavailable }
+        let needsCatalog = action.hasPrefix("connection-") || action.hasPrefix("service-")
+            || ["manage-devices", "repair", "reset", "remove-host", "update-install"].contains(action)
+        guard !needsCatalog || (catalogAvailable && pairingTask == nil) else { throw SettingsError.unavailable }
         let record: RegisteredService?
         if let id = args["id"] as? String {
             guard let found = services.first(where: { $0.id == id }) else { throw SettingsError.changed }
             record = found
         } else { record = nil }
+        if pairingTask == nil && catalogAvailable { notice = "" }
         switch action {
         case "preference": try changePreference(args["key"] as! String, value: args["value"]!)
         case "login-settings": SMAppService.openSystemSettingsLoginItems()
