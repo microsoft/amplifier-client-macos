@@ -2,6 +2,7 @@
 import AppKit
 import Sparkle
 import ClientCore
+import WorkspaceKit
 
 /// Sparkle owns verification, staging, installation, rollback and relaunch.
 /// A development build without an update channel does not poll a feed.
@@ -14,8 +15,10 @@ import ClientCore
     private var channel: SavedUpdateChannel?
     var changed: (() -> Void)?
     var readChannel: ((String) async throws -> SavedUpdateChannel)?
-    var prepareRelaunch: (() async -> Bool)?
+    var prepareRelaunch: (() async -> WorkspaceRestartPreparation)?
     var cancelRelaunch: (() async -> Void)?
+    var showRelaunchRefusal: ((WorkspaceRestartRefusal) -> Void)?
+    private(set) var relaunchRefusal: WorkspaceRestartRefusal?
     private(set) var relaunching = false
     private(set) var summary = "Desktop app updates have not been checked."
     private var available = false
@@ -23,6 +26,7 @@ import ClientCore
     private var pendingInstall: (() -> Void)?
     private var preparing = false
     var awaitingRelaunch: Bool { pendingInstall != nil }
+    var updateMenuTitle: String { awaitingRelaunch ? "Continue Update…" : "Check for Updates…" }
     func start() {
         guard controller == nil else { return }
         if let resources = Bundle.main.resourceURL {
@@ -63,7 +67,7 @@ import ClientCore
     var automaticallyChecks: Bool? { controller?.updater.automaticallyChecksForUpdates }
     func setAutomaticallyChecks(_ enabled: Bool) { controller?.updater.automaticallyChecksForUpdates = enabled }
     func check(_ sender: Any? = nil) {
-        if pendingInstall != nil { continueRelaunch(); return }
+        if resumePendingInstall() { return }
         if let controller {
             guard !admission.isPending, controller.updater.canCheckForUpdates else { return }
             if fullTarget != nil && !controller.updater.sessionInProgress {
@@ -154,8 +158,18 @@ import ClientCore
     }
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                  untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
-        pendingInstall = installHandler; continueRelaunch()
+        postponeInstall(installHandler)
         return true
+    }
+    func postponeInstall(_ installHandler: @escaping () -> Void) {
+        pendingInstall = installHandler; relaunchRefusal = nil
+        changed?(); continueRelaunch()
+    }
+    /// The app menu and Settings share this original continuation. Sparkle's
+    /// standard install button consumes its handler on the first click.
+    @discardableResult func resumePendingInstall() -> Bool {
+        guard pendingInstall != nil else { return false }
+        continueRelaunch(); return true
     }
     private func continueRelaunch() {
         guard pendingInstall != nil, !preparing else { return }
@@ -163,10 +177,14 @@ import ClientCore
         let selected = cycle
         Task {
             defer { preparing = false; changed?() }
-            let ready = await prepareRelaunch?() == true
+            let result = await prepareRelaunch?() ?? .blocked(WorkspaceRestartRefusal(.unavailable))
             guard cycle == selected else { return }
-            guard ready else {
-                summary = "Save unfinished edits or finish signing in before reopening the app."; changed?()
+            guard result.isReady else {
+                if case let .blocked(refusal) = result {
+                    relaunchRefusal = refusal
+                    summary = refusal.message + " Choose Amplifier → Continue Update when you’re ready."
+                    changed?(); showRelaunchRefusal?(refusal)
+                }
                 return
             }
             // Channel selection governs new checks, not an already-admitted
@@ -176,13 +194,18 @@ import ClientCore
             // Sparkle retains its installer, verification and rollback. This
             // callback is a continuation of this original cycle, never a retry.
             guard let installHandler = pendingInstall else { return }
-            pendingInstall = nil; relaunching = true; installHandler()
+            pendingInstall = nil; relaunchRefusal = nil
+            summary = "Reopening Amplifier to finish the update…"
+            relaunching = true; installHandler()
         }
+    }
+    func clearPendingInstall() {
+        pendingInstall = nil; relaunchRefusal = nil; cycle = UUID()
     }
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) { relaunching = true }
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
         if isChannelPending(error) { return }
-        relaunching = false; pendingInstall = nil; cycle = UUID()
+        relaunching = false; clearPendingInstall()
         if !isNoUpdate(error) { summary = "The app update did not finish. You can check again." }
         changed?()
         Task { await cancelRelaunch?() }
@@ -193,7 +216,7 @@ import ClientCore
             return
         }
         guard !relaunching else { return }
-        pendingInstall = nil; cycle = UUID()
+        clearPendingInstall()
         if let error, !isNoUpdate(error) { summary = "The app update did not finish. You can check again." }
         if error == nil && available { summary = "An app update is available." }
         changed?()

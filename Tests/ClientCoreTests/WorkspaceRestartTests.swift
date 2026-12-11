@@ -48,16 +48,21 @@ final class WorkspaceRestartTests: XCTestCase {
     }
     func testRestartReceiptIsBoundAndHasOnlyClosedReadinessFacts() {
         var row: [String: Any] = ["version": 1, "viewId": request, "requestId": request, "ready": true]
-        XCTAssertEqual(ViewRestartReceipt.read(row, viewID: request, requestID: request), true)
+        XCTAssertEqual(ViewRestartReceipt.read(row, viewID: request, requestID: request), .ready)
         for (key, value) in [("version", true as Any), ("ready", 1 as Any), ("requestId", "other" as Any),
                              ("content", "private text" as Any)] {
             var invalid = row; invalid[key] = value
             XCTAssertNil(ViewRestartReceipt.read(invalid, viewID: request, requestID: request))
         }
-        row["ready"] = false; row["reason"] = "unsaved-editor"
-        XCTAssertEqual(ViewRestartReceipt.read(row, viewID: request, requestID: request), false)
+        row["ready"] = false
+        for reason in ViewRestartReceipt.Reason.allCases {
+            row["reason"] = reason.rawValue
+            XCTAssertEqual(ViewRestartReceipt.read(row, viewID: request, requestID: request), .blocked(reason))
+        }
         row["reason"] = "an arbitrary old chat failure"
         XCTAssertNil(ViewRestartReceipt.read(row, viewID: request, requestID: request))
+        row["reason"] = "unsaved-editor"; row["requestId"] = String(repeating: "b", count: 32)
+        XCTAssertNil(ViewRestartReceipt.read(row, viewID: request, requestID: request), "A real reason cannot make a foreign receipt current")
     }
     func testMaintenanceUsesCurrentOwnerOutcomeAndNeverHistoricalFailure() throws {
         let data = try JSONSerialization.data(withJSONObject: ["ok": true, "maintenance": [

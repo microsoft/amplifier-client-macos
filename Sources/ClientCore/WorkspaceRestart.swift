@@ -70,10 +70,18 @@ public struct WorkspaceRestartState: Codable, Equatable {
 }
 
 public enum ViewRestartReceipt {
+    public enum Reason: String, CaseIterable {
+        case notReady = "not-ready", unsavedEditor = "unsaved-editor", localEffect = "local-effect"
+        case storageUnavailable = "storage-unavailable", preparationFailed = "preparation-failed", cancelled
+    }
+    public enum Readiness: Equatable {
+        case ready
+        case blocked(Reason)
+    }
     public static func identifier(_ value: String) -> Bool {
         value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
-    public static func read(_ value: Any, viewID: String, requestID: String) -> Bool? {
+    public static func read(_ value: Any, viewID: String, requestID: String) -> Readiness? {
         guard identifier(viewID), identifier(requestID), let row = value as? [String: Any],
               Set(row.keys) == ["version", "viewId", "requestId", "ready"]
                 || Set(row.keys) == ["version", "viewId", "requestId", "ready", "reason"],
@@ -81,10 +89,9 @@ public enum ViewRestartReceipt {
               row["viewId"] as? String == viewID, row["requestId"] as? String == requestID,
               let boolean = row["ready"] as? NSNumber, CFGetTypeID(boolean) == CFBooleanGetTypeID() else { return nil }
         let ready = boolean.boolValue
-        if ready { return row["reason"] == nil ? true : nil }
-        guard let reason = row["reason"] as? String,
-              ["not-ready", "unsaved-editor", "local-effect", "storage-unavailable", "preparation-failed", "cancelled"].contains(reason)
+        if ready { return row["reason"] == nil ? .ready : nil }
+        guard let value = row["reason"] as? String, let reason = Reason(rawValue: value)
         else { return nil }
-        return false
+        return .blocked(reason)
     }
 }

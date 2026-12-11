@@ -101,6 +101,7 @@ enum Keychain {
     private var notificationStatus = "Checking notification permission…"
     private var notificationError: String?
     private var item: NSStatusItem!
+    private var updateMenuItem: NSMenuItem?
     private let menuAttention = AttentionDot()
     private var panel: TempoPanel!
     private var surface: TempoSurface!
@@ -127,7 +128,11 @@ enum Keychain {
                   !service.paused, let managed = try? self.registry.managedWorkspace() else { return false }
             return managed == service && managed.managedLocal == local
         }
-        updater.changed = { [weak self] in self?.allSettings.forEach { $0.refreshDesktopUpdates() } }
+        updater.changed = { [weak self] in
+            guard let self else { return }
+            self.updateMenuItem?.title = self.updater.updateMenuTitle
+            self.allSettings.forEach { $0.refreshDesktopUpdates() }
+        }
         updater.readChannel = { [weak self] target in
             guard let self, !self.quitting, !self.explicitQuit,
                   let local = try self.registry.managedWorkspace()?.managedLocal else { throw CompanionError.changedService }
@@ -136,8 +141,11 @@ enum Keychain {
                   try self.registry.managedWorkspace()?.managedLocal == local else { throw CompanionError.changedService }
             return try SavedUpdateChannel(data: data, installation: local, target: target)
         }
-        updater.prepareRelaunch = { [weak self] in await self?.prepareAppUpdateRestart() == true }
+        updater.prepareRelaunch = { [weak self] in
+            await self?.prepareAppUpdateRestart() ?? .blocked(WorkspaceRestartRefusal(.unavailable))
+        }
         updater.cancelRelaunch = { [weak self] in await self?.workspaces.cancelRestart() }
+        updater.showRelaunchRefusal = { [weak self] in self?.showRestartRefusal($0) }
         do {
             do { clientStore = try NativeClientStore(folder: journalURL.deletingLastPathComponent()) }
             catch { NSApp.terminate(nil); return }
@@ -262,7 +270,8 @@ enum Keychain {
         app.addItem(withTitle: "About Amplifier", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
         app.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
-        app.addItem(withTitle: "Check for Updates…", action: #selector(showUpdateSettings), keyEquivalent: "").target = self
+        updateMenuItem = app.addItem(withTitle: updater.updateMenuTitle, action: #selector(showUpdateSettings), keyEquivalent: "")
+        updateMenuItem?.target = self
         app.addItem(.separator())
         app.addItem(withTitle: "Hide Amplifier", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "Quit Amplifier", action: #selector(quitAmplifier), keyEquivalent: "q").target = self
@@ -636,15 +645,43 @@ enum Keychain {
             if let local = (try? registry.managedWorkspace())?.managedLocal { refreshMaintenance(local) }
         }
     }
-    private var nativeReadyForAppRestart: Bool {
-        !quitting && !localOperation && !maintenanceBusy && sends.isEmpty && notificationWaits.isEmpty
-            && allSettings.allSatisfy(\.readyForAppRestart) && hostConnection?.window?.isVisible != true
+    private var nativeRestartRefusal: WorkspaceRestartRefusal? {
+        if quitting || localOperation || maintenanceBusy || !sends.isEmpty || !notificationWaits.isEmpty {
+            return WorkspaceRestartRefusal(.nativeAction)
+        }
+        if let settings = allSettings.first(where: { !$0.readyForAppRestart }) {
+            return restartRefusal(.connection, window: settings.window)
+        }
+        if hostConnection?.window?.isVisible == true {
+            return restartRefusal(.connection, window: hostConnection?.window)
+        }
+        return nil
     }
-    private func prepareAppUpdateRestart() async -> Bool {
-        guard nativeReadyForAppRestart else { return false }
-        if workspaces.readyToExit { return true }
-        do { try preserveComposerDraft() } catch { showLocalError(error); return false }
+    private var nativeReadyForAppRestart: Bool { nativeRestartRefusal == nil }
+    private func restartRefusal(_ reason: WorkspaceRestartRefusal.Reason, window: NSWindow?) -> WorkspaceRestartRefusal {
+        guard let window else { return WorkspaceRestartRefusal(reason) }
+        return WorkspaceRestartRefusal(reason, windowTitle: window.title, showWindow: { [weak window] in
+            guard let window else { return }
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        })
+    }
+    private func prepareAppUpdateRestart() async -> WorkspaceRestartPreparation {
+        if let refusal = nativeRestartRefusal { return .blocked(refusal) }
+        if workspaces.readyToExit { return .ready }
+        do { try preserveComposerDraft() }
+        catch { return .blocked(restartRefusal(.draft, window: composer?.window)) }
         return await workspaces.prepareRestart(defaults: defaults)
+    }
+    private func showRestartRefusal(_ refusal: WorkspaceRestartRefusal) {
+        let alert = NSAlert(); alert.messageText = "Update needs your attention"
+        alert.informativeText = refusal.message
+        if let title = refusal.windowTitle, !title.isEmpty { alert.informativeText += "\n\nWindow: " + title }
+        alert.informativeText += "\n\nWhen you’re ready, choose Amplifier → Continue Update. Your work stays open."
+        if refusal.showWindow != nil { alert.addButton(withTitle: "Show Window") }
+        alert.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn, let show = refusal.showWindow { show() }
     }
     @objc private func quitAmplifier() {
         explicitQuit = true
@@ -1399,7 +1436,7 @@ enum Keychain {
                 var committed = false
                 do {
                     try preserveComposerDraft()
-                    committed = ready && nativeReadyForAppRestart && workspaces.commitRestart()
+                    committed = ready.isReady && nativeReadyForAppRestart && workspaces.commitRestart()
                 } catch { showLocalError(error) }
                 if !committed { await workspaces.cancelRestart() }
                 else { quitting = true }
@@ -1505,7 +1542,10 @@ enum Keychain {
             catalogError: registryReady ? nil : "Saved services could not be read. Existing credentials and replies are kept. Keep your settings for recovery before trying again.") }
     }
     @objc private func showServiceSettings() { openSettings(section: .computers) }
-    @objc private func showUpdateSettings() { openSettings(section: .updates) }
+    @objc private func showUpdateSettings() {
+        if updater.awaitingRelaunch { performMaintenance(check: true); return }
+        openSettings(section: .updates)
+    }
     @objc private func showHelp() {
         NSWorkspace.shared.open(URL(string: "https://github.com/microsoft/amplifier-client-macos/blob/main/SUPPORT.md")!)
     }
