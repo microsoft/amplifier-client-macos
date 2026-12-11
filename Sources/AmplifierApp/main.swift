@@ -640,7 +640,9 @@ enum Keychain {
     }
     @objc private func quitAmplifier() {
         explicitQuit = true
-        Task { await workspaces.cancelRestart(); NSApp.terminate(nil) }
+        // AppKit's terminateLater loop must not occupy a Swift concurrency
+        // task: its asynchronous termination reply needs the main executor.
+        NSApp.terminate(nil)
     }
     @objc private func changeLocalService(_ sender: NSMenuItem) {
         guard let command = sender.representedObject as? String else { return }
@@ -1403,7 +1405,6 @@ enum Keychain {
         if exitingForSoftwareRemoval { return .terminateNow }
         guard !maintenanceBusy else { return .terminateCancel }
         let installations = registry.services.compactMap(\.managedLocal)
-        guard !installations.isEmpty else { return .terminateNow }
         guard !quitting, !localOperation, !maintenanceBusy else { return .terminateCancel }
         quitting = true
         Task {
@@ -1413,6 +1414,10 @@ enum Keychain {
                 quitting = false; sender.reply(toApplicationShouldTerminate: allowTermination)
             }
             do {
+                // The termination owner cancels app-only restart preparation
+                // before observing or stopping services, including remote-only Quit.
+                await workspaces.cancelRestart()
+                if installations.isEmpty { allowTermination = true; return }
                 let pending = try InstalledAppHandoff.pending()
                 @MainActor
                 func unchanged() throws {
