@@ -13,24 +13,31 @@ existing LaunchQueue consumer; they never reload that document, change its
 computer or create a second Settings web view. The shared client owns its
 navigation guards and unfinished editors. Reset keeps its separate document.
 
-The paired version-2 presentation interface reports only the actual mounted
-six-group Settings view. `WorkspaceChrome` validates the exact closed shape,
-main frame, isolated document, origin, revision and geometry before presenting
-native content labeled This Mac beside that group. The compact web index has
-no second native group selector. Hidden Settings, navigation, invalid messages
-and retired/inactive pages remove the accessory. An unchanged layout does not
-repeat native observations or write `settingsPane` or any preference.
+The shared client renders the entire Settings surface. The former fixed-width
+native accessory and duplicate native group forms are removed. Online Settings
+uses the current host document and its existing six-group navigation. Offline or
+without a host, the same client build's `native-settings.html` and assets render
+in a local, nonpersistent WebKit view in that window; the host page and its drafts
+stay hidden and intact. Reconnecting restores that original page.
 
-`SettingsContent` retains the existing local preferences and action callbacks.
-Its six-group native chooser is available only offline or without a host, in the
-same window. A no-host window has no synthetic destination or WebKit profile;
-choosing a saved computer attaches its ordinary page to that exact window.
-Offline native content fills the window below its normal titlebar. The existing
-web view and drafts remain hidden, with presentation suspended until returning
-to that computer or online Settings. Online native content stays scrollable,
-beside the web view in wide windows and below it in narrow windows.
-Local login, registry, Keychain, Tempo, notifications, service
-and Sparkle owners remain unchanged. Layout never sends one of their actions.
+The presentation-only `amplifierWindow` interface still reports the actual mounted
+group. A separate closed `amplifierSettings` v1 interface exposes the existing Mac
+settings/actions. It accepts only the current registered host's root main frame,
+or the exact packaged local Settings file. Reads return nonsecret preferences,
+connection metadata and observed local state. Actions name a fixed operation and
+the current snapshot revision; no command, arbitrary path, URL, token or
+installation argument is accepted. Inactive, retired and hidden host pages cannot
+act. Online actions require a mounted Settings group.
+
+`SettingsContent` retains Preferences, registry, Keychain, login, Tempo,
+notifications, installed service and Sparkle callbacks. Native sheets handle
+connection entry, credentials and confirmation. The current registered local
+installation determines service/Repair targets; a remote page cannot stop or
+update this Mac's service. Offline selection requires one exact managed local
+registration. Existing native owners recheck consequential operations. Settings
+presentation never grants an action or writes a preference. App-only automatic
+checks remain Sparkle's policy; the service's automatic-install choice remains
+with the host and is not silently replaced by that native checkbox.
 
 Local status is a bounded `HostSetupRunner.observeInstalled` read on deliberate
 menu/Settings entry, successful local registration completion and wake, never a

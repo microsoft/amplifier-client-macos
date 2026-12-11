@@ -96,6 +96,9 @@ Use Xcode 26.3 or newer with its macOS SDK:
 ```sh
 git clone https://github.com/microsoft/amplifier-client-macos.git
 cd amplifier-client-macos
+# Reuse the exact web-client dist already built for the paired app.
+export AMPLIFIER_SETTINGS_DIRECTORY=/path/to/prepared-client/dist
+export AMPLIFIER_SETTINGS_SOURCE=<full-client-commit>
 bash build-app.sh --development
 open dist/development/Amplifier.app
 ```
@@ -104,6 +107,14 @@ This incremental debug build targets the current Mac, reuses SwiftPM's build
 and pinned dependencies, and signs locally without an Apple account. It produces
 only the app, with no automatic update feed, ZIP, DMG or notarization. Run the
 affected tests separately, for example `swift test --filter WorkspaceRestart`.
+The Settings renderer comes from the canonical web-client build, not a second
+native build. For release builds, point `AMPLIFIER_SETTINGS_DIRECTORY` at
+`amplifier_web/static` extracted from the already verified selected application
+wheel; its `client-component.json` binds the selected source and asset hashes.
+An explicit `AMPLIFIER_SETTINGS_SOURCE` is needed only for a local dist without
+that receipt. Staging refuses a missing Settings entry or mismatched assets.
+The same inputs apply to the online package. No npm or network fetch runs here.
+
 Use an isolated development account or disposable Mac: the app keeps the normal
 bundle identity and can see that account's existing Amplifier preferences.
 

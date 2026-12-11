@@ -1532,15 +1532,13 @@ enum Keychain {
         if let existing = settingsContents.object(forKey: window) {
             return WorkspaceLocalSettings(view: existing.view, present: { [existing] section, service, nativeOnly in
                 existing.present(section: section, service: service, nativeOnly: nativeOnly)
-            })
+            }, read: { [existing] in existing.read(service: $0) },
+                perform: { [existing] in try existing.perform($0, args: $1) },
+                observe: { [existing] in existing.changed = $0 })
         }
         weak var requestedSettings: SettingsContent?
         let content = SettingsContent(defaults: defaults, recoveryPath: storageReady ? nil : journalURL.path,
-                artwork: { name, palette, finish in
-                    guard let url = Bundle.module.url(forResource: AvatarAppearance.resourceName(name, finish: finish), withExtension: "png", subdirectory: "Resources"),
-                          let source = NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-                    return AvatarAppearance.thumbnail(source, palette: palette, shape: name)
-                }, preferenceChanged: { [weak self] key in self?.preferenceChanged(key) },
+                preferenceChanged: { [weak self] key in self?.preferenceChanged(key) },
                 connectionAction: { [weak self] action, id in try self?.changeConnection(action, id: id) },
                 selectService: { [weak self] id in
                     guard let self, self.registry.services.contains(where: { $0.id == id }) else { return }
@@ -1609,10 +1607,10 @@ enum Keychain {
                     }
                     throw PairingError.expired
                 }, localServiceAction: { [weak self] command in self?.performLocalService(command) },
-                reconnect: { [weak self] in self?.wake() },
                 removeSoftware: { [weak self] in self?.removeSharedSoftware() },
-                checkDesktopUpdate: { [weak self] in self?.performMaintenance(check: true) },
-                desktopUpdateState: { [weak self] in (self?.updater.canCheck ?? false, self?.updater.automaticallyChecks) },
+                checkDesktopUpdate: { [weak self] in self?.updater.check() },
+                checkAmplifierUpdate: { [weak self] in self?.performMaintenance(check: true) },
+                desktopUpdateState: { [weak self] in (self?.updater.canCheck ?? false, self?.updater.automaticallyChecks, self?.updater.summary ?? "Updates unavailable") },
                 automaticDesktopUpdates: { [weak self] enabled in self?.updater.setAutomaticallyChecks(enabled) },
                 updateAmplifier: { [weak self] in self?.performMaintenance(check: false) },
                 maintenanceState: { [weak self] in
@@ -1637,12 +1635,14 @@ enum Keychain {
                     state.onChange = { [weak self] in self?.rebuildMenu() }
                     self.start(state); self.rebuildMenu()
                 })
-        requestedSettings = content
+        requestedSettings = content; content.containingWindow = window
         settingsContents.setObject(content, forKey: window)
         updateSettingsServices(); updateLocalPresentation()
         return WorkspaceLocalSettings(view: content.view, present: { [content] section, service, nativeOnly in
             content.present(section: section, service: service, nativeOnly: nativeOnly)
-        })
+        }, read: { [content] in content.read(service: $0) },
+            perform: { [content] in try content.perform($0, args: $1) },
+            observe: { [content] in content.changed = $0 })
     }
 
 }

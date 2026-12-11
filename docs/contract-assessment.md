@@ -1,5 +1,21 @@
 # Mac contract assessment and work derived from gaps
 
+## Shared Settings presentation candidate (2026-12-11)
+
+MP5 now calls for one shared Settings content surface instead of a web modal and
+native accessory. The six groups share the same client components online and in
+the locally packaged offline entry. Native forms, fixed accessory geometry and
+its second group chooser are removed; Preferences and action owners are retained.
+MR1/3/4/5 authority remains: no secrets in page state, native connection/credential
+sheets, current registered-document checks and exact managed local service scope.
+
+Affected checks cover closed requests and preference types, stale revision,
+remote/ambiguous local-owner refusal, inactive/subframe pages, same-window draft
+preservation and full-width online/offline presentation. Native execution,
+actual paired rendered UI and installed adoption remain pending. Source tests do
+not qualify focus or actual OS operations. Automatic install and desktop check
+policies retain their different meanings within the shared page.
+
 ## Finder installation startup ownership correction
 
 The complete DMG directs people to drag Amplifier into Applications, but startup

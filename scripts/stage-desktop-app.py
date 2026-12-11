@@ -4,6 +4,7 @@ Compilation, signing and publication stay with their existing owners. This step
 copies already-built native inputs and configures the existing Sparkle policy.
 """
 import argparse
+import hashlib
 import json
 import importlib.util
 import os
@@ -26,8 +27,50 @@ def validate_updates(environment, *, required):
     return result
 
 
+def settings_input(directory, source=None):
+    """Reuse canonical web build output; this owner never builds browser source."""
+    if not directory:
+        raise ValueError('Provide the prepared shared Settings build with AMPLIFIER_SETTINGS_DIRECTORY')
+    root = Path(directory)
+    entry, build = root / 'native-settings.html', root / 'build.json'
+    if not entry.is_file() or not build.is_file() or not (root / 'assets').is_dir():
+        raise ValueError('The shared client build must contain native-settings.html, build.json and assets')
+    component_path = root / 'client-component.json'
+    component = json.loads(component_path.read_text()) if component_path.is_file() else None
+    if component is not None:
+        selected = component['source']['revision']
+        if component['source']['repository'] != 'https://github.com/microsoft/amplifier-client-web':
+            raise ValueError('Shared Settings must come from the canonical web client')
+        if source is not None and source != selected:
+            raise ValueError('The Settings build does not match the selected client source')
+        source = selected
+    if not isinstance(source, str) or not re.fullmatch('[a-f0-9]{40}', source):
+        raise ValueError('Select the exact shared client source for the Settings build')
+    identity = json.loads(build.read_text())
+    if not isinstance(identity.get('id'), str) or not re.fullmatch('[a-f0-9]{16}', identity['id']):
+        raise ValueError('The shared client build identity is missing')
+    if component is not None and identity != component['build']:
+        raise ValueError('The Settings build identity differs from its canonical receipt')
+    paths = [entry, build, *sorted((root / 'assets').rglob('*'))]
+    if component is not None: paths.append(component_path)
+    files, digest = [], hashlib.sha256()
+    for path in paths:
+        if path.is_symlink():
+            raise ValueError('The Settings build cannot contain linked files')
+        if path.is_dir(): continue
+        if not path.is_file(): raise ValueError('The Settings build contains a missing asset')
+        name = path.relative_to(root).as_posix(); content = path.read_bytes()
+        if component is not None and path != component_path:
+            recorded = component['assets'].get(name)
+            if recorded != {'sha256': hashlib.sha256(content).hexdigest(), 'bytes': len(content)}:
+                raise ValueError('The Settings asset differs from its canonical receipt: ' + name)
+        digest.update(name.encode() + b'\0' + content)
+        files.append((path, name))
+    return files, {'sourceRevision': source, 'build': identity, 'sha256': digest.hexdigest()}
+
+
 def stage(app, *, binaries, framework, source, environment=None, require_updates=False,
-          development_architecture=None):
+          development_architecture=None, settings_directory=None, settings_source=None):
     app, binaries, framework = Path(app), Path(binaries), Path(framework)
     environment = dict(os.environ if environment is None else environment)
     if development_architecture not in (None, 'arm64', 'x86_64'):
@@ -47,6 +90,9 @@ def stage(app, *, binaries, framework, source, environment=None, require_updates
     actual_architectures = subprocess.check_output(['lipo', '-archs', str(executable)], text=True).split()
     if sorted(actual_architectures) != sorted(architectures):
         raise ValueError('The native executable does not match the selected architectures')
+    settings_files, settings_metadata = settings_input(
+        settings_directory or environment.get("AMPLIFIER_SETTINGS_DIRECTORY"),
+        settings_source or environment.get("AMPLIFIER_SETTINGS_SOURCE"))
     contents = app / 'Contents'
     (contents / 'MacOS').mkdir(parents=True)
     (contents / 'Resources').mkdir()
@@ -55,6 +101,10 @@ def stage(app, *, binaries, framework, source, environment=None, require_updates
     shutil.copy2(ROOT / 'Info.plist', contents / 'Info.plist')
     shutil.copytree(resources, contents / 'Resources' / resources.name, symlinks=True)
     shutil.copytree(framework, contents / 'Frameworks/Sparkle.framework', symlinks=True)
+    for path, relative in settings_files:
+        destination = contents / 'Resources/Settings' / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination)
     subprocess.run(['python3', str(ROOT / 'scripts/package-app-icon.py'), str(app),
                     str(ROOT / 'Assets/Amplifier.icns')], check=True, env=environment)
     subprocess.run(['python3', str(ROOT / 'configure-updates.py'), str(contents / 'Info.plist')],
@@ -67,6 +117,7 @@ def stage(app, *, binaries, framework, source, environment=None, require_updates
         'notarizationRequired': environment.get('AMPLIFIER_REQUIRE_NOTARIZATION') == '1',
         'diskImageNotarizationRequired': environment.get('AMPLIFIER_REQUIRE_NOTARIZATION') == '1',
         'updateFeed': environment.get('AMPLIFIER_UPDATE_FEED_URL') or None,
+        'sharedSettings': settings_metadata,
     }
     (contents / 'Resources/BUILD-INFO.json').write_text(json.dumps(metadata, indent=2) + '\n')
     return metadata
@@ -79,6 +130,8 @@ def main():
     parser.add_argument('--framework', type=Path, required=True)
     parser.add_argument('--metadata-directory', type=Path)
     parser.add_argument('--require-updates', action='store_true')
+    parser.add_argument('--settings-directory', type=Path, help='Prepared canonical web dist or verified wheel static directory')
+    parser.add_argument('--settings-source', help='Exact client revision for a local development dist without its Unified receipt')
     parser.add_argument('--source', help='Exact verified source revision when staging outside a Git checkout')
     parser.add_argument('--development-architecture', choices=('arm64', 'x86_64'),
                         help='Stage a development app for this architecture; consumer releases remain universal')
@@ -86,7 +139,8 @@ def main():
     source = args.source if args.source is not None else subprocess.check_output(
         ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     metadata = stage(args.app, binaries=args.binaries, framework=args.framework, source=source,
-                     require_updates=args.require_updates, development_architecture=args.development_architecture)
+                     require_updates=args.require_updates, development_architecture=args.development_architecture,
+                     settings_directory=args.settings_directory, settings_source=args.settings_source)
     if args.metadata_directory:
         args.metadata_directory.mkdir(parents=True, exist_ok=True)
         (args.metadata_directory / 'BUILD-INFO.json').write_text(json.dumps(metadata, indent=2) + '\n')

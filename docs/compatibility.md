@@ -1,5 +1,24 @@
 # Contract and host compatibility record
 
+## Shared Settings surface candidate (2026-12-11)
+
+The paired web client owns the online Settings surface and the reusable local
+`native-settings.html` entry, from one source/build. Native packaging supplies
+those exact built assets; it does not copy or author a second Settings UI.
+`amplifierSettings` v1 has `read()` and `perform(action, args)`, both returning a
+nonsecret snapshot. Explicit actions and argument types are defined in
+`WorkspaceSettingsRequest`; a snapshot revision fences stale controls.
+`amplifier-settings-changed` supplies updated observations, and offline native
+menu navigation uses `amplifier-settings-navigate` with one six-group name.
+
+The window presentation interface remains separate and presentation-only. Native
+reads/actions require its exact active root document and registration, or the
+packaged local file; subframes, other URLs and retired/inactive host documents
+are refused. Local service mutations additionally require the exact managed
+local context. Native sheets retain all credentials and consequential approval.
+The paired source revisions, actual native/WebKit execution and delivery will be
+recorded after qualification; this entry is not an installed acceptance claim.
+
 ## Saved installation channel source candidate (2026-12-11)
 
 Complete apps read the person's channel through the exact managed installation's

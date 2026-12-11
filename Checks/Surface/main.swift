@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 
 @MainActor private var settingsCheckWindows: [NSWindow] = []
 @MainActor private func mountSettings(_ content: SettingsContent) -> SettingsContent {
@@ -551,172 +552,112 @@ MainActor.assumeIsolated {
     let preferences = UserDefaults(suiteName: suite)!
     preferences.set("http://127.0.0.1:8941", forKey: "endpoint")
     defer { preferences.removePersistentDomain(forName: suite) }
+    @MainActor func act(_ content: SettingsContent, _ name: String, _ values: [String: Any] = [:]) throws {
+        var args = values; args["revision"] = content.read()["revision"]!
+        try content.perform(name, args: args)
+    }
+    @MainActor func local(_ content: SettingsContent) -> [String: Any] { content.read()["localService"] as! [String: Any] }
+    @MainActor func pref(_ content: SettingsContent) -> [String: Any] { content.read()["preferences"] as! [String: Any] }
+    @MainActor func refused(_ action: () throws -> Void) {
+        do { try action(); preconditionFailure("The unavailable Settings action was admitted") }
+        catch { }
+    }
+    @MainActor func finishSheet(_ content: SettingsContent, answer: NSApplication.ModalResponse) {
+        let sheet = content.window!.attachedSheet!
+        content.window!.endSheet(sheet, returnCode: answer)
+        let deadline = Date().addingTimeInterval(3)
+        while content.window!.attachedSheet != nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(content.window!.attachedSheet == nil)
+    }
     var changes: [String] = []; var connections = 0; var connectionActions: [ConnectionAction] = []
     var service = try! RegisteredService(address: "http://127.0.0.1:8941", name: "Office")
     var settings: SettingsContent!
-    settings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil },
+    settings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil,
         preferenceChanged: { changes.append($0) },
         connectionAction: { action, id in
-            precondition(id == service.id, "Actions must capture the selected service")
-            connectionActions.append(action)
-            service.paused = action != .resume
+            precondition(id == service.id, "Actions capture the saved service")
+            connectionActions.append(action); service.paused = action != .resume
             settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
         }, connect: { _, _, _ in connections += 1 }))
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
-    precondition(settings.window!.level == .normal, "Settings must not float over other apps")
-    precondition(!settings.window!.styleMask.contains(.fullSizeContentView), "Sidebar must stay below the title bar")
-    let tabs = settings.window!.contentView!.subviews.compactMap { $0 as? NSTabView }.first!
-    let appearance = tabs.tabViewItems[0].view!
-    let relay = appearance.subviews.compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "relay" }!
-    relay.performClick(nil)
+    precondition(settings.window!.level == .normal && settings.window!.toolbar == nil)
+    precondition(!settings.window!.styleMask.contains(.fullSizeContentView))
+    precondition(settings.view is WKWebView, "Settings has one shared-client surface")
+    let unchangedRevision = settings.read()["revision"] as! Int
+    precondition(settings.read()["revision"] as! Int == unchangedRevision, "A read does not invalidate the current page")
+    try! act(settings, "preference", ["key": "tempoShape", "value": "relay"])
     precondition(preferences.string(forKey: "shape") == "relay" && changes == ["shape"] && connections == 0)
-    let work = tabs.tabViewItems[3].view!.subviews.compactMap { $0 as? NSSwitch }.first { $0.identifier?.rawValue == "workBubbles" }!
-    work.state = .on; NSApp.sendAction(work.action!, to: work.target, from: work)
-    precondition(preferences.bool(forKey: "workBubbles") && connections == 0)
-    let grouping = tabs.tabViewItems[3].view!.subviews.compactMap { $0 as? NSSwitch }.first { $0.identifier?.rawValue == "groupNoticesByService" }!
-    let visibilityChoice = tabs.tabViewItems[3].view!.subviews.compactMap { $0 as? NSSegmentedControl }.first!
-    precondition(visibilityChoice.segmentCount == 3 && visibilityChoice.selectedSegment == 0)
-    for (index, mode) in NoticeVisibility.allCases.enumerated() {
-        visibilityChoice.selectedSegment = index; NSApp.sendAction(visibilityChoice.action!, to: visibilityChoice.target, from: visibilityChoice)
-        precondition(preferences.string(forKey: "noticeVisibility") == mode.rawValue && changes.last == "noticeVisibility" && connections == 0)
+    try! act(settings, "preference", ["key": "tempoOngoingWork", "value": true])
+    try! act(settings, "preference", ["key": "tempoGroupByComputer", "value": true])
+    try! act(settings, "preference", ["key": "tempoComputerHeadings", "value": false])
+    try! act(settings, "preference", ["key": "tempoGroupByComputer", "value": false])
+    precondition(preferences.bool(forKey: "workBubbles") && !preferences.bool(forKey: "showNoticeServiceHeadings"),
+                 "Changing grouping preserves its separate heading preference")
+    for mode in NoticeVisibility.allCases {
+        try! act(settings, "preference", ["key": "tempoNoticeVisibility", "value": mode.rawValue])
+        precondition(preferences.string(forKey: "noticeVisibility") == mode.rawValue)
     }
     preferences.set("hidden", forKey: "noticeVisibility"); settings.updateNoticeVisibility()
-    precondition(visibilityChoice.selectedSegment == 1, "An explicit avatar action updates the open Settings choice")
-    let headings = tabs.tabViewItems[3].view!.subviews.compactMap { $0 as? NSSwitch }.first { $0.identifier?.rawValue == "showNoticeServiceHeadings" }!
-    precondition(grouping.state == .off && headings.state == .on && !headings.isEnabled, "Default is a global attention sort; headings require grouping")
-    grouping.state = .on; NSApp.sendAction(grouping.action!, to: grouping.target, from: grouping)
-    precondition(headings.isEnabled && preferences.bool(forKey: "groupNoticesByService"))
-    headings.state = .off; NSApp.sendAction(headings.action!, to: headings.target, from: headings)
-    precondition(!preferences.bool(forKey: "showNoticeServiceHeadings") && changes.last == "showNoticeServiceHeadings")
-    grouping.state = .off; NSApp.sendAction(grouping.action!, to: grouping.target, from: grouping)
-    precondition(!headings.isEnabled && headings.state == .off, "Turning grouping off preserves the separate heading choice")
-    let fields = tabs.tabViewItems[2].view!.subviews.compactMap { $0 as? NSTextField }
-    fields.first { $0.isEditable && !($0 is NSSecureTextField) }!.stringValue = "https://example.invalid"
-    precondition(connections == 0 && preferences.string(forKey: "endpoint") == "http://127.0.0.1:8941")
-    let color = appearance.subviews.compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "palette:cyan-amber" }!
-    color.performClick(nil)
-    precondition(preferences.string(forKey: "palette") == "cyan-amber" && changes.last == "palette" && connections == 0)
-    let swatches = appearance.subviews.compactMap { $0 as? NSButton }.filter { $0.identifier?.rawValue.hasPrefix("palette:") == true }
-    precondition(swatches.count == 8 && swatches.filter { $0.state == .on }.count == 1)
-    precondition(appearance.subviews.compactMap { $0 as? NSPopUpButton }.isEmpty, "Appearance choices must not hide behind menus")
-    let cards = appearance.subviews.compactMap { $0 as? NSButton }.filter { AvatarAppearance.shapes.contains($0.identifier?.rawValue ?? "") }
-    precondition(cards.count == 6 && !AvatarAppearance.shapes.contains("fold"))
-    precondition(Set(cards.map { $0.frame.minX }).count == 3 && Set(cards.map { $0.frame.minY }).count == 2)
-    let finish = appearance.subviews.compactMap { $0 as? NSSegmentedControl }.first!
-    precondition(finish.segmentCount == 2 && finish.selectedSegment == 0, "Default to Clear in a native segmented control")
-    finish.selectedSegment = 1; NSApp.sendAction(finish.action!, to: finish.target, from: finish)
-    precondition(preferences.string(forKey: "finish") == "dark" && changes.last == "finish" && connections == 0)
-    precondition((cards + swatches).allSatisfy { !$0.isBordered && $0.bezelColor == nil }, "Content choices should not be prominent glass tiles")
-    let sectionChoice = settings.view.subviews.compactMap { $0 as? NSPopUpButton }
-        .first { $0.accessibilityIdentifier() == "localSettingsGroups" }!
-    precondition(sectionChoice.itemTitles == WorkspaceSettingsSection.allCases.map(\.title))
-    precondition(settings.window!.toolbar == nil, "The native content does not add a second toolbar")
-    settings.showConnection()
-    precondition(tabs.selectedTabViewItem?.identifier as? String == "connection" && preferences.integer(forKey: "settingsPane") == 2)
-    let connectionButtons = tabs.tabViewItems[2].view!.subviews.compactMap { $0 as? NSButton }
-    let pause = connectionButtons.first { $0.title == "Disconnect" }!
-    pause.performClick(nil)
-    precondition(service.paused && pause.title == "Resume")
-    pause.performClick(nil)
-    precondition(!service.paused && pause.title == "Disconnect")
-    precondition(connectionActions == [.pause, .resume] && connections == 0,
-                 "Connection actions must target saved settings, never the edited address draft")
-    // Independent registrations: polling must preserve an unfinished Add draft,
-    // and connection controls capture the selected saved service, not text fields.
+    precondition(pref(settings)["tempoNoticeVisibility"] as? String == "hidden")
+    try! act(settings, "preference", ["key": "tempoPalette", "value": "cyan-amber"])
+    try! act(settings, "preference", ["key": "tempoFinish", "value": "dark"])
+    precondition(preferences.string(forKey: "palette") == "cyan-amber" && preferences.string(forKey: "finish") == "dark")
+    refused { try settings.perform("preference", args: ["revision": unchangedRevision, "key": "tempoEnabled", "value": false]) }
+    precondition(!preferences.bool(forKey: "hideTempo"), "An older page cannot overwrite a changed choice")
+    try! act(settings, "connection-disconnect", ["id": service.id])
+    try! act(settings, "connection-disconnect", ["id": service.id])
+    precondition(connectionActions == [.pause, .resume] && !service.paused && connections == 0)
+
     var catalog = ServiceRegistry()
     let office = try! catalog.register(address: "https://office.example", name: "Office", reapproved: false)
     let lab = try! catalog.register(address: "http://localhost:8941", name: "Local", reapproved: false)
     var localRecord = lab
     localRecord.managedLocal = try! ManagedLocalInstallation(root: "/example/installed", home: "/example/data", origin: lab.address)
-    catalog.replace(localRecord)
-    precondition(catalog.preferredID == office.id, "Adding a computer must preserve the existing default")
-    catalog.preferredID = lab.id
+    catalog.replace(localRecord); catalog.preferredID = lab.id
     var managed: SettingsContent!
-    var changedIDs: [String] = []
-    var repairIDs: [String] = []
-    var resetIDs: [String] = []
-    var removalIDs: [String] = []
-    @MainActor func refreshServices() { managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [office.id: "Ready", lab.id: "Unavailable"]) }
-    managed = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in },
+    var changedIDs: [String] = [], repairIDs: [String] = [], resetIDs: [String] = [], removalIDs: [String] = []
+    var opened: [(String, String)] = []
+    @MainActor func refreshServices() { managed.updateServices(catalog.services, preferredID: catalog.preferredID,
+        statuses: [office.id: "Ready", lab.id: "Unavailable"]) }
+    managed = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, preferenceChanged: { _ in },
         connectionAction: { action, id in
             changedIDs.append(id)
-            var record = catalog.services.first { $0.id == id }!
-            record.paused = action == .pause; catalog.replace(record); refreshServices()
+            var record = catalog.services.first { $0.id == id }!; record.paused = action == .pause
+            catalog.replace(record); refreshServices()
         }, selectService: { id in catalog.preferredID = id; refreshServices() },
         renameService: { id, name in
-            var record = catalog.services.first { $0.id == id }!; record.name = name
-            catalog.replace(record); refreshServices()
-        }, repairLocal: { id in repairIDs.append(id) }, resetLocal: { id in resetIDs.append(id) }, removeLocal: { id in removalIDs.append(id) }, connect: { address, _, name in
-            try catalog.register(address: address, name: name, reapproved: false); refreshServices()
-        }))
-    refreshServices(); managed.showConnection()
-    let managedTabs = managed.window!.contentView!.subviews.compactMap { $0 as? NSTabView }.first!
-    let page = managedTabs.tabViewItems[2].view!
-    let servicePicker = page.subviews.compactMap { $0 as? NSPopUpButton }.first!
-    let serviceButtons = page.subviews.compactMap { $0 as? NSButton }
-    let repair = managedTabs.tabViewItems[6].view!.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Repair Amplifier…" }!
-    let privacyButtons = managedTabs.tabViewItems[7].view!.subviews.compactMap { $0 as? NSButton }
-    let reset = privacyButtons.first { $0.title == "Reset…" }!
-    let remove = privacyButtons.first { $0.title == "Remove this account’s host…" }!
-    precondition(remove.isEnabled)
-    remove.performClick(nil)
-    precondition(removalIDs == [lab.id] && catalog.preferredID == lab.id)
-    precondition(reset.isEnabled)
-    reset.performClick(nil)
-    precondition(resetIDs == [lab.id] && catalog.preferredID == lab.id)
-    precondition(repair.isEnabled)
-    repair.performClick(nil)
-    precondition(repairIDs == [lab.id] && catalog.preferredID == lab.id && !catalog.services[1].paused,
-                 "Repair captures only the managed local selection, without changing its preferences")
-    managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [:], catalogError: "Saved computers are unavailable.")
-    NSApp.sendAction(repair.action!, to: repair.target, from: repair)
-    NSApp.sendAction(reset.action!, to: reset.target, from: reset)
-    NSApp.sendAction(remove.action!, to: remove.target, from: remove)
-    precondition(!remove.isEnabled && removalIDs == [lab.id])
-    precondition(!reset.isEnabled && resetIDs == [lab.id])
-    precondition(!repair.isEnabled && repairIDs == [lab.id], "Unreadable saved computers cannot authorize Repair")
+            var record = catalog.services.first { $0.id == id }!; record.name = name; catalog.replace(record); refreshServices()
+        }, openWorkspace: { address, name in opened.append((address, name)) },
+        repairLocal: { repairIDs.append($0) }, resetLocal: { resetIDs.append($0) }, removeLocal: { removalIDs.append($0) },
+        connect: { _, _, _ in preconditionFailure("Navigation never approves a connection") }))
+    refreshServices(); managed.showWindow(nil)
+    managed.present(section: .computers, service: office, nativeOnly: false)
+    precondition(catalog.preferredID == lab.id && local(managed)["canRepair"] as? Bool == false,
+                 "Viewing a remote computer neither retargets the default nor authorizes local maintenance")
+    refused { try act(managed, "repair") }
+    try! act(managed, "connection-default", ["id": office.id])
+    try! act(managed, "connection-disconnect", ["id": office.id])
+    precondition(catalog.preferredID == office.id && changedIDs == [office.id] && catalog.services[0].paused && !catalog.services[1].paused)
+    managed.present(section: .updates, service: localRecord, nativeOnly: true)
+    try! act(managed, "repair"); try! act(managed, "reset"); try! act(managed, "remove-host")
+    precondition(repairIDs == [lab.id] && resetIDs == [lab.id] && removalIDs == [lab.id])
+    managed.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [:], catalogError: "Saved computers are unreadable")
+    refused { try act(managed, "repair") }; refreshServices()
+    precondition(local(managed)["canRepair"] as? Bool == true)
+
+    try! act(managed, "connection-add")
+    precondition(!managed.readyForAppRestart && managed.window!.attachedSheet != nil,
+                 "An unfinished native address sheet stays in this app process")
     refreshServices()
-    precondition(repair.isEnabled)
-    precondition(serviceButtons.first { $0.title == "Use an access token…" }!.isEnabled &&
-                 serviceButtons.first { $0.title == "Connect" }!.isEnabled,
-                 "A fresh catalog read restores the ordinary connection controls")
-    let addressField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Amplifier address" }!
-    let nameField = page.subviews.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Service name" }!
-    precondition(servicePicker.numberOfItems == 2 && !addressField.isEnabled)
-    let makeDefault = serviceButtons.first { $0.accessibilityLabel() == "Make this computer the default" }!
-    precondition(catalog.preferredID == lab.id && !makeDefault.isEnabled)
-    servicePicker.selectItem(at: 0); NSApp.sendAction(servicePicker.action!, to: servicePicker.target, from: servicePicker)
-    precondition(repair.isEnabled && reset.isEnabled && remove.isEnabled)
-    NSApp.sendAction(remove.action!, to: remove.target, from: remove)
-    NSApp.sendAction(reset.action!, to: reset.target, from: reset)
-    NSApp.sendAction(repair.action!, to: repair.target, from: repair)
-    precondition(removalIDs == [lab.id, lab.id] && resetIDs == [lab.id, lab.id] && repairIDs == [lab.id, lab.id],
-                 "Actions explicitly labeled On this Mac keep the unique managed local target while viewing a remote computer")
-    precondition(catalog.preferredID == lab.id && addressField.stringValue == office.address && makeDefault.isEnabled,
-                 "Inspecting another computer must not change the default destination")
-    refreshServices()
-    precondition(catalog.preferredID == lab.id && servicePicker.indexOfSelectedItem == 0,
-                 "A status refresh preserves the management selection independently of the default")
-    makeDefault.performClick(nil)
-    precondition(catalog.preferredID == office.id && !makeDefault.isEnabled && makeDefault.title == "Default")
-    let servicePause = serviceButtons.first { $0.title == "Disconnect" }!
-    servicePause.performClick(nil)
-    precondition(changedIDs == [office.id] && catalog.services[0].paused && !catalog.services[1].paused)
-    servicePause.performClick(nil)
-    serviceButtons.first { $0.title == "Add…" }!.performClick(nil)
-    precondition(repair.isEnabled, "Editing an address cannot replace the unique managed local Repair target")
-    addressField.stringValue = "https://third.example"; nameField.stringValue = "Third service"
-    refreshServices()
-    precondition(addressField.stringValue == "https://third.example" && nameField.stringValue == "Third service" && addressField.isEnabled)
-    precondition(!servicePause.isEnabled && !serviceButtons.first { $0.title == "Forget…" }!.isEnabled && !makeDefault.isEnabled)
-    serviceButtons.first { $0.title == "Use an access token…" }!.performClick(nil)
-    serviceButtons.first { $0.title == "Connect" }!.performClick(nil)
-    precondition(catalog.services.count == 3 && servicePicker.indexOfSelectedItem == 2 && !addressField.isEnabled)
-    precondition(catalog.preferredID == office.id, "Adding through Settings must not change the default")
-    precondition(catalog.services[0].id == office.id && catalog.services[1].id == lab.id)
-    nameField.stringValue = "Renamed"; serviceButtons.first { $0.title == "Rename" }!.performClick(nil)
-    precondition(catalog.services[2].name == "Renamed" && catalog.services[2].address == "https://third.example")
-    precondition(catalog.preferredID == office.id, "Renaming must not change the default")
+    precondition(managed.window!.attachedSheet != nil && opened.isEmpty && catalog.services.count == 2,
+                 "A status refresh neither dismisses an unfinished address nor grants access")
+    finishSheet(managed, answer: .alertSecondButtonReturn)
+    precondition(managed.readyForAppRestart && opened.isEmpty && catalog.preferredID == office.id)
+    try! act(managed, "connection-open", ["id": lab.id])
+    precondition(opened.count == 1 && opened[0].0 == lab.address && catalog.preferredID == office.id)
+    managed.close()
     let multiComposer = TempoComposer(chats: [("a", "Office · New chat"), ("b", "Local · New chat")], anchor: window.frame, includesDefaultNewChat: false)
     multiComposer.target.selectItem(at: 1); multiComposer.editor.string = "Unsent draft"
     multiComposer.updateChoices([("a", "Office · New chat"), ("c", "Third · New chat")])
@@ -785,12 +726,8 @@ MainActor.assumeIsolated {
                  "Unconfirmed delivery belongs to the pending journal entry, never a new unsent draft")
     uncertainComposer.close()
     print("PASS: hidden native draft restoration, exact destination, save refusal, explicit reopen and no delivery replay")
-    let reopened = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: {_ in}, connect: {_,_,_ in}))
-    precondition(reopened.view.subviews.compactMap { $0 as? NSTabView }.first?.selectedTabViewItem?.identifier as? String == "connection", "Restore last settings pane")
-    preferences.removeObject(forKey: "endpoint"); preferences.set(0, forKey: "settingsPane")
-    let catalogOnlySettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in }, connect: { _, _, _ in }))
-    catalogOnlySettings.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [:])
-    precondition(catalogOnlySettings.view.subviews.compactMap { $0 as? NSTabView }.first?.selectedTabViewItem?.identifier as? String == "appearance", "Catalog-only users retain their last pane")
+    let reopened = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, preferenceChanged: {_ in}, connect: {_,_,_ in}))
+    precondition(pref(reopened)["tempoPalette"] as? String == "cyan-amber", "Reopening reads the existing preference owner")
     precondition(TempoControls.statusSymbol(attention: false, working: false) == nil)
     precondition(TempoControls.statusSymbol(attention: true, working: false) != TempoControls.statusSymbol(attention: false, working: true))
     precondition(TempoControls.statusImage(attention: true, working: true) != nil)
@@ -828,85 +765,43 @@ MainActor.assumeIsolated {
     precondition(surface.handle.activeAnimations.isEmpty, "Offline must clear stale work and attention")
     var serviceActions: [String] = []
     var appChecks = 0, amplifierUpdates = 0; var automaticChanges: [Bool] = []
-    let unifiedSettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil },
-        preferenceChanged: { _ in },
-        localServiceAction: { serviceActions.append($0) }, checkDesktopUpdate: { appChecks += 1 },
-        desktopUpdateState: { (true, false) }, automaticDesktopUpdates: { automaticChanges.append($0) },
+    let unifiedSettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil,
+        preferenceChanged: { _ in }, localServiceAction: { serviceActions.append($0) }, checkDesktopUpdate: { appChecks += 1 }, checkAmplifierUpdate: { appChecks += 1 },
+        desktopUpdateState: { (true, false, "Desktop app is current") }, automaticDesktopUpdates: { automaticChanges.append($0) },
         updateAmplifier: { amplifierUpdates += 1 }, maintenanceState: { ("You're up to date", true) },
         connect: { _, _, _ in preconditionFailure("Settings navigation must not connect or grant access") }))
-    unifiedSettings.updateServices([], preferredID: nil, statuses: [:])
-    unifiedSettings.updateLocalService("This Mac: no managed local service", actions: [], hostAvailable: false)
-    unifiedSettings.showWindow(nil)
-    let openSettingsWindow = unifiedSettings.window!
     unifiedSettings.updateServices(catalog.services, preferredID: lab.id, statuses: [:])
-    unifiedSettings.setContext(localRecord)
-    unifiedSettings.showSection(.updates)
-    let integratedTabs = unifiedSettings.window!.contentView!.subviews.compactMap { $0 as? NSTabView }.first!
-    let updatesPage = integratedTabs.tabViewItems[6].view!
-    let updateButtons = updatesPage.subviews.compactMap { $0 as? NSButton }
-    let start = updateButtons.first { $0.identifier?.rawValue == "start" }!
-    let stop = updateButtons.first { $0.identifier?.rawValue == "stop" }!
-    let restart = updateButtons.first { $0.identifier?.rawValue == "restart" }!
-    precondition(start.isHidden && stop.isHidden && restart.isHidden,
-                 "Saving a local registration alone never claims its service is ready")
+    unifiedSettings.setContext(localRecord); unifiedSettings.showWindow(nil)
+    let openSettingsWindow = unifiedSettings.window!
     unifiedSettings.updateLocalService("This Mac: checking service…", actions: [], hostAvailable: false)
-    precondition(serviceActions.isEmpty)
+    precondition(local(unifiedSettings)["state"] as? String == "unknown" && serviceActions.isEmpty)
+    refused { try act(unifiedSettings, "service-start") }
     unifiedSettings.updateLocalService("This Mac: running", actions: ["stop", "restart"], hostAvailable: true)
-    precondition(unifiedSettings.window === openSettingsWindow && openSettingsWindow.isVisible
-                 && integratedTabs.selectedTabViewItem?.identifier as? String == "updates"
-                 && start.isHidden && !stop.isHidden && !restart.isHidden && serviceActions.isEmpty,
-                 "A status observation refreshes embedded controls without reopening or sending a command")
+    precondition(local(unifiedSettings)["canStop"] as? Bool == true && local(unifiedSettings)["canStart"] as? Bool == false)
+    precondition(unifiedSettings.window === openSettingsWindow && openSettingsWindow.isVisible && serviceActions.isEmpty,
+                 "A status observation never reopens the window or sends a command")
     unifiedSettings.updateLocalService("This Mac: stopped", actions: ["start"], hostAvailable: false)
-    precondition(!start.isHidden && stop.isHidden && restart.isHidden)
-    start.performClick(nil)
-    NSApp.sendAction(stop.action!, to: stop.target, from: stop)
-    precondition(serviceActions == ["start"], "Only the applicable explicit service action is admitted")
+    try! act(unifiedSettings, "service-start"); refused { try act(unifiedSettings, "service-stop") }
+    precondition(serviceActions == ["start"])
     let beforePresentation = preferences.dictionaryRepresentation() as NSDictionary
-    for group in WorkspaceSettingsSection.allCases {
-        unifiedSettings.present(section: group, service: office, nativeOnly: false)
-    }
+    for group in WorkspaceSettingsSection.allCases { unifiedSettings.present(section: group, service: office, nativeOnly: false) }
     precondition(beforePresentation.isEqual(to: preferences.dictionaryRepresentation()),
-                 "Mounted group presentation never writes settingsPane or any native preference")
-    let onlineChoice = unifiedSettings.view.subviews.compactMap { $0 as? NSPopUpButton }
-        .first { $0.accessibilityIdentifier() == "localSettingsGroups" }!
-    precondition(onlineChoice.isHidden, "Only the web sidebar chooses online groups")
-    onlineChoice.selectItem(at: 0); NSApp.sendAction(onlineChoice.action!, to: onlineChoice.target, from: onlineChoice)
-    precondition(integratedTabs.selectedTabViewItem?.identifier as? String == "privacy",
-                 "A hidden native chooser cannot override mounted web presentation")
+                 "Online Settings navigation never writes native preferences")
+    refused { try act(unifiedSettings, "service-start") }
     unifiedSettings.present(section: .general, service: nil, nativeOnly: true)
-    precondition(!onlineChoice.isHidden && integratedTabs.selectedTabViewItem?.identifier as? String == "general")
     precondition(beforePresentation.isEqual(to: preferences.dictionaryRepresentation()))
-    unifiedSettings.showSection(.updates)
-    updateButtons.first { $0.title == "Check for updates" }!.performClick(nil)
-    precondition(appChecks == 1)
-    updateButtons.first { $0.title == "Update Amplifier" }!.performClick(nil)
-    precondition(amplifierUpdates == 1)
-    precondition(unifiedSettings.readyForAppRestart)
-    unifiedSettings.enterAddress()
-    let computersPage = integratedTabs.tabViewItems[2].view!
-    let restartAddress = computersPage.subviews.compactMap { $0 as? NSTextField }
-        .first { $0.accessibilityLabel() == "Amplifier address" }!
-    restartAddress.stringValue = "https://unfinished.example.test"
-    precondition(!unifiedSettings.readyForAppRestart, "Unsubmitted connection edits stay in this app process")
-    restartAddress.stringValue = ""
-    precondition(unifiedSettings.readyForAppRestart)
-    let automatic = updateButtons.first { $0.title == "Automatically check for desktop app updates" }!
-    automatic.performClick(nil)
-    precondition(automaticChanges == [true])
-    unifiedSettings.updateServices([], preferredID: nil, statuses: [:])
+    try! act(unifiedSettings, "update-check"); try! act(unifiedSettings, "update-install")
+    try! act(unifiedSettings, "update-automatic", ["value": true])
+    precondition(appChecks == 1 && amplifierUpdates == 1 && automaticChanges == [true])
     unifiedSettings.close()
     var secondLocal = try! RegisteredService(address: "https://second-local.example.test", name: "Other local installation")
     secondLocal.managedLocal = try! ManagedLocalInstallation(root: "/example/second-installation", home: "/example/second-data", origin: secondLocal.address)
-    let ambiguous = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { _, _, _ in nil }, preferenceChanged: { _ in },
+    let ambiguous = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, preferenceChanged: { _ in },
         repairLocal: { _ in preconditionFailure("An ambiguous local installation must not be guessed") }, connect: { _, _, _ in }))
     ambiguous.updateServices([office, localRecord, secondLocal], preferredID: office.id, statuses: [:])
-    ambiguous.setContext(office); ambiguous.showSection(.updates)
-    let ambiguousTabs = ambiguous.window!.contentView!.subviews.compactMap { $0 as? NSTabView }.first!
-    let ambiguousRepair = ambiguousTabs.tabViewItems[6].view!.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Repair Amplifier…" }!
-    precondition(!ambiguousRepair.isEnabled)
-    NSApp.sendAction(ambiguousRepair.action!, to: ambiguousRepair.target, from: ambiguousRepair)
-    ambiguous.close()
-    print("PASS: same-window native content, six offline groups, read-only mounted groups, service controls and ambiguous-owner refusal")
+    precondition(local(ambiguous)["canRepair"] as? Bool == false)
+    refused { try act(ambiguous, "repair") }; ambiguous.close()
+    print("PASS: one shared Settings surface, explicit native actions, current revisions, saved connection identity and offline service controls")
     print("PASS: six shapes, exposed color swatches and glass choices, combined work/attention, hidden/offline animation suspension")
     print("PASS: avatar and preferences apply immediately; editing connection fields does not connect")
     window.orderOut(nil)
@@ -946,22 +841,11 @@ MainActor.assumeIsolated {
             canvas.cacheDisplay(in: canvas.bounds, to: rep)
             try! rep.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent(dark ? "tempo-controls-dark.png" : "tempo-controls-light.png"))
             preview.orderOut(nil)
-            let styledSettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil, artwork: { name, palette, finish in
-                let url = atlasURL.deletingLastPathComponent().appendingPathComponent(AvatarAppearance.resourceName(name, finish: finish) + ".png")
-                guard let atlas = NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                      let image = Optional(AvatarAppearance.thumbnail(atlas, palette: palette, shape: name)) else { return nil }
-                return image
-            }, preferenceChanged: { _ in }, connect: { _, _, _ in }))
-            styledSettings.updateServices(catalog.services, preferredID: catalog.preferredID, statuses: [office.id: "Ready", lab.id: "Unavailable"])
-            styledSettings.showConnection()
             let styledComposer = TempoComposer(chats: [("chat-1", "Planning a trip")], anchor: window.frame)
-            for (name, sample) in [("settings", styledSettings.window!), ("composer", styledComposer.window!)] {
+            for (name, sample) in [("composer", styledComposer.window!)] {
                 sample.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 sample.setFrameOrigin(NSPoint(x: -10000, y: -10000)); sample.orderFrontRegardless()
                 let content = sample.contentView!
-                if name == "settings" {
-                    sample.backgroundColor = .windowBackgroundColor
-                }
                 content.layoutSubtreeIfNeeded()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.1))
                 let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
