@@ -1,7 +1,42 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+tempo_mode=${1:-distribution}
+case "$tempo_mode" in
+  --development|--for-composition|distribution) ;;
+  --help|-h)
+    echo 'Usage: bash build-app.sh [--development|--for-composition]'
+    echo '  --development     Incremental debug app for this Mac; no tests or release artifacts.'
+    echo '  --for-composition Tests and universal app staging; sign only the final complete app.'
+    echo '  no option         Tests and universal app, ZIP and DMG distribution artifacts.'
+    exit 0 ;;
+  *) echo 'Unknown build option. Use --help.' >&2; exit 2 ;;
+esac
+[[ $# -le 1 ]] || { echo 'Choose one build mode.' >&2; exit 2; }
 [[ "$(uname -s)" == Darwin ]] || { echo 'Build this app on macOS.' >&2; exit 1; }
+if [[ "$tempo_mode" == --development ]]; then
+    # SwiftPM keeps this checkout's incremental native build and pinned Sparkle
+    # dependency. Local iteration does not need a release or signing account.
+    tempo_arch=$(uname -m)
+    case "$tempo_arch" in arm64|x86_64) ;; *) echo 'Unsupported development architecture.' >&2; exit 1 ;; esac
+    swift build -c debug --arch "$tempo_arch" --product Amplifier
+    tempo_bin=$(swift build -c debug --arch "$tempo_arch" --show-bin-path)
+    tempo_output="$PWD/dist/development"
+    tempo_app="$tempo_output/Amplifier.app"
+    mkdir -p "$tempo_output"
+    rm -rf "$tempo_app"
+    # A developer's inherited release environment cannot turn this fast build
+    # into a signed/public update or an Apple notarization submission.
+    export AMPLIFIER_SIGNING_IDENTITY=- AMPLIFIER_REQUIRE_NOTARIZATION=0
+    export AMPLIFIER_UPDATE_FEED_URL= AMPLIFIER_UPDATE_PUBLIC_KEY=
+    python3 scripts/stage-desktop-app.py --app "$tempo_app" --binaries "$tempo_bin" \
+      --framework .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework \
+      --development-architecture "$tempo_arch" --metadata-directory "$tempo_output"
+    bash sign-app.sh "$tempo_app"
+    echo "Development app: $tempo_app"
+    echo 'Run affected tests separately. This local app is not a qualified distribution.'
+    exit 0
+fi
 swift test
 # Reuse only the debug modules/objects built by the successful native tests.
 tempo_check_dir=$(mktemp -d)
@@ -95,15 +130,21 @@ python3 scripts/stage-desktop-app.py --app "$companion_app" --binaries "$compani
   --metadata-directory "$PWD/dist"
 tempo_archs=$(lipo -archs "$companion_app/Contents/MacOS/Amplifier")
 [[ " $tempo_archs " == *" arm64 "* && " $tempo_archs " == *" x86_64 "* ]] || { echo "Missing universal architecture." >&2; exit 1; }
+# Reuse this exact compiled check for paired installed-client restoration in
+# disposable Macs. It is not included in the app or consumer installer.
+cp "$tempo_check_dir/package-application-check" "$PWD/dist/package-application-check"
+if [[ "$tempo_mode" == --for-composition ]]; then
+    # Composition changes this container. Signing/notarizing it first would
+    # qualify discarded bytes; the full-package owner signs the final app once.
+    echo "Staged for complete-package composition: $companion_app"
+    exit 0
+fi
 bash sign-app.sh "$companion_app"
 ditto -c -k --keepParent "$companion_app" "$PWD/dist/Amplifier-macOS.zip"
 if [[ "${AMPLIFIER_REQUIRE_NOTARIZATION:-0}" == 1 ]]; then
     bash notarize-app.sh "$companion_app" "$PWD/dist/Amplifier-macOS.zip"
 fi
 bash scripts/package-dmg.sh
-# Reuse this exact compiled check for paired installed-client restoration in
-# disposable Macs. It is not included in the app or consumer installer.
-cp "$tempo_check_dir/package-application-check" "$PWD/dist/package-application-check"
 # The signed release uses this same list; the development-only check is bound
 # by its retained Actions artifact, not a consumer download checksum.
 (cd dist && shasum -a 256 Amplifier-macOS.zip Amplifier-macOS.dmg > SHA256SUMS)

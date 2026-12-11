@@ -27,6 +27,26 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode_26.3.app
       - name: Test and build universal development app
         run: bash build-app.sh
+      - name: Verify the incremental local development command
+        run: |
+          python3 - <<'PY'
+          import json, platform, subprocess, time
+          from pathlib import Path
+          timings = {}
+          for phase in ('first', 'warm'):
+              started = time.monotonic()
+              subprocess.run(['bash', 'build-app.sh', '--development'], check=True)
+              timings[phase] = round(time.monotonic() - started, 3)
+          metadata = json.loads(Path('dist/development/BUILD-INFO.json').read_text())
+          assert metadata['architectures'] == [platform.machine()]
+          assert metadata['updateFeed'] is None
+          assert metadata['notarizationRequired'] is False
+          Path('dist/development-build-timing.json').write_text(json.dumps({
+              'seconds': timings, 'source': metadata['sourceRevision'],
+              'scope': 'Local ad-hoc build; SwiftPM dependencies and debug test modules already present'
+          }, indent=2) + '\n')
+          print(json.dumps(timings))
+          PY
       - name: Build the reusable standalone host setup
         run: bash scripts/build-host-setup.sh
       - name: Compile universal online Installer and check native package tools without installing
@@ -42,6 +62,7 @@ jobs:
             dist/SHA256SUMS
             dist/BUILD-INFO.json
             dist/CLIENT-INFO.json
+            dist/development-build-timing.json
             dist/Amplifier-Host-Setup-template.zip
             dist/package-application-check
           if-no-files-found: error
