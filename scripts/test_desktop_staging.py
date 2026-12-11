@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,38 @@ OWNER = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(OWNER)
 
 
 class DesktopStagingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        self.settings = Path(temporary.name)
+        (self.settings / 'assets').mkdir()
+        (self.settings / 'native-settings.html').write_text('<script type="module" src="./assets/settings.js"></script>')
+        (self.settings / 'assets/settings.js').write_text('window.settingsReady = true;')
+        (self.settings / 'build.json').write_text(json.dumps({'version': '0.3.3', 'id': 'd' * 16}))
+        self.environment = {'AMPLIFIER_SETTINGS_DIRECTORY': str(self.settings), 'AMPLIFIER_SETTINGS_SOURCE': 'c' * 40}
+
+    def test_shared_settings_requires_complete_exact_input_and_canonical_receipt(self):
+        with self.assertRaisesRegex(ValueError, 'Provide the prepared'):
+            OWNER.settings_input(None)
+        with self.assertRaisesRegex(ValueError, 'exact shared client source'):
+            OWNER.settings_input(self.settings)
+        files, metadata = OWNER.settings_input(self.settings, 'c' * 40)
+        self.assertEqual(metadata['sourceRevision'], 'c' * 40)
+        self.assertEqual({name for _, name in files}, {'native-settings.html', 'build.json', 'assets/settings.js'})
+        receipt = {'source': {'repository': 'https://github.com/microsoft/amplifier-client-web', 'revision': 'c' * 40},
+            'build': json.loads((self.settings / 'build.json').read_text()),
+            'assets': {name: {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'bytes': path.stat().st_size}
+                       for path, name in files}}
+        (self.settings / 'client-component.json').write_text(json.dumps(receipt))
+        self.assertEqual(OWNER.settings_input(self.settings)[1]['sourceRevision'], 'c' * 40)
+        with self.assertRaisesRegex(ValueError, 'selected client source'):
+            OWNER.settings_input(self.settings, 'e' * 40)
+        (self.settings / 'assets/settings.js').write_text('different')
+        with self.assertRaisesRegex(ValueError, 'differs from its canonical receipt'):
+            OWNER.settings_input(self.settings)
+        (self.settings / 'native-settings.html').unlink()
+        with self.assertRaisesRegex(ValueError, 'native-settings.html'):
+            OWNER.settings_input(self.settings, 'c' * 40)
+
     def test_signed_consumer_app_requires_the_existing_update_configuration(self):
         self.assertEqual(OWNER.validate_updates({}, required=False), {})
         with self.assertRaises(ValueError):
@@ -43,7 +76,7 @@ class DesktopStagingTests(unittest.TestCase):
                 with patch.object(OWNER.subprocess, 'run') as run, \
                         patch.object(OWNER.subprocess, 'check_output', return_value='x86_64 arm64\n'):
                     metadata = OWNER.stage(destination, binaries=binaries, framework=framework,
-                        source='a' * 40, environment={})
+                        source='a' * 40, environment=self.environment)
                 contents = destination / 'Contents'
                 self.assertEqual((contents / 'MacOS/Amplifier').read_bytes(), b'native executable')
                 self.assertEqual((contents / 'MacOS/Amplifier').stat().st_mode & 0o777, 0o755)
@@ -55,6 +88,9 @@ class DesktopStagingTests(unittest.TestCase):
                 self.assertEqual(json.loads((contents / 'Resources/BUILD-INFO.json').read_bytes()), metadata)
                 self.assertEqual(metadata['sourceRevision'], 'a' * 40)
                 self.assertEqual(metadata['architectures'], ['arm64', 'x86_64'])
+                self.assertEqual(metadata['sharedSettings']['sourceRevision'], 'c' * 40)
+                self.assertEqual((contents / 'Resources/Settings/native-settings.html').read_bytes(),
+                                 (self.settings / 'native-settings.html').read_bytes())
                 self.assertEqual(run.call_count, 2)
                 self.assertTrue(str(run.call_args_list[0].args[0][1]).endswith('package-app-icon.py'))
                 self.assertTrue(str(run.call_args_list[1].args[0][1]).endswith('configure-updates.py'))
@@ -81,13 +117,13 @@ class DesktopStagingTests(unittest.TestCase):
                             patch.object(OWNER.subprocess, 'check_output', return_value=actual) as inspect:
                         if accepted:
                             metadata = OWNER.stage(destination, binaries=binaries, framework=framework,
-                                source='b' * 40, environment={}, development_architecture=selected)
+                                source='b' * 40, environment=self.environment, development_architecture=selected)
                             self.assertEqual(metadata['architectures'], [selected])
                             inspect.assert_called_once_with(['lipo', '-archs', str(binaries / 'Amplifier')], text=True)
                         else:
                             with self.assertRaises(ValueError):
                                 OWNER.stage(destination, binaries=binaries, framework=framework,
-                                    source='b' * 40, environment={}, development_architecture=selected)
+                                    source='b' * 40, environment=self.environment, development_architecture=selected)
                             self.assertFalse(destination.exists())
             with self.assertRaisesRegex(ValueError, 'universal'):
                 OWNER.stage(root / 'release.app', binaries=binaries, framework=framework,

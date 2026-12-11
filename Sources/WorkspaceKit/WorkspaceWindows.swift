@@ -4,12 +4,18 @@ import WebKit
 import CryptoKit
 import ClientCore
 
-/// In-process native content only; no preference values cross the web bridge.
+/// One shared Settings renderer, with existing native owners behind a closed interface.
 @MainActor public struct WorkspaceLocalSettings {
     public let view: NSView
     public let present: (WorkspaceSettingsSection?, RegisteredService?, Bool) -> Void
-    public init(view: NSView, present: @escaping (WorkspaceSettingsSection?, RegisteredService?, Bool) -> Void) {
-        self.view = view; self.present = present
+    public let read: (RegisteredService?) -> [String: Any]
+    public let perform: (String, [String: Any]) throws -> [String: Any]
+    public let observe: (@escaping () -> Void) -> Void
+    public init(view: NSView, present: @escaping (WorkspaceSettingsSection?, RegisteredService?, Bool) -> Void,
+                read: @escaping (RegisteredService?) -> [String: Any] = { _ in [:] },
+                perform: @escaping (String, [String: Any]) throws -> [String: Any] = { _, _ in [:] },
+                observe: @escaping (@escaping () -> Void) -> Void = { _ in }) {
+        self.view = view; self.present = present; self.read = read; self.perform = perform; self.observe = observe
     }
 }
 
@@ -126,16 +132,11 @@ import ClientCore
             window.center(); window.isReleasedWhenClosed = false
             emptyWindow = SettingsWindowController(window: window)
             let settings = makeLocalSettings(window); emptySettings = settings
-            let scroll = NSScrollView(frame: window.contentView!.bounds)
-            scroll.hasVerticalScroller = true; scroll.autoresizingMask = [.width, .height]
-            scroll.documentView = settings.view; window.contentView = scroll
-        }
-        emptySettings?.present(section, selected, true)
-        if let scroll = emptyWindow?.window?.contentView as? NSScrollView, let document = scroll.documentView {
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, document.bounds.height - scroll.contentView.bounds.height)))
-            scroll.reflectScrolledClipView(scroll.contentView)
+            settings.view.frame = window.contentView!.bounds
+            settings.view.autoresizingMask = [.width, .height]; window.contentView = settings.view
         }
         emptyWindow?.showWindow(nil); emptyWindow?.window?.makeKeyAndOrderFront(nil)
+        emptySettings?.present(section, selected, true)
         NSApp.activate(ignoringOtherApps: true)
     }
     public var focusedService: RegisteredService? {
@@ -358,7 +359,7 @@ import ClientCore
     private var webTop: NSLayoutConstraint?
     private let makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)?
     private var localSettings: WorkspaceLocalSettings?
-    private var settingsScroll: NSScrollView?
+    private var settingsView: NSView?
     private var settingsConstraints: [NSLayoutConstraint] = []
     private(set) var settingsPresentation = WorkspaceSettingsPresentation.hidden
     private(set) var nativeSettingsVisible = false
@@ -459,7 +460,7 @@ import ClientCore
         onClose = nil; onDownloadsChanged = nil; onManage = nil; onPopup = nil
         pages.values.forEach { $0.closeForSoftwareRemoval() }
         retiredDownloadPages.forEach { $0.closeForSoftwareRemoval() }
-        localSettings = nil; settingsScroll = nil
+        localSettings = nil; settingsView = nil
         close(); window?.delegate = nil; window?.contentView = nil; window = nil
         pages.removeAll(); retiredDownloadPages.removeAll()
     }
@@ -492,12 +493,30 @@ import ClientCore
         guard let window, let makeLocalSettings else { return false }
         if localSettings == nil {
             let content = makeLocalSettings(window); localSettings = content
-            let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.isHidden = true
-            scroll.translatesAutoresizingMaskIntoConstraints = false; scroll.documentView = content.view
-            scroll.setAccessibilityLabel("Settings on this Mac")
-            window.contentView?.addSubview(scroll); settingsScroll = scroll
+            let view = content.view; view.isHidden = true; view.translatesAutoresizingMaskIntoConstraints = false
+            window.contentView?.addSubview(view); settingsView = view
+            content.observe { [weak self] in
+                guard let self, !self.nativeSettingsVisible, self.accepts(self.active), let settings = self.localSettings else { return }
+                self.active.settingsBridge?.publish(settings.read(self.registrations.first { self.destination.matches($0) }))
+            }
         }
         return true
+    }
+    func readSettings(for page: WorkspacePage) throws -> [String: Any] {
+        guard accepts(page), purpose == .work, !nativeSettingsVisible, page.status.isEmpty,
+              let service = registrations.first(where: { page.destination.matches($0) }),
+              prepareSettings(), let localSettings else { throw SettingsAccess.unavailable }
+        return localSettings.read(service)
+    }
+    func performSettings(for page: WorkspacePage, action: String, arguments: [String: Any]) throws -> [String: Any] {
+        guard case .group = settingsPresentation else { throw SettingsAccess.unavailable }
+        _ = try readSettings(for: page)
+        guard let localSettings else { throw SettingsAccess.unavailable }
+        return try localSettings.perform(action, arguments)
+    }
+    private enum SettingsAccess: Error, LocalizedError {
+        case unavailable
+        var errorDescription: String? { "Open Settings for this computer to continue." }
     }
     func showNativeSettings(_ section: WorkspaceSettingsSection? = nil) {
         guard prepareSettings() else { return }
@@ -506,13 +525,8 @@ import ClientCore
         active.chrome.deactivate(); fallbackChrome()
         settingsRequested = true; nativeSettingsVisible = true
         if let section { localSection = section }
+        layoutSettings()
         localSettings?.present(localSection, registrations.first { destination.matches($0) }, true)
-        layoutSettings(); scrollSettingsToTop()
-    }
-    private func scrollSettingsToTop() {
-        guard let scroll = settingsScroll, let document = scroll.documentView else { return }
-        let y = document.isFlipped ? 0 : max(0, document.bounds.height - scroll.contentView.bounds.height)
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView)
     }
     func presentSettings(_ presentation: WorkspaceSettingsPresentation) {
         guard purpose == .work, !active.retired, active.status.isEmpty else { return }
@@ -526,7 +540,7 @@ import ClientCore
             guard prepareSettings() else { return }
             localSettings?.present(section, registrations.first { destination.matches($0) }, false)
         }
-        layoutSettings(); scrollSettingsToTop()
+        layoutSettings()
     }
     func clearSettingsPresentation() {
         settingsPresentation = .hidden; nativeSettingsVisible = false
@@ -534,42 +548,22 @@ import ClientCore
     }
     private func layoutSettings() {
         guard let content = window?.contentView else { return }
-        let groupVisible: Bool
-        if case .group = settingsPresentation { groupVisible = true } else { groupVisible = false }
-        let visible = localSettings != nil && (nativeSettingsVisible || groupVisible)
-        let nativeOnly = visible && nativeSettingsVisible
-        settingsScroll?.isHidden = !visible
-        webView.isHidden = active.retired || nativeOnly
-        let beside = visible && !nativeOnly && content.bounds.width >= 1180
-        let height = min(320, content.bounds.height * 0.45)
-        let key = "\(visible)-\(nativeOnly)-\(beside)-\(visible && !nativeOnly && !beside ? height : 0)"
+        let visible = localSettings != nil && nativeSettingsVisible
+        settingsView?.isHidden = !visible
+        webView.isHidden = active.retired || visible
+        let key = "\(visible)"
         guard lastSettingsLayout != key else { return }
         lastSettingsLayout = key
         NSLayoutConstraint.deactivate(webConstraints + settingsConstraints)
-        webConstraints = [webView.leadingAnchor.constraint(equalTo: content.leadingAnchor)]
+        webConstraints = [webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
         settingsConstraints = []
-        if visible, let scroll = settingsScroll {
-            settingsConstraints = [scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                                   scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
-            if nativeOnly {
-                settingsConstraints += [scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                    scroll.topAnchor.constraint(equalTo: content.topAnchor)]
-                webConstraints += [webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                    webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
-            } else if beside {
-                settingsConstraints += [scroll.widthAnchor.constraint(equalToConstant: 540),
-                    scroll.topAnchor.constraint(equalTo: content.topAnchor, constant: 48)]
-                webConstraints += [webView.trailingAnchor.constraint(equalTo: scroll.leadingAnchor),
-                    webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
-            } else {
-                settingsConstraints += [scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                    scroll.heightAnchor.constraint(equalToConstant: height)]
-                webConstraints += [webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                    webView.bottomAnchor.constraint(equalTo: scroll.topAnchor)]
-            }
-        } else {
-            webConstraints += [webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                               webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
+        if let settingsView {
+            settingsConstraints = [settingsView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                settingsView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                settingsView.topAnchor.constraint(equalTo: content.topAnchor),
+                settingsView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
         }
         NSLayoutConstraint.activate(webConstraints + settingsConstraints)
         content.layoutSubtreeIfNeeded(); active.chrome.updateGeometry()
@@ -778,6 +772,7 @@ import ClientCore
     let webView: WKWebView
     let chrome: WorkspaceChrome
     let restart: WorkspaceViewRestart
+    private(set) var settingsBridge: WorkspaceSettingsBridge?
     weak var owner: WorkspaceWindow?
     private(set) var retired = false
     private(set) var status = ""
@@ -818,6 +813,23 @@ import ClientCore
         restart.install(in: configuration, destination: destination)
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init(); chrome.page = self; webView.navigationDelegate = self; webView.uiDelegate = self
+        if settingsSupported {
+            let bridge = WorkspaceSettingsBridge(documentURL: destination.url,
+                read: { [weak self] in
+                    guard let self, let owner = self.owner else { throw NSError(domain: "Settings", code: 1) }
+                    return try owner.readSettings(for: self)
+                }, perform: { [weak self] action, arguments in
+                    guard let self, let owner = self.owner else { throw NSError(domain: "Settings", code: 1) }
+                    return try owner.performSettings(for: self, action: action, arguments: arguments)
+                })
+            bridge.webView = webView
+            bridge.documentRevision = { [weak self] in self?.documentRevision ?? -1 }
+            bridge.isCurrent = { [weak self] in
+                guard let self else { return false }
+                return self.owner?.accepts(self) == true && self.owner?.nativeSettingsVisible == false
+            }
+            bridge.install(in: webView.configuration); settingsBridge = bridge
+        }
         webView.allowsBackForwardNavigationGestures = true
         webView.setAccessibilityLabel("Amplifier workspace on " + destination.title)
     }

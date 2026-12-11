@@ -1,5 +1,36 @@
 # Contract and host compatibility record
 
+## Shared Settings surface candidate (2026-12-11)
+
+The paired web client owns the online Settings surface and the reusable local
+`native-settings.html` entry, from one source/build. Native packaging supplies
+those exact built assets; it does not copy or author a second Settings UI.
+`amplifierSettings` v1 has `read()` and `perform(action, args)`, both returning a
+nonsecret snapshot. Explicit actions and argument types are defined in
+`WorkspaceSettingsRequest`; a snapshot revision fences stale controls.
+`amplifier-settings-changed` supplies updated observations, and offline native
+menu navigation uses `amplifier-settings-navigate` with one six-group name.
+
+The window presentation interface remains separate and presentation-only. Native
+reads/actions require its exact active root document and registration, or the
+packaged local file; subframes, other URLs and retired/inactive host documents
+are refused. Local service mutations additionally require the exact managed
+local context. Native sheets retain all credentials and consequential approval.
+The reviewed web source is `40a75c310f72cd1697d432ffd994eec47d0ab3d0`
+(the same tree as tested `e12647c971562dd2a284bc0bf268500873724b7d`).
+Its offline entry loads the same Settings components as a classic bundle, because
+an external module did not execute under WebKit's ordinary local-file loading.
+No local server, private WebKit setting or duplicate presentation was added.
+Native builds reuse the exact published assets named in
+`shared-settings.source.json`; the staging owner verifies their source and hashes.
+
+At native `6fdf396fd1d09c430203a502ab1323845253346f`, actual macOS compilation
+and request tests passed. An offscreen, nonpersistent WebKit instance rendered
+General, Updates and Computers with the production bridge and synthetic native
+state, then completed a preference action. It made no network request or action
+on opening. This qualifies local resource loading and the bridge, not window
+focus, the user's installation, real service operations or installed adoption.
+
 ## Saved installation channel source candidate (2026-12-11)
 
 Complete apps read the person's channel through the exact managed installation's

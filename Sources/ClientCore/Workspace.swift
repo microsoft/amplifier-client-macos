@@ -23,6 +23,10 @@ public enum WorkspaceSettingsSection: String, CaseIterable {
         }
     }
 
+    public var presentationGroup: String {
+        switch self { case .general: "general"; case .ai: "ai"; default: rawValue }
+    }
+
     public var title: String {
         switch self {
         case .general: "General"

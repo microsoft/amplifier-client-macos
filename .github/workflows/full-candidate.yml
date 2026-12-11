@@ -91,6 +91,11 @@ jobs:
               output.write('AMPLIFIER_NOTARY_RECEIPTS_DIR=' + os.environ['RUNNER_TEMP'] + '/full-notary-receipts\n')
           PY
           sudo xcode-select -s /Applications/Xcode_26.3.app
+      - name: Reuse the selected published Settings assets
+        if: inputs.candidate_run == ''
+        run: |
+          python3 scripts/prepare-settings-input.py --output "$RUNNER_TEMP/shared-settings"
+          echo "AMPLIFIER_SETTINGS_DIRECTORY=$RUNNER_TEMP/shared-settings" >> "$GITHUB_ENV"
       - name: Prepare existing Developer ID and notary owner
         env:
           AMPLIFIER_CERTIFICATE_P12: ${{ secrets.AMPLIFIER_CERTIFICATE_P12 }}

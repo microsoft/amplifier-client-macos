@@ -61,29 +61,32 @@ and Privacy & data. App-menu Settings, Command-Comma and menu-bar Settings enter
 the current workspace document. Check for Updates requests its Updates & repair
 group through the same navigation guard, retaining unfinished editors.
 
-The web sidebar is the single online group chooser. Corresponding native
-preferences appear in that same window under This Mac. The mounted view decides
-the group; a refused navigation never advances the native controls on its own.
-Keep ordinary window level, native keyboard editing, focus and explicit scope
-labels. Narrow windows place the scrollable local content below the web view.
+One shared navigation and content surface presents each group. Native app
+preferences appear inline with related host preferences, using the same visual
+components. There is no second “This Mac” form beside or below a web modal.
+Scope appears next to controls where it changes their meaning. Computers that
+run Amplifier and computers an agent can use retain distinct, clear descriptions.
 
-Without a usable host, that same window provides the native six-group chooser.
-Local login, connection and Tempo preferences stay available. General distinguishes
-opening the desktop app at sign-in from the background service. Appearance &
-notifications retains immediate Tempo appearance, notification and activity
-controls. Host editors are never copied into offline native forms. Selecting a
-group changes presentation only; it does not start, reconnect or repair a host.
+Without a usable host, that same window uses the packaged shared Settings entry.
+Local login, saved connections, Tempo and installed service actions remain usable;
+host-only preferences say that their computer is unavailable. The preserved host
+page and its drafts are restored when returning online. Group navigation alone
+never starts, reconnects or repairs a service.
 
-Updates & repair shows the actual local service observation, applicable explicit
-Start or Stop/Restart and Repair. Complete downloads repair with their included
-version; native-only downloads use the installed Installer. A failed observation does
-not mean stopped. Stop/Restart warns that local work may be interrupted; it does
-not affect remote computers. Desktop-app check preferences remain Sparkle's,
-separate from the named host's settings. Privacy & data retains Reset,
-account-host removal and shared-software removal with their distinct confirmations.
-The local actions explicitly say On this Mac and never target a remote host.
+General includes local service controls and desktop login startup. Appearance &
+notifications includes immediate Tempo preferences. Updates & repair retains one
+local Check/Update action through the existing maintenance owner. The ordinary
+host automatic-install preference stays primary; Sparkle's separate automatic
+check preference is accurately labeled in desktop details. Privacy & data retains
+Reset and the distinct native removal confirmations. Remote computers keep their
+own service controls; native service actions never silently target this Mac from
+a remote workspace. Credential entry and OS approvals remain ordinary native
+sheets at the action that needs them.
 
-Use a native single-selection segmented control for Clear / Dark. Keep eight directly selectable swatches with names, keyboard access and a visible selected mark, plus the six-avatar three-by-two gallery with a restrained selection outline/check. All remain one-action preferences. Use ordinary native field editors, appropriate switches/checkboxes and a standard Connect action within grouped content. [Segmented controls](https://developer.apple.com/design/human-interface-guidelines/segmented-controls) group closely related alternatives and communicate selection.
+Tempo preferences remain immediate choices: six avatar shapes, eight colors,
+clear/dark finish, notice visibility, grouping and notification scope. Shared
+controls preserve labels, keyboard operation and visible selection. Connection
+editing does not connect until the person submits its native sheet.
 
 For floating companion surfaces, retain a single coherent glass treatment for each functional group. The composer and capsule can share glass behind their contained controls. A notice panel should keep its readable list content distinct from its elevated controls. Collapsed-stack reveals must not create nested full glass effects. This is Tempo's application of the layering guidance, not an Apple-prescribed companion layout.
 

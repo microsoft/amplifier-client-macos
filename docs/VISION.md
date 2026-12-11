@@ -19,7 +19,8 @@ its exact implementation and qualification status is recorded in the
 [assessment](contract-assessment.md), never implied by a source proposal.
 
 Use public AppKit and WebKit APIs, ordinary OS approvals and the host's supported
-interfaces. No copied browser cookies, private web views or privileged script
-bridge. Keep an explicit browser path for capabilities the embedded view cannot
+interfaces. No copied browser cookies, private web views or generic privileged script
+bridge. Shared Settings uses a closed local interface to existing native owners;
+credential entry and consequential confirmations stay native. Keep an explicit browser path for capabilities the embedded view cannot
 provide. Build for the latest two generally available macOS major releases;
 record the concrete tested OS and architecture matrix with each release.

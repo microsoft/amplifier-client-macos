@@ -1,5 +1,30 @@
 # Mac contract assessment and work derived from gaps
 
+## Shared Settings presentation candidate (2026-12-11)
+
+MP5 now calls for one shared Settings content surface instead of a web modal and
+native accessory. The six groups share the same client components online and in
+the locally packaged offline entry. Native forms, fixed accessory geometry and
+its second group chooser are removed; Preferences and action owners are retained.
+MR1/3/4/5 authority remains: no secrets in page state, native connection/credential
+sheets, current registered-document checks and exact managed local service scope.
+
+Affected checks cover closed requests and preference types, stale revision,
+remote/ambiguous local-owner refusal, inactive/subframe pages, same-window draft
+preservation and full-width online/offline presentation. Unchanged observations
+reuse the existing snapshot revision and publish no redundant UI event; actual
+status and preference changes still publish. The Surface check covers both.
+
+Actual macOS compilation of all test targets, the focused request tests and the
+standalone Surface program passed. The latter was compiled, not executed on the
+kept Mac. The paired offline WebKit renderer passed with the production bridge,
+synthetic state and one preference action; General, Updates and Computers were
+visually inspected. No foreground app, service or provider was changed. Native
+window/Surface execution, focus, real OS actions and installed adoption remain
+pending. Automatic install and desktop check policies retain their different
+meanings within the shared page; the exact paired source is in the
+[compatibility record](compatibility.md#shared-settings-surface-candidate-2026-12-11).
+
 ## Finder installation startup ownership correction
 
 The complete DMG directs people to drag Amplifier into Applications, but startup

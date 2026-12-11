@@ -206,10 +206,14 @@ import ClientCore
         _ = NSApplication.shared
         let manager = WorkspaceWindows()
         var constructions = 0, renders: [WorkspaceSettingsSection?] = []
-        manager.makeLocalSettings = { _ in
+        manager.makeLocalSettings = { window in
             constructions += 1
-            return WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
-                present: { group, _, nativeOnly in XCTAssertTrue(nativeOnly); renders.append(group) })
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680))
+            return WorkspaceLocalSettings(view: view,
+                present: { group, _, nativeOnly in
+                    XCTAssertTrue(nativeOnly); XCTAssertTrue(window.isVisible); XCTAssertFalse(view.isHidden)
+                    renders.append(group)
+                })
         }
         manager.openSettings(section: .updates)
         let window = try XCTUnwrap(manager.settingsWindow)
@@ -227,68 +231,94 @@ import ClientCore
         defer { workspace.close() }
         XCTAssertTrue(workspace.window === window); XCTAssertEqual(workspace.destination.serviceID, service.id)
     }
-    func testNativeSettingsLayoutKeepsWebControlsVisibleAndInvalidatesWithPage() throws {
+    func testSharedSettingsUsesWholeWindowAndRetainsHostDocumentOffline() throws {
         _ = NSApplication.shared
         let (service, target) = try destination()
         var renders = 0
-        let lowerControl = NSButton(title: "Lower setting", target: nil, action: nil)
-        lowerControl.frame = NSRect(x: 24, y: 10, width: 220, height: 32)
+        let sharedView = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 680))
         let controller = WorkspaceWindow(destination: target, makeLocalSettings: { _ in
-            let view = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680))
-            view.addSubview(lowerControl)
-            return WorkspaceLocalSettings(view: view,
-                present: { _, _, _ in renders += 1 })
+            WorkspaceLocalSettings(view: sharedView, present: { _, _, nativeOnly in
+                if nativeOnly {
+                    XCTAssertFalse(sharedView.isHidden, "The local page is visible before its current state is published")
+                    XCTAssertTrue(sharedView.window?.isVisible == true)
+                }
+                renders += 1
+            })
         })
         controller.update([service]); controller.show(); defer { controller.close() }
         let window = try XCTUnwrap(controller.window), content = try XCTUnwrap(window.contentView)
+        let host = controller.webView
         for size in [NSSize(width: 1200, height: 800), NSSize(width: 620, height: 440)] {
-            window.setContentSize(size)
-            controller.presentSettings(.group(.appearance))
-            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
+            window.setContentSize(size); controller.presentSettings(.group(.appearance))
             content.layoutSubtreeIfNeeded()
-            XCTAssertFalse(controller.webView.isHidden)
-            XCTAssertGreaterThanOrEqual(controller.webView.bounds.width, 620)
-            XCTAssertGreaterThan(controller.webView.bounds.height, 180)
+            XCTAssertFalse(host.isHidden); XCTAssertTrue(sharedView.isHidden)
+            XCTAssertEqual(host.bounds.width, content.bounds.width, accuracy: 0.01,
+                "Online Settings never loses space to a native side panel")
         }
-        XCTAssertEqual(renders, 1, "Resizing does not rebuild content or repeat native observations")
-        let scroll = try XCTUnwrap(content.subviews.compactMap { $0 as? NSScrollView }.first)
-        let document = try XCTUnwrap(scroll.documentView)
-        // Match both the normal guest window and the minimum supported window.
-        // Switching online/offline at the same size must invalidate the layout.
-        for size in [NSSize(width: 1200, height: 800), NSSize(width: 1024, height: 680), NSSize(width: 620, height: 440)] {
-            window.setContentSize(size)
-            controller.integrateChrome(regions: [], background: nil)
-            controller.showNativeSettings(.updates)
-            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
-            content.layoutSubtreeIfNeeded()
-            XCTAssertTrue(controller.webView.isHidden)
+        XCTAssertEqual(renders, 1, "Resizing does not repeat native observations")
+        for size in [NSSize(width: 1200, height: 800), NSSize(width: 620, height: 440)] {
+            window.setContentSize(size); controller.integrateChrome(regions: [], background: nil)
+            controller.showNativeSettings(.updates); content.layoutSubtreeIfNeeded()
+            XCTAssertTrue(host.isHidden); XCTAssertFalse(sharedView.isHidden)
             XCTAssertFalse(controller.chromeIntegrated)
-            XCTAssertFalse(window.styleMask.contains(.fullSizeContentView))
-            XCTAssertFalse(scroll.isHidden)
-            XCTAssertEqual(scroll.frame, content.bounds, "Offline Settings owns the whole usable window")
+            XCTAssertEqual(sharedView.frame, content.bounds)
             controller.refresh()
-            XCTAssertTrue(controller.webView.isHidden, "A status refresh cannot uncover the retained page")
-            XCTAssertTrue(controller.nativeSettingsVisible)
-            // Ask AppKit to expose a real control through its enclosing scroll
-            // view. Dispatching a wheel event does not establish completed
-            // scrolling, nor does an arbitrary document origin prove reachability.
-            _ = lowerControl.scrollToVisible(lowerControl.bounds)
-            content.layoutSubtreeIfNeeded()
-            XCTAssertTrue(scroll.documentVisibleRect.contains(document.convert(lowerControl.bounds, from: lowerControl)),
-                          "AppKit scrolling must expose the whole lower control")
-            let point = lowerControl.convert(NSPoint(x: lowerControl.bounds.midX, y: lowerControl.bounds.midY), to: content.superview)
-            XCTAssertTrue(content.hitTest(point) === lowerControl,
-                          "The exposed native control must receive input instead of the retained page")
-            XCTAssertTrue(scroll.documentView === document)
-            controller.presentSettings(.group(.appearance))
-            content.layoutSubtreeIfNeeded()
-            XCTAssertFalse(controller.webView.isHidden)
-            XCTAssertLessThan(scroll.frame.height, content.bounds.height)
+            XCTAssertTrue(host.isHidden, "A status update cannot uncover a retained host document")
+            controller.presentSettings(.group(.appearance)); content.layoutSubtreeIfNeeded()
+            XCTAssertFalse(host.isHidden); XCTAssertTrue(sharedView.isHidden)
+            XCTAssertTrue(controller.webView === host)
         }
-        controller.clearSettingsPresentation()
-        XCTAssertEqual(controller.settingsPresentation, .hidden)
-        controller.showNativeSettings(.updates); XCTAssertTrue(controller.nativeSettingsVisible)
-        controller.close(); XCTAssertFalse(controller.nativeSettingsVisible)
+        controller.clearSettingsPresentation(); XCTAssertEqual(controller.settingsPresentation, .hidden)
+        controller.showNativeSettings(.updates); controller.close(); XCTAssertFalse(controller.nativeSettingsVisible)
+    }
+    func testSettingsBridgeBindsCurrentMainFrameAndMountedGroup() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)", name: "Synthetic")
+        var actions: [String] = []
+        let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service), makeLocalSettings: { _ in
+            WorkspaceLocalSettings(view: NSView(), present: { _, _, _ in },
+                read: { current in ["version": 1, "revision": 3, "name": current?.displayName ?? ""] },
+                perform: { action, _ in actions.append(action); return ["version": 1, "revision": 3] })
+        })
+        controller.update([service]); controller.show(); defer { controller.close() }
+        let page = controller.webView; page.load(URLRequest(url: URL(string: service.address)!))
+        try await launchDocumentLoaded(page)
+        let initial = try await launchJavaScript(page, "return (await amplifierSettings.read()).name === 'Synthetic'", arguments: [:])
+        XCTAssertEqual(initial, true)
+        let hidden = try await launchJavaScript(page, "try { await amplifierSettings.perform('service-stop',{revision:3}); return false } catch { return true }", arguments: [:])
+        XCTAssertEqual(hidden, true); XCTAssertTrue(actions.isEmpty)
+        controller.presentSettings(.group(.general))
+        _ = try await launchJavaScript(page, "await amplifierSettings.perform('preference',{revision:3,key:'tempoEnabled',value:true}); return true", arguments: [:])
+        XCTAssertEqual(actions, ["preference"])
+        let arbitrary = try await launchJavaScript(page, "try { await amplifierSettings.perform('service-stop',{revision:3,path:'/tmp/other'}); return false } catch { return true }", arguments: [:])
+        XCTAssertEqual(arbitrary, true); XCTAssertEqual(actions, ["preference"])
+        let initialDocument = try await page.evaluateJavaScript("window.__amplifierSettingsDocument") as? String
+        let oldDocument = try XCTUnwrap(initialDocument)
+        page.reload()
+        try await launchEventually(page) {
+            let current = try await page.evaluateJavaScript("window.__amplifierSettingsDocument") as? String
+            return current != nil && current != oldDocument
+        }
+        controller.presentSettings(.group(.general))
+        let oldRefused = try await launchJavaScript(page, "try { await window.webkit.messageHandlers.amplifierSettings.postMessage({operation:'perform',action:'service-stop',args:{revision:3},documentID:oldDocument}); return false } catch { return true }",
+            arguments: ["oldDocument": oldDocument])
+        XCTAssertEqual(oldRefused, true); XCTAssertEqual(actions, ["preference"])
+        _ = try await page.evaluateJavaScript("""
+        const frame = document.createElement('iframe');
+        frame.srcdoc = `<script>window.webkit.messageHandlers.amplifierSettings.postMessage({operation:'perform',action:'service-stop',args:{revision:3}}).then(()=>parent.frameRefused=false,()=>parent.frameRefused=true)</script>`;
+        document.body.appendChild(frame);
+        true;
+        """)
+        try await launchEventually(page) { try await page.evaluateJavaScript("window.frameRefused === true") as? Bool == true }
+        XCTAssertEqual(actions, ["preference"])
+        controller.showNativeSettings(.general)
+        let offline = try await launchJavaScript(page, "try { await amplifierSettings.read(); return false } catch { return true }", arguments: [:])
+        XCTAssertEqual(offline, true, "A hidden retained page has no native action authority")
+        controller.update([])
+        let retired = try await launchJavaScript(page, "try { await amplifierSettings.read(); return false } catch { return true }", arguments: [:])
+        XCTAssertEqual(retired, true); XCTAssertEqual(actions, ["preference"])
     }
     func testComputerMenuAnchorUsesWebKitCoordinatesAtNormalAndEnlargedZoom() throws {
         _ = NSApplication.shared

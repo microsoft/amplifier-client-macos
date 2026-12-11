@@ -88,9 +88,10 @@ Amplifier.app
    create a window only when none currently displays that connection/profile.
    A minimized matching window is restored. Settings opens in that same workspace
    document and preserves its navigation guards and unfinished editors. The six
-   shared groups show native preferences labeled This Mac alongside the connected
-   host's controls. The same window offers native Settings without a reachable
-   host; no host action follows merely from displaying a group. Reset remains a
+   shared groups compose native and connected-host preferences in one content
+   surface, with scope shown where it matters. The same shared presentation stays
+   usable for local preferences without a reachable host; no host action follows
+   merely from displaying a group. Reset remains a
    separate document, and explicit New Window creates an independent window.
    Open in Browser uses the person's default browser without copying cookies.
    The shared web header fills the window title area while standard native
@@ -155,3 +156,7 @@ Tempo defaults. Source, native checks and signed delivery remain separate.
 2026-12-10: MP5 adopts the approved same-window Settings direction. Native
 preferences keep their original owners and a same-window offline entrance;
 Reset remains separate. Paired source, native execution and delivery are distinct.
+
+2026-12-11: MP5 replaces the separate native Settings accessory with the shared
+presentation online and offline, as requested by the product owner. Existing
+local/remote action, credential and lifecycle authority remains unchanged.

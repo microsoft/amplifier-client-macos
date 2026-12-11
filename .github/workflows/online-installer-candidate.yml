@@ -84,6 +84,10 @@ jobs:
           output.mkdir(parents=True)
           shutil.copyfile(os.environ['ORIGINAL_SELECTION'], output / 'selected-original.json')
           PY
+      - name: Reuse the selected published Settings assets
+        run: |
+          python3 scripts/prepare-settings-input.py --output "$RUNNER_TEMP/shared-settings"
+          echo "AMPLIFIER_SETTINGS_DIRECTORY=$RUNNER_TEMP/shared-settings" >> "$GITHUB_ENV"
       - name: Prepare existing Application, Installer and notary identities
         env:
           AMPLIFIER_CERTIFICATE_P12: ${{ secrets.AMPLIFIER_CERTIFICATE_P12 }}
