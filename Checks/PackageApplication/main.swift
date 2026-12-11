@@ -480,6 +480,7 @@ private final class InvocationCount: @unchecked Sendable {
             .filter { !$0.closed && $0.destination.matches(service) }
     }
     static let observe = """
+        return JSON.stringify((() => {
         const state = window.amplifier?.getState(), pane = document.querySelector('.a-messages');
         const input = document.querySelector('[role="textbox"][aria-label="Message Amplifier"]');
         if (!state?.client?.historyScope || !pane || !input || !window.amplifierViewLifecycle) return null;
@@ -488,10 +489,30 @@ private final class InvocationCount: @unchecked Sendable {
         if (!row || pane.scrollHeight <= pane.clientHeight + 100) return null;
         return {id:window.amplifierView.id, client:state.client.id, session:state.selectedSessionId,
             draft:input.textContent, anchor:row.dataset.messageId, offset:row.getBoundingClientRect().top-top};
+        })());
         """
+    static func decodeView(_ value: Any?) throws -> View? {
+        // WebKit's not-ready null is valid JSON, not an object for Foundation
+        // to re-serialize. Decode the explicit wire text without an ObjC
+        // exception escaping the check's ordinary failure handling.
+        guard let text = value as? String else { throw Failure(stage: "view-encoding") }
+        return try JSONDecoder().decode(View?.self, from: Data(text.utf8))
+    }
     static func view(_ page: WKWebView) async throws -> View? {
-        guard let value = try await script(page, observe), !(value is NSNull) else { return nil }
-        return try JSONDecoder().decode(View.self, from: JSONSerialization.data(withJSONObject: value))
+        try decodeView(try await script(page, observe))
+    }
+    static func checkViewDecoding() throws {
+        let waiting = try decodeView("null")
+        precondition(waiting == nil)
+        let ready = try decodeView(#"{"id":"view","client":"client","session":"chat","draft":"unsent","anchor":"message","offset":3.25}"#)
+        precondition(ready?.id == "view" && ready?.client == "client" && ready?.session == "chat"
+                     && ready?.draft == "unsent" && ready?.anchor == "message" && ready?.offset == 3.25)
+        let invalidValues: [Any?] = [nil, NSNull(), true, [String: Any](), "true", "7", #""scalar""#, "{}", "not-json"]
+        for invalid in invalidValues {
+            var refused = false
+            do { _ = try decodeView(invalid) } catch { refused = true }
+            precondition(refused, "Malformed observation must be an ordinary failed check")
+        }
     }
     static func run(role: String, requestURL: URL) async throws {
         let input = try Data(contentsOf: requestURL)
@@ -601,6 +622,7 @@ MainActor.assumeIsolated {
           ProcessInfo.processInfo.environment[WebKitProfileCheck.requestVariable] == nil else {
         fputs("Unknown native check mode.\n", stderr); exit(2)
     }
+    try! WorkspaceRestartCheck.checkViewDecoding()
     let application = NSApplication.shared
     var launchNotifications = 0
     let observer = NotificationCenter.default.addObserver(
