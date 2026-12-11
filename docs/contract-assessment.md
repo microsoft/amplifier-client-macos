@@ -1,5 +1,28 @@
 # Mac contract assessment and work derived from gaps
 
+## Saved installation channel source candidate
+
+MR4/MR5 and the shared local-update meaning require new full-app update checks to
+follow the person's saved channel. The exact installed owner supplies only that
+local preference/default through `channel --json`, including while stopped. The
+native adapter selects its fixed channel/target feed in the existing
+release-channels branch; it no longer resolves a catalog or decodes a recipe.
+Sparkle retains signatures, candidate choice, scheduling, caching and installation.
+
+Source cases cover all six fixed feeds, malformed/refused observations and no
+global or response-URL fallback; asynchronous manual/automatic admission in both
+completion orders; concurrent clicks, cancellation and late results; repeated
+sessions with a newly read channel; and the installed local command with no Start,
+update or resolver call. The existing explicit pending-install callback remains a
+continuation with no preference/network recheck and unchanged draft guards.
+
+These additions have not run on macOS. Native compilation, actual Sparkle manual,
+automatic and cached/deferred continuation, unavailable-feed behavior and paired
+installed-command execution remain pending. The source does not inspect cached
+updater state or claim cache integration from the admission unit test. Publishing
+signed per-channel feeds and their promoted references is a separate Main-owned
+effect. Existing signed packages and the frozen signer checkout remain untouched.
+
 ## Integrated maintenance and app-only restart candidate
 
 The existing Settings owner now presents one local Check/Update route. It uses

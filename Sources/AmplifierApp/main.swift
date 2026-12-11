@@ -128,6 +128,14 @@ enum Keychain {
             return managed == service && managed.managedLocal == local
         }
         updater.changed = { [weak self] in self?.allSettings.forEach { $0.refreshDesktopUpdates() } }
+        updater.readChannel = { [weak self] target in
+            guard let self, !self.quitting, !self.explicitQuit,
+                  let local = try self.registry.managedWorkspace()?.managedLocal else { throw CompanionError.changedService }
+            let data = try await Task.detached { try HostSetupRunner.channel(installation: local) }.value
+            guard !self.quitting, !self.explicitQuit,
+                  try self.registry.managedWorkspace()?.managedLocal == local else { throw CompanionError.changedService }
+            return try SavedUpdateChannel(data: data, installation: local, target: target)
+        }
         updater.prepareRelaunch = { [weak self] in await self?.prepareAppUpdateRestart() == true }
         updater.cancelRelaunch = { [weak self] in await self?.workspaces.cancelRestart() }
         do {
