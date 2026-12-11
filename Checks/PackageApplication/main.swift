@@ -382,6 +382,7 @@ private final class InvocationCount: @unchecked Sendable {
 // AppController or Sparkle. The fixture supplies its synthetic session cookie.
 @MainActor private enum WorkspaceRestartCheck {
     static let mode = "--workspace-restart-check"
+    static let readinessMode = "--workspace-view-readiness-check"
     struct Request: Decodable {
         let service: RegisteredService
         let cookie: String
@@ -412,7 +413,8 @@ private final class InvocationCount: @unchecked Sendable {
         SHA256.hash(data: value).map { String(format: "%02x", $0) }.joined()
     }
     static func enter(_ arguments: [String]) -> Never {
-        guard arguments.count == 4, ["seed", "restore"].contains(arguments[2]) else {
+        let readiness = Array(arguments.dropFirst()) == [readinessMode]
+        guard readiness || (arguments.count == 4 && ["seed", "restore"].contains(arguments[2])) else {
             fputs("Use --workspace-restart-check seed|restore private-request.json\n", stderr); exit(2)
         }
         // A stalled renderer or fixture is a failed original, never a retry.
@@ -422,8 +424,14 @@ private final class InvocationCount: @unchecked Sendable {
         _ = PackageApplication.shared
         Task { @MainActor in
             do {
-                try await run(role: arguments[2], requestURL: URL(fileURLWithPath: arguments[3]))
-                print("WORKSPACE_RESTART_CHECK_PASS role=\(arguments[2])"); exit(0)
+                if readiness {
+                    try await checkViewReadiness()
+                    print("WORKSPACE_RESTART_CHECK_PASS role=view-readiness")
+                } else {
+                    try await run(role: arguments[2], requestURL: URL(fileURLWithPath: arguments[3]))
+                    print("WORKSPACE_RESTART_CHECK_PASS role=\(arguments[2])")
+                }
+                exit(0)
             } catch {
                 // Synthetic text and the session cookie stay out of CI output.
                 print("WORKSPACE_RESTART_CHECK_FAILED stage=\((error as? Failure)?.stage ?? "native-or-fixture")")
@@ -465,7 +473,11 @@ private final class InvocationCount: @unchecked Sendable {
                     history: digest(try JSONSerialization.data(withJSONObject: sessions, options: .sortedKeys)))
     }
     static func script(_ page: WKWebView, _ source: String, _ arguments: [String: Any] = [:]) async throws -> Any? {
-        try await page.callAsyncJavaScript(source, arguments: arguments, in: nil, in: .page)
+        try await withCheckedThrowingContinuation { continuation in
+            page.callAsyncJavaScript(source, arguments: arguments, in: nil, in: .page) { result in
+                continuation.resume(with: result.map { $0 as Any? })
+            }
+        }
     }
     static func until(_ stage: String, _ ready: () async throws -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(30)
@@ -499,7 +511,21 @@ private final class InvocationCount: @unchecked Sendable {
         return try JSONDecoder().decode(View?.self, from: Data(text.utf8))
     }
     static func view(_ page: WKWebView) async throws -> View? {
-        try decodeView(try await script(page, observe))
+        // Opening a window does not establish a loaded WebKit document. Keep
+        // that readiness boundary separate from the strict observation wire.
+        guard let document = page.url, !page.isLoading else { return nil }
+        let value: Any?
+        do { value = try await script(page, observe) }
+        catch {
+            if page.isLoading || page.url != document { return nil }
+            throw error
+        }
+        guard !page.isLoading, page.url == document else { return nil }
+        if !(value is String) {
+            let kind = value == nil ? "missing" : (value is NSNull ? "null" : "non-text")
+            print("WORKSPACE_RESTART_OBSERVATION value=\(kind) loading=false hasURL=true")
+        }
+        return try decodeView(value)
     }
     static func checkViewDecoding() throws {
         let waiting = try decodeView("null")
@@ -513,6 +539,60 @@ private final class InvocationCount: @unchecked Sendable {
             do { _ = try decodeView(invalid) } catch { refused = true }
             precondition(refused, "Malformed observation must be an ordinary failed check")
         }
+    }
+    // A held in-memory navigation makes the loading boundary deterministic;
+    // no host, account profile, cookie, network server or installed app is used.
+    @MainActor private final class ReadinessDocument: NSObject, WKURLSchemeHandler {
+        private(set) var pending: (any WKURLSchemeTask)?
+        func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+            precondition(pending == nil)
+            pending = urlSchemeTask
+        }
+        func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) { pending = nil }
+        func complete(_ url: URL) throws {
+            guard let task = pending, task.request.url == url else { throw Failure(stage: "readiness-request") }
+            pending = nil
+            let body = Data("<!doctype html><title>View readiness check</title>".utf8)
+            task.didReceive(URLResponse(url: url, mimeType: "text/html", expectedContentLength: body.count,
+                                        textEncodingName: "utf-8"))
+            task.didReceive(body)
+            task.didFinish()
+        }
+    }
+    static func checkViewReadiness() async throws {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let document = ReadinessDocument()
+        configuration.setURLSchemeHandler(document, forURLScheme: "amplifier-readiness")
+        let page = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 320), configuration: configuration)
+        defer { page.stopLoading() }
+        try require(page.url == nil && !page.isLoading, "readiness-initial-state")
+        try require(try await view(page) == nil, "readiness-before-document")
+        let url = URL(string: "amplifier-readiness://fixture/document")!
+        page.load(URLRequest(url: url))
+        try await until("readiness-navigation-started") { document.pending != nil && page.isLoading }
+        try require(try await view(page) == nil, "readiness-during-navigation")
+        try document.complete(url)
+        try await until("readiness-navigation-finished") { page.url == url && !page.isLoading }
+        let wire = try await script(page, observe)
+        try require(wire as? String == "null", "readiness-loaded-json-text")
+        try require(try await view(page) == nil, "readiness-client-not-ready")
+        _ = try await script(page, """
+            document.body.innerHTML = '<div class="a-messages" style="height:100px;overflow:auto">'
+                + '<div data-message-id="message" style="height:1000px">Synthetic history</div></div>'
+                + '<div role="textbox" aria-label="Message Amplifier">Unsent boundary check</div>';
+            window.amplifier = {getState:()=>({client:{historyScope:'fixture',id:'client'},selectedSessionId:'chat'})};
+            window.amplifierView = {id:'view'}; window.amplifierViewLifecycle = {};
+            return true;
+            """)
+        guard let ready = try await view(page) else { throw Failure(stage: "readiness-loaded-view") }
+        try require(ready.id == "view" && ready.client == "client" && ready.session == "chat"
+                    && ready.draft == "Unsent boundary check" && ready.anchor == "message", "readiness-view-fields")
+        _ = try await script(page, "JSON.stringify = () => false; return true;")
+        var refused = false
+        do { _ = try await view(page) }
+        catch let failure as Failure { refused = failure.stage == "view-encoding" }
+        try require(refused, "readiness-malformed-loaded-result")
     }
     static func run(role: String, requestURL: URL) async throws {
         let input = try Data(contentsOf: requestURL)
@@ -612,7 +692,8 @@ private final class InvocationCount: @unchecked Sendable {
 // AppKit launch is process-global. Other tests construct windows, so exercise
 // this lifecycle in its own process, like the existing native editing checks.
 MainActor.assumeIsolated {
-    if CommandLine.arguments.dropFirst().first == WorkspaceRestartCheck.mode {
+    if let mode = CommandLine.arguments.dropFirst().first,
+       [WorkspaceRestartCheck.mode, WorkspaceRestartCheck.readinessMode].contains(mode) {
         WorkspaceRestartCheck.enter(CommandLine.arguments)
     }
     if Array(CommandLine.arguments.dropFirst()) == [WebKitProfileCheck.mode] {
