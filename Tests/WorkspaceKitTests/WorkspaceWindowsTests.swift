@@ -285,14 +285,14 @@ import ClientCore
         controller.update([service]); controller.show(); defer { controller.close() }
         let page = controller.webView; page.load(URLRequest(url: URL(string: service.address)!))
         try await launchDocumentLoaded(page)
-        let initial = try await page.callAsyncJavaScript("return await amplifierSettings.read()", arguments: [:], in: nil, in: .page) as? [String: Any]
-        XCTAssertEqual(initial?["name"] as? String, "Synthetic")
-        let hidden = try await page.callAsyncJavaScript("try { await amplifierSettings.perform('service-stop',{revision:3}); return false } catch { return true }", arguments: [:], in: nil, in: .page) as? Bool
+        let initial = try await launchJavaScript(page, "return (await amplifierSettings.read()).name === 'Synthetic'", arguments: [:])
+        XCTAssertEqual(initial, true)
+        let hidden = try await launchJavaScript(page, "try { await amplifierSettings.perform('service-stop',{revision:3}); return false } catch { return true }", arguments: [:])
         XCTAssertEqual(hidden, true); XCTAssertTrue(actions.isEmpty)
         controller.presentSettings(.group(.general))
-        _ = try await page.callAsyncJavaScript("return await amplifierSettings.perform('preference',{revision:3,key:'tempoEnabled',value:true})", arguments: [:], in: nil, in: .page)
+        _ = try await launchJavaScript(page, "await amplifierSettings.perform('preference',{revision:3,key:'tempoEnabled',value:true}); return true", arguments: [:])
         XCTAssertEqual(actions, ["preference"])
-        let arbitrary = try await page.callAsyncJavaScript("try { await amplifierSettings.perform('service-stop',{revision:3,path:'/tmp/other'}); return false } catch { return true }", arguments: [:], in: nil, in: .page) as? Bool
+        let arbitrary = try await launchJavaScript(page, "try { await amplifierSettings.perform('service-stop',{revision:3,path:'/tmp/other'}); return false } catch { return true }", arguments: [:])
         XCTAssertEqual(arbitrary, true); XCTAssertEqual(actions, ["preference"])
         let initialDocument = try await page.evaluateJavaScript("window.__amplifierSettingsDocument") as? String
         let oldDocument = try XCTUnwrap(initialDocument)
@@ -302,8 +302,8 @@ import ClientCore
             return current != nil && current != oldDocument
         }
         controller.presentSettings(.group(.general))
-        let oldRefused = try await page.callAsyncJavaScript("try { await window.webkit.messageHandlers.amplifierSettings.postMessage({operation:'perform',action:'service-stop',args:{revision:3},documentID:oldDocument}); return false } catch { return true }",
-            arguments: ["oldDocument": oldDocument], in: nil, in: .page) as? Bool
+        let oldRefused = try await launchJavaScript(page, "try { await window.webkit.messageHandlers.amplifierSettings.postMessage({operation:'perform',action:'service-stop',args:{revision:3},documentID:oldDocument}); return false } catch { return true }",
+            arguments: ["oldDocument": oldDocument])
         XCTAssertEqual(oldRefused, true); XCTAssertEqual(actions, ["preference"])
         _ = try await page.evaluateJavaScript("""
         const frame = document.createElement('iframe');
@@ -313,10 +313,10 @@ import ClientCore
         try await launchEventually(page) { try await page.evaluateJavaScript("window.frameRefused === true") as? Bool == true }
         XCTAssertEqual(actions, ["preference"])
         controller.showNativeSettings(.general)
-        let offline = try await page.callAsyncJavaScript("try { await amplifierSettings.read(); return false } catch { return true }", arguments: [:], in: nil, in: .page) as? Bool
+        let offline = try await launchJavaScript(page, "try { await amplifierSettings.read(); return false } catch { return true }", arguments: [:])
         XCTAssertEqual(offline, true, "A hidden retained page has no native action authority")
         controller.update([])
-        let retired = try await page.callAsyncJavaScript("try { await amplifierSettings.read(); return false } catch { return true }", arguments: [:], in: nil, in: .page) as? Bool
+        let retired = try await launchJavaScript(page, "try { await amplifierSettings.read(); return false } catch { return true }", arguments: [:])
         XCTAssertEqual(retired, true); XCTAssertEqual(actions, ["preference"])
     }
     func testComputerMenuAnchorUsesWebKitCoordinatesAtNormalAndEnlargedZoom() throws {
