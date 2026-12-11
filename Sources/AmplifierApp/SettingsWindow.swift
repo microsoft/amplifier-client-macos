@@ -178,7 +178,11 @@ enum ConnectionAction { case pause, resume, forget }
         snapshot["revision"] = revision
         return snapshot
     }
-    private func publish() { bridge?.publish(read()); changed?() }
+    private func publish() {
+        let previous = revision, snapshot = read()
+        guard revision != previous else { return }
+        bridge?.publish(snapshot); changed?()
+    }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {
         if catalogError == nil && !catalogAvailable { notice = "" }
         catalogAvailable = catalogError == nil

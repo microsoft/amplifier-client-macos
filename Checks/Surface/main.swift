@@ -581,6 +581,16 @@ MainActor.assumeIsolated {
             connectionActions.append(action); service.paused = action != .resume
             settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
         }, connect: { _, _, _ in connections += 1 }))
+    var settingsPublications = 0
+    settings.changed = { settingsPublications += 1 }
+    settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
+    let initialPublications = settingsPublications
+    settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
+    precondition(settingsPublications == initialPublications,
+                 "Unchanged status observations do not render Settings again")
+    settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Checking"])
+    precondition(settingsPublications == initialPublications + 1,
+                 "A changed service status publishes once")
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
     precondition(settings.window!.level == .normal && settings.window!.toolbar == nil)
     precondition(!settings.window!.styleMask.contains(.fullSizeContentView))
@@ -591,7 +601,10 @@ MainActor.assumeIsolated {
     precondition(preferences.string(forKey: "shape") == "relay" && changes == ["shape"] && connections == 0)
     try! act(settings, "preference", ["key": "tempoOngoingWork", "value": true])
     try! act(settings, "preference", ["key": "tempoGroupByComputer", "value": true])
+    let beforePreferencePublications = settingsPublications
     try! act(settings, "preference", ["key": "tempoComputerHeadings", "value": false])
+    precondition(settingsPublications == beforePreferencePublications + 1,
+                 "A changed native preference publishes once")
     try! act(settings, "preference", ["key": "tempoGroupByComputer", "value": false])
     precondition(preferences.bool(forKey: "workBubbles") && !preferences.bool(forKey: "showNoticeServiceHeadings"),
                  "Changing grouping preserves its separate heading preference")
