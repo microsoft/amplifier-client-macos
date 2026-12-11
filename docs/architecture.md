@@ -25,8 +25,11 @@ repeat native observations or write `settingsPane` or any preference.
 Its six-group native chooser is available only offline or without a host, in the
 same window. A no-host window has no synthetic destination or WebKit profile;
 choosing a saved computer attaches its ordinary page to that exact window.
-The content is scrollable, beside the web view in wide windows and below it in
-narrow windows. Local login, registry, Keychain, Tempo, notifications, service
+Offline native content fills the window below its normal titlebar. The existing
+web view and drafts remain hidden, with presentation suspended until returning
+to that computer or online Settings. Online native content stays scrollable,
+beside the web view in wide windows and below it in narrow windows.
+Local login, registry, Keychain, Tempo, notifications, service
 and Sparkle owners remain unchanged. Layout never sends one of their actions.
 
 Local status is a bounded `HostSetupRunner.observeInstalled` read on deliberate

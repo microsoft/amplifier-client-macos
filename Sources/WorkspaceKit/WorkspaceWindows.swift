@@ -316,13 +316,20 @@ import ClientCore
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     }
-    func openChat(_ url: URL) { if purpose == .work { active.openChat(url) } }
+    func openChat(_ url: URL) {
+        guard purpose == .work else { return }
+        if nativeSettingsVisible { clearSettingsPresentation(); active.chrome.activate() }
+        active.openChat(url)
+    }
     func openSettings(_ section: WorkspaceSettingsSection?) {
         guard purpose == .work else { return }
         settingsRequested = true
         _ = prepareSettings()
         if active.retired || !active.status.isEmpty { showNativeSettings(section); return }
-        if !active.chrome.hasSettingsDocument { showNativeSettings(section) }
+        if !active.chrome.hasSettingsDocument {
+            showNativeSettings(section)
+            active.chrome.activate()
+        }
         let target = destination.settings(section)
         if webView.url == nil { webView.load(URLRequest(url: target)) }
         else { active.openChat(target) }
@@ -340,6 +347,9 @@ import ClientCore
     }
     func showNativeSettings(_ section: WorkspaceSettingsSection? = nil) {
         guard prepareSettings() else { return }
+        // Retain the document and drafts, but suspend its presentation while
+        // native Settings owns the window. An old layout cannot reveal it.
+        active.chrome.deactivate(); fallbackChrome()
         settingsRequested = true; nativeSettingsVisible = true
         if let section { localSection = section }
         localSettings?.present(localSection, registrations.first { destination.matches($0) }, true)
@@ -373,10 +383,12 @@ import ClientCore
         let groupVisible: Bool
         if case .group = settingsPresentation { groupVisible = true } else { groupVisible = false }
         let visible = localSettings != nil && (nativeSettingsVisible || groupVisible)
+        let nativeOnly = visible && nativeSettingsVisible
         settingsScroll?.isHidden = !visible
-        let beside = visible && content.bounds.width >= 1180
+        webView.isHidden = active.retired || nativeOnly
+        let beside = visible && !nativeOnly && content.bounds.width >= 1180
         let height = min(320, content.bounds.height * 0.45)
-        let key = "\(visible)-\(beside)-\(visible && !beside ? height : 0)"
+        let key = "\(visible)-\(nativeOnly)-\(beside)-\(visible && !nativeOnly && !beside ? height : 0)"
         guard lastSettingsLayout != key else { return }
         lastSettingsLayout = key
         NSLayoutConstraint.deactivate(webConstraints + settingsConstraints)
@@ -385,7 +397,12 @@ import ClientCore
         if visible, let scroll = settingsScroll {
             settingsConstraints = [scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
                                    scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
-            if beside {
+            if nativeOnly {
+                settingsConstraints += [scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                    scroll.topAnchor.constraint(equalTo: content.topAnchor)]
+                webConstraints += [webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                    webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
+            } else if beside {
                 settingsConstraints += [scroll.widthAnchor.constraint(equalToConstant: 540),
                     scroll.topAnchor.constraint(equalTo: content.topAnchor, constant: 48)]
                 webConstraints += [webView.trailingAnchor.constraint(equalTo: scroll.leadingAnchor),
@@ -430,7 +447,10 @@ import ClientCore
     }
     func select(_ service: RegisteredService) {
         guard registrations.contains(service), let target = try? WorkspaceDestination(service: service) else { return }
-        if target.profileKey == destination.profileKey { refresh(); return }
+        if target.profileKey == destination.profileKey {
+            if nativeSettingsVisible { clearSettingsPresentation(); active.chrome.activate() }
+            refresh(); return
+        }
         let previous = active
         previous.cancelChatLaunch()
         settingsRequested = false; clearSettingsPresentation()
@@ -462,13 +482,13 @@ import ClientCore
     func refresh() {
         window?.title = "Amplifier — " + displayTitle
         for item in computerMenu.items { item.state = item.representedObject as? String == destination.serviceID ? .on : .off }
-        webView.isHidden = active.retired
+        webView.isHidden = active.retired || nativeSettingsVisible
         let hadNotice = !notice.isHidden
         notice.stringValue = active.status; notice.isHidden = active.status.isEmpty
         if active.retired || !active.status.isEmpty { active.chrome.deactivate(); fallbackChrome() }
         layoutNotice()
         if settingsRequested && (active.retired || !active.status.isEmpty) { showNativeSettings() }
-        if hadNotice && notice.isHidden { active.chrome.activate() }
+        if hadNotice && notice.isHidden && !nativeSettingsVisible { active.chrome.activate() }
     }
     private func layoutNotice() {
         guard let content = window?.contentView else { return }
