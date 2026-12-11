@@ -1,3 +1,14 @@
+# Amplifier for Mac 0.1.26
+
+Settings now uses one set of pages for the Mac app and connected workspace.
+Startup, Tempo, notifications, connections and updates sit within the same
+Settings navigation, replacing the separate native panel. Your existing choices
+stay in place.
+
+The same Settings pages are included in the app so this Mac's controls still
+work when its service is stopped. Passwords, connection approval and macOS
+permissions continue through their normal native dialogs.
+
 # Amplifier for Mac 0.1.25
 
 App update checks follow the update channel saved for this installation, without
