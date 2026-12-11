@@ -101,6 +101,8 @@ bash scripts/package-dmg.sh
 # Reuse this exact compiled check for paired installed-client restoration in
 # disposable Macs. It is not included in the app or consumer installer.
 cp "$tempo_check_dir/package-application-check" "$PWD/dist/package-application-check"
-(cd dist && shasum -a 256 Amplifier-macOS.zip Amplifier-macOS.dmg package-application-check > SHA256SUMS)
+# The signed release uses this same list; the development-only check is bound
+# by its retained Actions artifact, not a consumer download checksum.
+(cd dist && shasum -a 256 Amplifier-macOS.zip Amplifier-macOS.dmg > SHA256SUMS)
 echo "Built: $companion_app"
 echo 'Check BUILD-INFO.json and release notes for distribution qualification.'
