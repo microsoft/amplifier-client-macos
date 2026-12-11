@@ -3,6 +3,41 @@ import AppKit
 import WebKit
 import ClientCore
 
+/// Transient presentation of this preparation only. It grants no consent and
+/// retains no page content, service action or new retry state.
+@MainActor public struct WorkspaceRestartRefusal {
+    public enum Reason: Equatable {
+        case page(ViewRestartReceipt.Reason)
+        case nativeAction, connection, draft, downloads, changed, unavailable
+    }
+    public let reason: Reason
+    public let windowTitle: String?
+    public let showWindow: (() -> Void)?
+    public init(_ reason: Reason, windowTitle: String? = nil, showWindow: (() -> Void)? = nil) {
+        self.reason = reason; self.windowTitle = windowTitle; self.showWindow = showWindow
+    }
+    public var message: String {
+        switch reason {
+        case .page(.unsavedEditor): "Save the unfinished changes in this window before continuing the update."
+        case .page(.localEffect): "Finish the current send, upload or call in this window before continuing the update."
+        case .page(.storageUnavailable), .draft: "Your work could not be saved. Keep Amplifier open and check the affected window."
+        case .connection: "Finish or cancel the connection dialog before continuing the update."
+        case .nativeAction: "Finish the current Amplifier action before continuing the update."
+        case .downloads: "Let the current download finish before continuing the update."
+        case .page(.cancelled), .changed: "A window or connection changed during preparation. Check the window, then continue the update."
+        case .page(.notReady), .page(.preparationFailed):
+            "Amplifier could not finish preparing this window to reopen. Check the window, then continue the update."
+        case .unavailable: "Amplifier could not finish preparing its windows to reopen. Check your open windows, then continue the update."
+        }
+    }
+}
+
+@MainActor public enum WorkspaceRestartPreparation {
+    case ready
+    case blocked(WorkspaceRestartRefusal)
+    public var isReady: Bool { if case .ready = self { return true }; return false }
+}
+
 /// Fixed native-to-web restart interface. It grants the page no native action.
 @MainActor final class WorkspaceViewRestart {
     let id: String
@@ -47,22 +82,23 @@ import ClientCore
         })();
         """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
     }
-    func prepare(_ requestID: String, page: WorkspacePage) async -> Bool {
-        guard request == nil, !page.retired, let url = page.webView.url, page.destination.contains(url) else { return false }
+    func prepare(_ requestID: String, page: WorkspacePage) async -> ViewRestartReceipt.Readiness? {
+        guard request == nil, !page.retired, let url = page.webView.url, page.destination.contains(url) else { return nil }
         let expectedGeneration = generation
         request = requestID; ready = false
         do {
             let value = await evaluate(page.webView, script: "return window.__amplifierViewRestart?.document", timeout: 5)
             guard request == requestID, generation == expectedGeneration,
-                  let token = value as? String, ViewRestartReceipt.identifier(token) else { return false }
+                  let token = value as? String, ViewRestartReceipt.identifier(token) else { return nil }
             document = token
             let result = await evaluate(page.webView,
                 script: "return await window.__amplifierViewRestart?.prepare(document, request)",
                 arguments: ["document": token, "request": requestID], timeout: 60)
             guard request == requestID, document == token, generation == expectedGeneration, !page.retired,
                   let currentURL = page.webView.url, page.destination.contains(currentURL),
-                  let result, ViewRestartReceipt.read(result, viewID: id, requestID: requestID) == true else { return false }
-            ready = true; return true
+                  let result, let readiness = ViewRestartReceipt.read(result, viewID: id, requestID: requestID) else { return nil }
+            ready = readiness == .ready
+            return readiness
         }
     }
     func isReady(_ requestID: String) -> Bool { request == requestID && ready && document != nil }

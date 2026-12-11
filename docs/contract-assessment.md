@@ -1,5 +1,22 @@
 # Mac contract assessment and work derived from gaps
 
+## Deferred app update feedback candidate (2026-12-11)
+
+The installed app reduced every restart refusal to an unfinished-edit/sign-in
+message. Sparkle 2.10 consumes its Ready to Install handler on the first click,
+so another click there does not resume the app's retained continuation. The
+existing preparation result now carries its closed reason and affected window;
+normal Show Window preserves the same page and editor. The app menu exposes
+Continue Update while that original continuation exists. Native actions,
+connection forms, draft saving, downloads and exact page/document identity retain
+their existing admission decisions. No service action or new update check is
+part of continuation, and successful continuation clears transient refusal.
+
+Focused receipt, WebKit and actual AppUpdater checks cover reason propagation,
+hidden-page selection without reload, stale registration/cycle refusal and one
+original callback invocation. Ordinary native CI and installed adoption remain
+separate; this source candidate has not changed a kept Mac.
+
 ## Shared Settings presentation candidate (2026-12-11)
 
 MP5 now calls for one shared Settings content surface instead of a web modal and

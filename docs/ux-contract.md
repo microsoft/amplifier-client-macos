@@ -278,6 +278,14 @@ messages. An unconfigured preview offers the authenticated downloads page and
 never claims automatic updates are active. GitHub credentials must not be bundled
 in the application or published feed.
 
+If app restart preparation refuses, show the current reason and offer **Show
+Window** for the affected editor or connection dialog. Unknown preparation is
+reported as unknown, not as an assumed unfinished edit. While Sparkle's original
+install continuation is retained, the existing app-menu update item is **Continue
+Update…**. It prepares again and resumes that same installer without a service
+request or another update check. **Later** keeps the app and work open. No polling,
+old failure or window closure retries installation or discards a draft.
+
 ## Recovery and connection controls
 
 **Reset…** in Settings → Privacy & data open that installation's signed-in Reset page. The page names

@@ -440,8 +440,11 @@ import ClientCore
         let server = try PresentationServer(); defer { server.stop() }
         let port = try await server.start()
         let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        let otherServer = try PresentationServer(); defer { otherServer.stop() }
+        let otherPort = try await otherServer.start()
+        let other = try RegisteredService(address: "http://127.0.0.1:\(otherPort)")
         let manager = WorkspaceWindows()
-        manager.update([service]); manager.open(service)
+        manager.update([service, other]); manager.open(service)
         let controller = try XCTUnwrap(NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
             .first { $0.destination.matches(service) })
         defer { controller.window?.close() }
@@ -466,12 +469,33 @@ import ClientCore
         };
         window.unsaved = true;
         """)
+        let document = try await page.evaluateJavaScript("__amplifierViewRestart.document") as? String
+        controller.select(other)
+        let otherPage = controller.webView
+        try await eventually(page: otherPage, controller: controller) {
+            try await otherPage.evaluateJavaScript("!!window.amplifierView") as? Bool == true
+        }
+        _ = try await otherPage.evaluateJavaScript("""
+        window.amplifierViewLifecycle = {
+          prepareRestart(requestId) { return {version:1,viewId:amplifierView.id,requestId,ready:true}; },
+          cancelRestart() {}
+        }; true;
+        """)
         let refused = await manager.prepareRestart(defaults: defaults)
-        XCTAssertFalse(refused); XCTAssertFalse(manager.restarting)
+        guard case let .blocked(refusal) = refused else { return XCTFail("The dirty retained page must still refuse") }
+        XCTAssertEqual(refusal.reason, .page(.unsavedEditor)); XCTAssertNotNil(refusal.showWindow)
+        XCTAssertEqual(refusal.windowTitle, "Amplifier — " + service.displayName)
+        XCTAssertFalse(manager.restarting)
         XCTAssertNil(defaults.data(forKey: WorkspaceRestartState.defaultsKey))
+        refusal.showWindow?()
+        XCTAssertTrue(controller.webView === page, "Show Window selects the exact retained page, not the currently visible computer")
+        let unchangedDocument = try await page.evaluateJavaScript("__amplifierViewRestart.document") as? String
+        XCTAssertEqual(unchangedDocument, document)
+        let unchangedDraft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        XCTAssertEqual(unchangedDraft, "keep this draft")
         _ = try await page.evaluateJavaScript("window.unsaved=false")
         let prepared = await manager.prepareRestart(defaults: defaults)
-        XCTAssertTrue(prepared); XCTAssertTrue(manager.readyToExit)
+        XCTAssertTrue(prepared.isReady); XCTAssertTrue(manager.readyToExit)
         let encoded = try XCTUnwrap(defaults.data(forKey: WorkspaceRestartState.defaultsKey))
         let saved = try JSONDecoder().decode(WorkspaceRestartState.self, from: encoded)
         XCTAssertEqual(saved.windows.first?.activeViewID, id)
@@ -486,6 +510,10 @@ import ClientCore
         XCTAssertEqual(draft, "keep this draft")
         let calls = try await page.evaluateJavaScript("restartCalls.map(row=>row[0])") as? [String]
         XCTAssertEqual(calls, ["prepare", "cancel", "prepare", "cancel"])
+
+        controller.select(other); manager.update([other])
+        refusal.showWindow?()
+        XCTAssertTrue(controller.webView === otherPage, "A stale refusal cannot select a removed registration")
 
         // A new native owner restores only the opaque ID. Browser data remains
         // with WebKit/the web lifecycle; this is not a two-process acceptance.

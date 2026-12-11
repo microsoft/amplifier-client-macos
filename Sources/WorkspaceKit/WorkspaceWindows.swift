@@ -223,9 +223,13 @@ import ClientCore
         guard remaining.isEmpty else { throw RemovalError.profilesRemain }
     }
     /// A single finite preparation. Browser content stays in its existing owner.
-    public func prepareRestart(defaults: UserDefaults) async -> Bool {
-        guard !restarting, !removingSoftware, !clearingProfiles,
-              !windows.contains(where: \.hasActiveDownloads) else { return false }
+    public func prepareRestart(defaults: UserDefaults) async -> WorkspaceRestartPreparation {
+        guard !restarting, !removingSoftware, !clearingProfiles else {
+            return .blocked(WorkspaceRestartRefusal(.nativeAction))
+        }
+        if let window = windows.first(where: \.hasActiveDownloads) {
+            return restartRefusal(.downloads, window: window)
+        }
         let request = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         restartRequest = request; restartDefaults = defaults; restartCommitted = false
         restartWindows = windows; restartPages = windows.flatMap(\.retainedPages)
@@ -233,12 +237,20 @@ import ClientCore
         emptyWindow?.freeze(true)
         for page in restartPages {
             page.cancelChatLaunch()
-            guard restartCurrent(request), await page.restart.prepare(request, page: page) else {
-                await cancelRestart(); return false
+            guard restartCurrent(request) else {
+                await cancelRestart(); return .blocked(WorkspaceRestartRefusal(.changed))
+            }
+            let readiness = await page.restart.prepare(request, page: page)
+            guard readiness == .ready else {
+                let reason: WorkspaceRestartRefusal.Reason
+                if case let .blocked(value)? = readiness { reason = .page(value) }
+                else { reason = .unavailable }
+                let result = restartRefusal(reason, page: page)
+                await cancelRestart(); return result
             }
         }
         guard restartCurrent(request), restartPages.allSatisfy({ $0.restart.isReady(request) }) else {
-            await cancelRestart(); return false
+            await cancelRestart(); return .blocked(WorkspaceRestartRefusal(.changed))
         }
         var states = restartWindows.map { $0.restartState() }
         if let window = emptyWindow?.window {
@@ -251,9 +263,29 @@ import ClientCore
             guard state.matches(services) else { throw CompanionError.changedService }
             defaults.set(try JSONEncoder().encode(state), forKey: WorkspaceRestartState.defaultsKey)
             guard defaults.synchronize() else { throw CompanionError.uncertain }
-            if readyToExit { return true }
-            await cancelRestart(); return false
-        } catch { await cancelRestart(); return false }
+            if readyToExit { return .ready }
+            await cancelRestart(); return .blocked(WorkspaceRestartRefusal(.changed))
+        } catch { await cancelRestart(); return .blocked(WorkspaceRestartRefusal(.unavailable)) }
+    }
+    private func restartRefusal(_ reason: WorkspaceRestartRefusal.Reason,
+                                page: WorkspacePage? = nil, window: WorkspaceWindow? = nil) -> WorkspaceRestartPreparation {
+        let owner = window ?? windows.first { candidate in candidate.retainedPages.contains { $0 === page } }
+        guard let owner else { return .blocked(WorkspaceRestartRefusal(reason)) }
+        let identifiesPage = page != nil
+        let title = page.map { page in
+            "Amplifier — " + (services.first { page.destination.matches($0) }?.displayName ?? page.destination.title)
+        } ?? owner.window?.title
+        return .blocked(WorkspaceRestartRefusal(reason, windowTitle: title, showWindow: { [weak self, weak owner, weak page] in
+            guard let self, let owner, !self.restarting, self.windows.contains(where: { $0 === owner }) else { return }
+            if identifiesPage {
+                guard let page, !page.retired, owner.retainedPages.contains(where: { $0 === page }),
+                      let service = self.services.first(where: { page.destination.matches($0) }) else { return }
+                // Select the retained page through the ordinary window owner;
+                // do not reload it, close its editor or change its registration.
+                owner.select(service)
+            }
+            owner.show()
+        }))
     }
     private func restartCurrent(_ request: String) -> Bool {
         !cancellingRestart && restartRequest == request && windows.map(ObjectIdentifier.init) == restartWindows.map(ObjectIdentifier.init)

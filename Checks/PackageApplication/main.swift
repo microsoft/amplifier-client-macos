@@ -715,7 +715,7 @@ private final class InvocationCount: @unchecked Sendable {
             }
             try require(Set(views.map(\.id)).count == 2 && Set(views.map(\.client)).count == 2, "distinct-view-identities")
             let prepared = await manager.prepareRestart(defaults: defaults)
-            try require(prepared, "production-prepare")
+            try require(prepared.isReady, "production-prepare")
             try require(manager.readyToExit && manager.commitRestart(), "production-commit")
             try require(try await host(request) == original, "host-unchanged-after-prepare")
             let seed = Seed(requestDigest: digest(input), pid: getpid(), host: original, profile: profile, views: views)
