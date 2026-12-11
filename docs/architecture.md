@@ -174,8 +174,11 @@ without replacing pages, first responders or drafts. The same window covers ever
 stop and cannot cancel or repeat one. Existing `quitting` admission keeps Dock
 reopen/navigation out and saves incoming notification replies in the existing
 journal without sending them. Failure restores presentation before the error
-alert and leaves the app open; only the installed owner's confirmed result allows
-quit. Remote-only quit and the managed identity/handoff rechecks are unchanged.
+alert. Its default keeps the app open; explicit **Quit Anyway** saves the latest
+native draft and allows app termination without confirming the service stopped.
+It sends no observation or service action. A failed draft save still refuses
+termination, and an in-flight local operation retains its existing quit exclusion.
+Remote-only quit and the managed identity/handoff rechecks are unchanged.
 For an exact pending per-user removal, Quit uses the existing external
 `remove-observe` transport instead of requiring the deleted launcher. Only the
 canonical owner's fresh confirmed removal leaves that installation out of the

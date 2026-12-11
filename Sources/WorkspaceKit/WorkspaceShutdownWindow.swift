@@ -94,5 +94,20 @@ import CoreFoundation
         }
         background.removeAll(); presented = false
     }
+
+    /// An explicit app-only exit does not confirm, retry or undo a service
+    /// operation. The latest draft must still be saved before allowing exit.
+    public static func confirmQuitAfterFailure(_ error: Error,
+        preserveDraft: () throws -> Void
+    ) throws -> Bool {
+        let alert = NSAlert(); alert.alertStyle = .warning
+        alert.messageText = "Amplifier couldn’t finish shutting down"
+        alert.informativeText = "Work on this Mac may still be running. You can quit the app without trying to stop it again.\n\n" + error.localizedDescription
+        alert.addButton(withTitle: "Keep Amplifier Open")
+        alert.addButton(withTitle: "Quit Anyway")
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        try preserveDraft()
+        return true
+    }
 }
 #endif

@@ -1278,10 +1278,10 @@ enum Keychain {
         guard !quitting, !localOperation else { return .terminateCancel }
         quitting = true
         Task {
-            var confirmed = false
+            var allowTermination = false
             defer {
                 shutdownWindow?.finish(); shutdownWindow = nil
-                quitting = false; sender.reply(toApplicationShouldTerminate: confirmed)
+                quitting = false; sender.reply(toApplicationShouldTerminate: allowTermination)
             }
             do {
                 let pending = try InstalledAppHandoff.pending()
@@ -1318,10 +1318,13 @@ enum Keychain {
                 // Preserve any editing completed during that interval before exit.
                 try preserveComposerDraft()
                 try unchanged()
-                confirmed = true
+                allowTermination = true
             } catch {
                 shutdownWindow?.finish(); shutdownWindow = nil
-                showLocalError(error, title: "Amplifier couldn’t finish shutting down")
+                do {
+                    allowTermination = try WorkspaceShutdownWindow.confirmQuitAfterFailure(error,
+                        preserveDraft: preserveComposerDraft)
+                } catch { showLocalError(error, title: "Your draft couldn’t be saved") }
             }
         }
         return .terminateLater

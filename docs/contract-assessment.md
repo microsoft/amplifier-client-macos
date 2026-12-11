@@ -1,5 +1,19 @@
 # Mac contract assessment and work derived from gaps
 
+## Quit after an unconfirmed service outcome candidate (2026-12-10)
+
+An installed-owner observation refusal left normal app and macOS termination
+with only an error alert and no way to proceed. MR5 now offers explicit **Quit
+Anyway** after that refusal or an unconfirmed stop. The default keeps the app
+open. The fallback saves the latest native draft and permits app termination;
+it does not claim a stopped service, repeat a command or change a pending result.
+Normal Quit and Stop, active local-operation exclusion and owner checks remain.
+
+Focused native cases cover the actual alert, default/interrupted refusal, explicit
+exit, required draft saving and restored presentation without a repeated stop.
+They require macOS execution. Native CI, actual app/macOS termination and signed
+delivery are pending; Linux source inspection does not establish those results.
+
 ## Embedded Repair admission source candidate (2026-12-10)
 
 A stopped disposable installation was refused before bundled discovery, although

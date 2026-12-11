@@ -30,8 +30,11 @@ in a native app-modal progress window. Keep other windows visibly dimmed and
 unavailable to pointer, keyboard and accessibility interaction while preserving
 their pages and unsent drafts. Do not offer another Stop or imply that closing
 progress can cancel an admitted stop. If shutdown cannot be confirmed, remove
-the busy presentation before showing the failure and keep Amplifier open. A
-notification reply received during quitting stays saved for explicit Retry.
+the busy presentation before showing the failure. Offer **Keep Amplifier Open**
+by default and explicit **Quit Anyway**, explaining that work on this Mac may
+still be running. Quit Anyway saves the latest draft and closes only the app;
+it does not retry observation or Stop. A draft-save failure keeps the app open.
+A notification reply received during quitting stays saved for explicit Retry.
 
 ## Direct choices
 

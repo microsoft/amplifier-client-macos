@@ -93,7 +93,10 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
    lifecycle owner and an informed confirmation if work may still be active.
    Remote-only connections own no local service. Existing saved local addresses
    do not silently acquire service ownership. Unknown effects are observed, not
-   automatically replayed. Updates respect the person's check/install choices.
+   automatically replayed. If observation or stopping fails, explicit **Quit
+   Anyway** closes only the app after saving its draft; it neither confirms the
+   service stopped nor sends another service command. Keeping the app open remains
+   the default. Updates respect the person's check/install choices.
    Broken: opening settings enables login startup or Quit starts a keep-alive loop.
    Affected: people controlling what runs on their Mac.
 
