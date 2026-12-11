@@ -100,13 +100,13 @@ jobs:
           AMPLIFIER_NOTARY_KEY_ID: ${{ secrets.AMPLIFIER_NOTARY_KEY_ID }}
           AMPLIFIER_NOTARY_ISSUER_ID: ${{ secrets.AMPLIFIER_NOTARY_ISSUER_ID }}
         run: python3 scripts/ci-signing.py
-      - name: Build the same native client with its normal signed update configuration
+      - name: Test and stage the native client for the final complete package
         if: inputs.candidate_run == ''
         env:
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
           AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
           AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
-        run: bash build-app.sh
+        run: bash build-app.sh --for-composition
       - name: Compose and sign the complete candidate using the original host ZIP
         if: inputs.candidate_run == ''
         env:

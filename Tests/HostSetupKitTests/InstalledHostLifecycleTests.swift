@@ -39,6 +39,11 @@ final class InstalledHostLifecycleTests: XCTestCase {
           'service start --json') /bin/cp running.json state.json; /bin/echo start >> calls ;;
           'service stop --json') /bin/cp stopped.json state.json; /bin/echo stop >> calls ;;
           'service status --json') /bin/cat state.json ;;
+          'channel --json')
+            /bin/echo "$*" >> channel-calls
+            if test -f refuse-channel; then exit 17; fi
+            /bin/cat channel.json
+            if test -f change-installation; then /bin/cp changed.json state.json; fi ;;
           'update --check --json') /bin/echo check >> maintenance-calls; /bin/cat check.json ;;
           'update --json --request-id '*) /bin/echo "$4" >> maintenance-calls; /bin/cat command.json ;;
           *) exit 4 ;;
@@ -58,12 +63,23 @@ final class InstalledHostLifecycleTests: XCTestCase {
         let initial = try HostSetupRunner.observeInstalled(at: root)
         XCTAssertTrue(initial.stopped)
         XCTAssertEqual(initial.launcher, launcher)
+        let preference = try JSONSerialization.data(withJSONObject: ["ok": true, "status": "observed", "channel": "preview", "message": "preview"])
+        try preference.write(to: root.appendingPathComponent("channel.json"))
+        let stoppedState = try Data(contentsOf: root.appendingPathComponent("state.json"))
+        XCTAssertEqual(try HostSetupRunner.channel(installation: initial.installation), preference)
+        XCTAssertEqual(try SavedUpdateChannel(data: preference, installation: initial.installation, target: "darwin-aarch64").channel, "preview")
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("state.json")), stoppedState)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("calls").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("maintenance-calls").path))
         // The installed binding reconstructs a directory URL. Its trailing slash
         // must not make the same canonical on-disk path a different installation.
         let directory = URL(fileURLWithPath: root.path, isDirectory: true)
         XCTAssertEqual(try HostSetupRunner.observeInstalled(at: directory).installation, initial.installation)
         XCTAssertTrue(try HostSetupRunner.service(.start, installation: initial.installation).ready)
         XCTAssertTrue(try HostSetupRunner.service(.start, installation: initial.installation).ready)
+        XCTAssertEqual(try HostSetupRunner.channel(installation: initial.installation), preference)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("channel-calls"), encoding: .utf8),
+                       "channel --json\nchannel --json\n")
         let observed = try InstalledMaintenance(data: HostSetupRunner.maintenance(installation: initial.installation))
         XCTAssertTrue(observed.ready)
         let update = InstalledMaintenanceRequest(installation: initial.installation)
@@ -80,6 +96,17 @@ final class InstalledHostLifecycleTests: XCTestCase {
         _ = try HostSetupRunner.maintenance(installation: initial.installation)
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("maintenance-calls"), encoding: .utf8), "check\n" + update.id + "\n")
         XCTAssertTrue(try HostSetupRunner.service(.stop, installation: initial.installation).stopped)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "start\nstop\n")
+        try Data().write(to: root.appendingPathComponent("refuse-channel"))
+        XCTAssertThrowsError(try HostSetupRunner.channel(installation: initial.installation))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("refuse-channel"))
+        var changedState = try XCTUnwrap(JSONSerialization.jsonObject(with: stoppedState) as? [String: Any])
+        changedState["home"] = root.appendingPathComponent("replacement-data").path
+        try JSONSerialization.data(withJSONObject: changedState).write(to: root.appendingPathComponent("changed.json"))
+        try Data().write(to: root.appendingPathComponent("change-installation"))
+        XCTAssertThrowsError(try HostSetupRunner.channel(installation: initial.installation))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("change-installation"))
+        try stoppedState.write(to: root.appendingPathComponent("state.json"))
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "start\nstop\n")
         let changed = try ManagedLocalInstallation(root: root.path, home: "/different/home", origin: initial.installation.origin)
         XCTAssertThrowsError(try HostSetupRunner.service(.start, installation: changed))

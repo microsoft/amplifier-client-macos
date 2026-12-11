@@ -149,6 +149,26 @@ public enum HostSetupRunner {
             return data
         }
     }
+    /// Read the saved preference through the same exact installed owner, even
+    /// while stopped. This command does not resolve a catalog or start a service.
+    public static func channel(installation: ManagedLocalInstallation) throws -> Data {
+        let root = URL(fileURLWithPath: installation.root, isDirectory: true)
+        let before = try observeInstalled(at: root)
+        guard before.installation == installation, before.registered else { throw CompanionError.changedService }
+        return try installedCall(root: root) { stage in
+            let launcher = try installedLauncher(root)
+            guard launcher == before.launcher else { throw CompanionError.changedService }
+            let (code, data) = try run(launcher, ["channel", "--json"], directory: stage, timeout: 30)
+            let after = try observeInstalled(at: root)
+            guard after.installation == installation, after.launcher == launcher, after.registered else {
+                throw CompanionError.changedService
+            }
+            guard code == 0 else {
+                throw HostSetupError.incomplete("This installation’s update channel is unavailable. No desktop update was started.")
+            }
+            return data
+        }
+    }
     /// A closed continuation through the exact installed owner. Native code
     /// carries no control token and never calls Reach or asks for OS grants.
     public static func computerSetup(_ handoff: InstalledAppHandoff,

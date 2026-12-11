@@ -64,6 +64,25 @@ never silently publish an unsigned fallback or blindly resubmit a rejection.
 
 ## Candidate and publication
 
+Local development uses `bash build-app.sh --development`, not this publication
+sequence. It builds the current architecture incrementally and ad-hoc signs the
+app without tests, archives, Apple submissions or update feeds. Run affected tests
+as work changes; keep the ordinary required native checks on the source PR.
+
+The full-candidate workflow uses `bash build-app.sh --for-composition`: it keeps
+the core/native checks and universal build, but stages the native app without
+signing or packaging that temporary container. The existing complete-package
+owner then embeds the retained host and signs/notarizes the final complete app
+and DMG. This removes a discarded native-only ZIP/DMG and their Apple submissions;
+it does not skip any final-package signature, notary or updater check.
+
+Stable Developer ID identity can be used without notarization for development
+checks that exercise Keychain, login-item or protected helper boundaries. This
+is separate from the ordinary ad-hoc UI loop and requires the existing approved
+signing environment. Do not add a self-signed root, disable Gatekeeper, change
+system policy or promise retained OS grants from an ad-hoc build. Public downloads
+continue through the final Developer ID, notarization and Gatekeeper path.
+
 1. Complete the applicable [release-readiness checks](release-readiness.md).
 2. Update `Info.plist` version/build and `RELEASE_NOTES.md` through a PR. Builds
    increase monotonically after the first public release. Merge to main.

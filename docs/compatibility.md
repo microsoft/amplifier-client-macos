@@ -1,5 +1,39 @@
 # Contract and host compatibility record
 
+## Saved installation channel source candidate (2026-12-11)
+
+Complete apps read the person's channel through the exact managed installation's
+`channel --json`, including while its service is stopped. Accepted Unified
+`3b602282e4fcf9fcc133753a98e84cbc3c4be2d1` (PR 2870; delivery planned in .24)
+returns the local saved/default channel without starting the service or resolving
+any remote catalog or recipe. Native code does not read private settings itself.
+
+The three channels `recommended`, `preview` and `experimental`, and the targets
+`darwin-aarch64` and `darwin-x86_64`, map directly to signed feeds at
+`https://raw.githubusercontent.com/microsoft/amplifier-unified/release-channels/macos/<channel>/appcast-full-<target>.xml`.
+The existing release-channels publisher owns these feed files alongside channel
+promotion. Original signed feed bytes may carry forward when a release changes
+only the app/service. Sparkle owns signature verification and native version/build
+choice. An unavailable channel or feed never falls back to the global feed.
+Client-only builds retain their existing independent feed behavior.
+
+Manual checks read the saved channel asynchronously before invoking Sparkle.
+Automatic checks use Sparkle's synchronous admission delegate, then continue the
+same check kind once after its declined session and the local read both finish.
+There is no remote prerequisite to admission, extra timer, persisted selection,
+second updater or service action. A new Sparkle session with a cached update uses
+this same local-only read; the adapter never inspects or reconstructs its cache.
+
+An explicit pending-install callback is already admitted and continues directly,
+without another preference or network read. Sparkle retains cached/deferred
+updates and normal Cancel/Skip/Dismiss choices. Existing workspace/draft/relaunch
+guards remain. No cache editing, reflection or new pending-update store is added.
+
+Source tests cover channel/target mapping, local-only response decoding, admission
+ordering and exact installed command reads while stopped. Native compilation,
+actual manual/automatic and cached Sparkle sessions, signed feed publication and
+installed adoption remain pending; source tests do not claim those outcomes.
+
 ## One local Update and app-only restart source candidate (2026-12-11)
 
 The native presentation pairs with web revision

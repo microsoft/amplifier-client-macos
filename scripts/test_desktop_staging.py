@@ -1,8 +1,13 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
+import shutil
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -108,6 +113,107 @@ class DesktopStagingTests(unittest.TestCase):
             receipt = json.loads((root / 'metadata/CLIENT-INFO.json').read_bytes())
             self.assertEqual(receipt['targets'], ['darwin-aarch64'])
             self.assertEqual(receipt['source'], 'b' * 40)
+
+
+class DevelopmentBuildTests(unittest.TestCase):
+    """Execute the public build modes with finite compiler/tool stand-ins.
+
+    This establishes orchestration and side-effect boundaries, not native
+    compilation, code-signature acceptance or macOS interaction.
+    """
+    def build(self, mode):
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name); (root / 'scripts').mkdir(); tools = root / 'tools'; tools.mkdir()
+        shutil.copyfile(Path(__file__).resolve().parents[1] / 'build-app.sh', root / 'build-app.sh')
+        trace = root / 'commands.jsonl'
+        def tool(name, body):
+            path = tools / name
+            path.write_text('#!' + sys.executable + '\n' + textwrap.dedent(body))
+            path.chmod(0o755)
+        tool('uname', '''
+            import sys
+            print('Darwin' if sys.argv[1] == '-s' else 'arm64')
+        ''')
+        tool('swift', '''
+            import json, os, pathlib, sys
+            with open(os.environ['BUILD_TRACE'], 'a') as stream:
+                stream.write(json.dumps(['swift', *sys.argv[1:]]) + '\\n')
+            debug = pathlib.Path.cwd() / '.build/debug'
+            for name in ('ClientCore', 'WorkspaceKit', 'HostProcess'):
+                directory = debug / (name + '.build'); directory.mkdir(parents=True, exist_ok=True)
+                (directory / 'module.o').touch()
+            (debug / 'Modules').mkdir(exist_ok=True)
+            for name in ('ClientCore', 'WorkspaceKit'):
+                (debug / 'Modules' / (name + '.swiftmodule')).touch()
+            (debug / 'HostProcess.build/module.modulemap').touch()
+            product = debug / 'AmplifierMacPackageTests.product'; product.mkdir(exist_ok=True)
+            import shlex
+            (product / 'Objects.LinkFileList').write_text('\\n'.join(
+                shlex.quote(str(debug / (name + '.build/module.o')))
+                for name in ('ClientCore', 'WorkspaceKit', 'HostProcess')) + '\\n')
+            if '--show-bin-path' in sys.argv:
+                print(debug if 'debug' in sys.argv else pathlib.Path.cwd() / '.build/release')
+        ''')
+        tool('swiftc', '''
+            import json, os, pathlib, sys
+            with open(os.environ['BUILD_TRACE'], 'a') as stream:
+                stream.write(json.dumps(['swiftc', *sys.argv[1:]]) + '\\n')
+            output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+            output.write_text('#!/bin/sh\\nexit 0\\n'); output.chmod(0o755)
+        ''')
+        tool('lipo', "print('arm64 x86_64')\n")
+        stage = '''
+            import json, os, pathlib, sys
+            with open(os.environ['BUILD_TRACE'], 'a') as stream:
+                stream.write(json.dumps(['stage', *sys.argv[1:]]) + '\\n')
+            app = pathlib.Path(sys.argv[sys.argv.index('--app') + 1])
+            (app / 'Contents/MacOS').mkdir(parents=True)
+            (app / 'Contents/MacOS/Amplifier').touch()
+        '''
+        (root / 'scripts/stage-desktop-app.py').write_text(textwrap.dedent(stage))
+        (root / 'sign-app.sh').write_text('''#!/bin/bash
+python3 - <<'PY'
+import json, os
+with open(os.environ['BUILD_TRACE'], 'a') as stream:
+    stream.write(json.dumps(['sign', {key: os.environ.get(key) for key in
+        ('AMPLIFIER_SIGNING_IDENTITY', 'AMPLIFIER_REQUIRE_NOTARIZATION',
+         'AMPLIFIER_UPDATE_FEED_URL', 'AMPLIFIER_UPDATE_PUBLIC_KEY')}]) + '\\n')
+PY
+''')
+        environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+            BUILD_TRACE=str(trace), AMPLIFIER_SIGNING_IDENTITY='Developer ID Application: Fixture',
+            AMPLIFIER_REQUIRE_NOTARIZATION='1', AMPLIFIER_UPDATE_FEED_URL='https://example.invalid/feed.xml',
+            AMPLIFIER_UPDATE_PUBLIC_KEY='fixture-key')
+        result = subprocess.run(['bash', str(root / 'build-app.sh'), mode], env=environment,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return root, [json.loads(line) for line in trace.read_text().splitlines()]
+
+    def test_development_is_incremental_current_architecture_without_release_effects(self):
+        root, calls = self.build('--development')
+        self.assertEqual([call for call in calls if call[0] == 'swift'], [
+            ['swift', 'build', '-c', 'debug', '--arch', 'arm64', '--product', 'Amplifier'],
+            ['swift', 'build', '-c', 'debug', '--arch', 'arm64', '--show-bin-path']])
+        self.assertFalse(any(call[0] == 'swiftc' for call in calls))
+        stage = next(call for call in calls if call[0] == 'stage')
+        self.assertEqual(stage[stage.index('--development-architecture') + 1], 'arm64')
+        self.assertEqual(calls[-1], ['sign', {
+            'AMPLIFIER_SIGNING_IDENTITY': '-', 'AMPLIFIER_REQUIRE_NOTARIZATION': '0',
+            'AMPLIFIER_UPDATE_FEED_URL': '', 'AMPLIFIER_UPDATE_PUBLIC_KEY': ''}])
+        self.assertTrue((root / 'dist/development/Amplifier.app/Contents/MacOS/Amplifier').is_file())
+        self.assertEqual(list((root / 'dist').glob('*.zip')), [])
+        self.assertEqual(list((root / 'dist').glob('*.dmg')), [])
+
+    def test_full_composition_stages_after_checks_without_intermediate_sign_or_packages(self):
+        root, calls = self.build('--for-composition')
+        self.assertEqual(calls[0], ['swift', 'test'])
+        self.assertIn(['swift', 'build', '-c', 'release', '--arch', 'arm64', '--arch', 'x86_64'], calls)
+        self.assertTrue(any(call[0] == 'swiftc' for call in calls))
+        self.assertFalse(any(call[0] == 'sign' for call in calls))
+        self.assertTrue((root / 'dist/Amplifier.app/Contents/MacOS/Amplifier').is_file())
+        self.assertTrue((root / 'dist/package-application-check').is_file())
+        self.assertEqual(list((root / 'dist').glob('*.zip')), [])
+        self.assertEqual(list((root / 'dist').glob('*.dmg')), [])
 
 
 if __name__ == '__main__':

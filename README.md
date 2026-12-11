@@ -96,13 +96,19 @@ Use Xcode 26.3 or newer with its macOS SDK:
 ```sh
 git clone https://github.com/microsoft/amplifier-client-macos.git
 cd amplifier-client-macos
-bash build-app.sh
-open dist/Amplifier.app
+bash build-app.sh --development
+open dist/development/Amplifier.app
 ```
 
-The build runs core and native checks, then produces a universal app, ZIP and
-DMG under `dist/`. Without distribution configuration it is ad-hoc signed and
-has no automatic update feed. See [contributing](CONTRIBUTING.md) and
+This incremental debug build targets the current Mac, reuses SwiftPM's build
+and pinned dependencies, and signs locally without an Apple account. It produces
+only the app, with no automatic update feed, ZIP, DMG or notarization. Run the
+affected tests separately, for example `swift test --filter WorkspaceRestart`.
+Use an isolated development account or disposable Mac: the app keeps the normal
+bundle identity and can see that account's existing Amplifier preferences.
+
+`bash build-app.sh` retains the universal distribution build and all core/native
+checks. See [contributing](CONTRIBUTING.md) and
 [release instructions](docs/releasing.md).
 
 This is an experimental preview; see the [support policy](SUPPORT.md).
