@@ -135,8 +135,8 @@ import ClientCore
             settings.view.frame = window.contentView!.bounds
             settings.view.autoresizingMask = [.width, .height]; window.contentView = settings.view
         }
-        emptySettings?.present(section, selected, true)
         emptyWindow?.showWindow(nil); emptyWindow?.window?.makeKeyAndOrderFront(nil)
+        emptySettings?.present(section, selected, true)
         NSApp.activate(ignoringOtherApps: true)
     }
     public var focusedService: RegisteredService? {
@@ -525,8 +525,8 @@ import ClientCore
         active.chrome.deactivate(); fallbackChrome()
         settingsRequested = true; nativeSettingsVisible = true
         if let section { localSection = section }
-        localSettings?.present(localSection, registrations.first { destination.matches($0) }, true)
         layoutSettings()
+        localSettings?.present(localSection, registrations.first { destination.matches($0) }, true)
     }
     func presentSettings(_ presentation: WorkspaceSettingsPresentation) {
         guard purpose == .work, !active.retired, active.status.isEmpty else { return }

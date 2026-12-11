@@ -178,9 +178,9 @@ enum ConnectionAction { case pause, resume, forget }
         snapshot["revision"] = revision
         return snapshot
     }
-    private func publish() {
+    private func publish(forPresentation: Bool = false) {
         let previous = revision, snapshot = read()
-        guard revision != previous else { return }
+        guard forPresentation || revision != previous else { return }
         bridge?.publish(snapshot); changed?()
     }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {
@@ -197,7 +197,7 @@ enum ConnectionAction { case pause, resume, forget }
     func present(section: WorkspaceSettingsSection?, service: RegisteredService?, nativeOnly: Bool) {
         self.nativeOnly = nativeOnly; context = service
         if let section { showSection(section, persist: false) }
-        refreshForPresentation()
+        loginItem.refresh(); publish(forPresentation: true)
     }
     func showSection(_ section: WorkspaceSettingsSection, persist: Bool = true) {
         self.section = section
@@ -212,7 +212,7 @@ enum ConnectionAction { case pause, resume, forget }
     func updateNoticeVisibility() { publish() }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { documentRevision += 1 }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        showSection(section, persist: false); publish()
+        showSection(section, persist: false); publish(forPresentation: true)
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {

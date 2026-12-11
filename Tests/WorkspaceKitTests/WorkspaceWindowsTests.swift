@@ -206,10 +206,14 @@ import ClientCore
         _ = NSApplication.shared
         let manager = WorkspaceWindows()
         var constructions = 0, renders: [WorkspaceSettingsSection?] = []
-        manager.makeLocalSettings = { _ in
+        manager.makeLocalSettings = { window in
             constructions += 1
-            return WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
-                present: { group, _, nativeOnly in XCTAssertTrue(nativeOnly); renders.append(group) })
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680))
+            return WorkspaceLocalSettings(view: view,
+                present: { group, _, nativeOnly in
+                    XCTAssertTrue(nativeOnly); XCTAssertTrue(window.isVisible); XCTAssertFalse(view.isHidden)
+                    renders.append(group)
+                })
         }
         manager.openSettings(section: .updates)
         let window = try XCTUnwrap(manager.settingsWindow)
@@ -233,7 +237,13 @@ import ClientCore
         var renders = 0
         let sharedView = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 680))
         let controller = WorkspaceWindow(destination: target, makeLocalSettings: { _ in
-            WorkspaceLocalSettings(view: sharedView, present: { _, _, _ in renders += 1 })
+            WorkspaceLocalSettings(view: sharedView, present: { _, _, nativeOnly in
+                if nativeOnly {
+                    XCTAssertFalse(sharedView.isHidden, "The local page is visible before its current state is published")
+                    XCTAssertTrue(sharedView.window?.isVisible == true)
+                }
+                renders += 1
+            })
         })
         controller.update([service]); controller.show(); defer { controller.close() }
         let window = try XCTUnwrap(controller.window), content = try XCTUnwrap(window.contentView)

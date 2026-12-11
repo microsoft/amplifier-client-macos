@@ -588,8 +588,13 @@ MainActor.assumeIsolated {
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
     precondition(settingsPublications == initialPublications,
                  "Unchanged status observations do not render Settings again")
+    let beforePresentation = settings.read()["revision"] as! Int
+    settings.present(section: .general, service: nil, nativeOnly: true)
+    precondition(settingsPublications == initialPublications + 1
+                 && settings.read()["revision"] as! Int == beforePresentation,
+                 "Opening a preloaded page publishes the unchanged state without invalidating it")
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Checking"])
-    precondition(settingsPublications == initialPublications + 1,
+    precondition(settingsPublications == initialPublications + 2,
                  "A changed service status publishes once")
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
     precondition(settings.window!.level == .normal && settings.window!.toolbar == nil)
