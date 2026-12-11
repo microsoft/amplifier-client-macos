@@ -473,7 +473,11 @@ private final class InvocationCount: @unchecked Sendable {
                     history: digest(try JSONSerialization.data(withJSONObject: sessions, options: .sortedKeys)))
     }
     static func script(_ page: WKWebView, _ source: String, _ arguments: [String: Any] = [:]) async throws -> Any? {
-        try await page.callAsyncJavaScript(source, arguments: arguments, in: nil, in: .page)
+        try await withCheckedThrowingContinuation { continuation in
+            page.callAsyncJavaScript(source, arguments: arguments, in: nil, in: .page) { result in
+                continuation.resume(with: result.map { $0 as Any? })
+            }
+        }
     }
     static func until(_ stage: String, _ ready: () async throws -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(30)
