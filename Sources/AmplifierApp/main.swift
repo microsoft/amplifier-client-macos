@@ -647,7 +647,7 @@ enum Keychain {
     }
     private var nativeRestartRefusal: WorkspaceRestartRefusal? {
         if quitting || localOperation || maintenanceBusy || !sends.isEmpty || !notificationWaits.isEmpty {
-            return restartRefusal(.nativeAction, window: startupWindow?.window ?? shutdownWindow?.window ?? composer?.window)
+            return WorkspaceRestartRefusal(.nativeAction)
         }
         if let settings = allSettings.first(where: { !$0.readyForAppRestart }) {
             return restartRefusal(.connection, window: settings.window)
@@ -1543,7 +1543,7 @@ enum Keychain {
     }
     @objc private func showServiceSettings() { openSettings(section: .computers) }
     @objc private func showUpdateSettings() {
-        if updater.resumePendingInstall() { return }
+        if updater.awaitingRelaunch { performMaintenance(check: true); return }
         openSettings(section: .updates)
     }
     @objc private func showHelp() {
