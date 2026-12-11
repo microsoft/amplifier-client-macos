@@ -179,6 +179,11 @@ native draft and allows app termination without confirming the service stopped.
 It sends no observation or service action. A failed draft save still refuses
 termination, and an in-flight local operation retains its existing quit exclusion.
 Remote-only quit and the managed identity/handoff rechecks are unchanged.
+The ordinary menu enters AppKit termination synchronously. Its existing
+asynchronous termination reply first cancels app-only restart preparation, then
+observes and confirms local shutdown. Calling `terminate` from a Swift concurrency
+task can leave AppKit's nested termination loop holding the main executor needed
+by that reply; cancellation therefore belongs to the termination owner.
 For an exact pending per-user removal, Quit uses the existing external
 `remove-observe` transport instead of requiring the deleted launcher. Only the
 canonical owner's fresh confirmed removal leaves that installation out of the
