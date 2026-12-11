@@ -536,6 +536,26 @@ private final class InvocationCount: @unchecked Sendable {
         }
         return try decodeView(value)
     }
+    static func restoreDiagnostic(_ expected: View, _ actual: View?, url: URL?, loading: Bool) -> String {
+        let page: String
+        switch url?.path {
+        case nil: page = "none"
+        case "", "/": page = "root"
+        case "/login": page = "login"
+        default: page = "other"
+        }
+        func number(_ value: Double?) -> String {
+            guard let value, value.isFinite else { return "none" }
+            return String(value)
+        }
+        // Only comparisons and geometry leave the check, never view/client/chat
+        // identities, draft text, URLs, cookies or arbitrary error descriptions.
+        return "WORKSPACE_RESTART_COMPARISON ready=\(actual != nil)"
+            + " sameView=\(actual?.id == expected.id) sameChat=\(actual?.session == expected.session)"
+            + " sameDraft=\(actual?.draft == expected.draft) sameAnchor=\(actual?.anchor == expected.anchor)"
+            + " expectedOffset=\(number(expected.offset)) actualOffset=\(number(actual?.offset))"
+            + " offsetDelta=\(number(actual.map { $0.offset - expected.offset })) loading=\(loading) page=\(page)"
+    }
     static func checkViewDecoding() throws {
         let waiting = try decodeView("null")
         precondition(waiting == nil)
@@ -548,6 +568,27 @@ private final class InvocationCount: @unchecked Sendable {
             do { _ = try decodeView(invalid) } catch { refused = true }
             precondition(refused, "Malformed observation must be an ordinary failed check")
         }
+        let expected = View(id: "private-view", client: "private-client", session: "private-chat",
+                            draft: "private-draft", anchor: "private-anchor", offset: 3.25)
+        let missing = restoreDiagnostic(expected, nil, url: nil, loading: true)
+        precondition(missing == "WORKSPACE_RESTART_COMPARISON ready=false sameView=false sameChat=false"
+                     + " sameDraft=false sameAnchor=false expectedOffset=3.25 actualOffset=none offsetDelta=none loading=true page=none")
+        let resumed = View(id: expected.id, client: "new-private-client", session: expected.session,
+                           draft: expected.draft, anchor: expected.anchor, offset: expected.offset)
+        let matching = restoreDiagnostic(expected, resumed,
+            url: URL(string: "https://workspace.example.test/?chat=private-chat"), loading: false)
+        precondition(matching == "WORKSPACE_RESTART_COMPARISON ready=true sameView=true sameChat=true"
+                     + " sameDraft=true sameAnchor=true expectedOffset=3.25 actualOffset=3.25 offsetDelta=0.0 loading=false page=root")
+        let changed = View(id: expected.id, client: "new-private-client", session: "another-private-chat",
+                           draft: "another-private-draft", anchor: expected.anchor, offset: 10)
+        let mismatch = restoreDiagnostic(expected, changed,
+            url: URL(string: "https://workspace.example.test/login?token=private-token"), loading: false)
+        precondition(mismatch == "WORKSPACE_RESTART_COMPARISON ready=true sameView=true sameChat=false"
+                     + " sameDraft=false sameAnchor=true expectedOffset=3.25 actualOffset=10.0 offsetDelta=6.75 loading=false page=login")
+        let other = restoreDiagnostic(expected, changed,
+            url: URL(string: "https://workspace.example.test/private-path?token=private-token"), loading: false)
+        precondition(other.hasSuffix("page=other"))
+        precondition([missing, matching, mismatch, other].allSatisfy { !$0.contains("private") && !$0.contains("example.test") })
     }
     // A held in-memory navigation makes the loading boundary deterministic;
     // no host, account profile, cookie, network server or installed app is used.
@@ -693,10 +734,17 @@ private final class InvocationCount: @unchecked Sendable {
                 guard let controller = windows.first(where: { $0.restartState().activeViewID == expected.id })
                 else { throw Failure(stage: "restored-view-identity") }
                 controller.show()
-                try await until("restored-draft-selection-reading") {
-                    guard let actual = try await view(controller.webView) else { return false }
-                    return actual.id == expected.id && actual.session == expected.session && actual.draft == expected.draft
-                        && actual.anchor == expected.anchor && abs(actual.offset-expected.offset) <= 3
+                var observed: View?
+                do {
+                    try await until("restored-draft-selection-reading") {
+                        observed = try await view(controller.webView)
+                        guard let actual = observed else { return false }
+                        return actual.id == expected.id && actual.session == expected.session && actual.draft == expected.draft
+                            && actual.anchor == expected.anchor && abs(actual.offset-expected.offset) <= 3
+                    }
+                } catch let failure as Failure where failure.stage == "restored-draft-selection-reading" {
+                    print(restoreDiagnostic(expected, observed, url: controller.webView.url, loading: controller.webView.isLoading))
+                    throw failure
                 }
             }
             try require(try await host(request) == original, "host-and-history-unchanged-after-restore")
