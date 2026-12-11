@@ -5,7 +5,7 @@ import XCTest
 @testable import WorkspaceKit
 
 @MainActor final class WorkspaceShutdownWindowTests: XCTestCase {
-    private enum SyntheticFailure: Error { case stopUnconfirmed, observationTimedOut }
+    private enum SyntheticFailure: Error { case stopUnconfirmed, observationTimedOut, draftNotSaved }
     private final class StopCalls: @unchecked Sendable {
         private let lock = NSLock()
         private var value = 0
@@ -48,6 +48,62 @@ import XCTest
             guard observed.wait(timeout: .now() + 3) == .success else { throw SyntheticFailure.observationTimedOut }
             if failing { throw SyntheticFailure.stopUnconfirmed }
         }
+    }
+
+    private func answerQuitFailure(_ response: NSApplication.ModalResponse,
+        preserveDraft: () throws -> Void,
+        observe: @escaping @MainActor (NSWindow) -> Void = { _ in }
+    ) throws -> Bool {
+        _ = NSApplication.shared
+        let timer = Timer(timeInterval: 0.01, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                guard let window = NSApp.modalWindow else {
+                    XCTFail("Expected the actual quit-failure alert"); NSApp.abortModal(); return
+                }
+                observe(window)
+                NSApp.stopModal(withCode: response)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        defer { timer.invalidate() }
+        return try WorkspaceShutdownWindow.confirmQuitAfterFailure(SyntheticFailure.stopUnconfirmed,
+            preserveDraft: preserveDraft)
+    }
+
+    private func descendants(of view: NSView) -> [NSView] {
+        [view] + view.subviews.flatMap { descendants(of: $0) }
+    }
+
+    func testUnconfirmedServiceOffersExplicitAppOnlyExitAndKeepsOpenByDefault() throws {
+        var saves = 0
+        for response in [NSApplication.ModalResponse.alertFirstButtonReturn, .abort, .cancel] {
+            let quit = try answerQuitFailure(response, preserveDraft: { saves += 1 }) { window in
+                let views = self.descendants(of: window.contentView!)
+                let buttons = views.compactMap { $0 as? NSButton }
+                XCTAssertEqual(Set(buttons.map(\.title)), ["Keep Amplifier Open", "Quit Anyway"])
+                let keep = buttons.first { $0.title == "Keep Amplifier Open" }
+                XCTAssertTrue(window.defaultButtonCell === keep?.cell)
+                let text = views.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: "\n")
+                XCTAssertTrue(text.contains("Work on this Mac may still be running."))
+                XCTAssertTrue(text.contains("without trying to stop it again"))
+            }
+            XCTAssertFalse(quit)
+        }
+        XCTAssertEqual(saves, 0)
+    }
+
+    func testQuitAnywayRequiresOneSuccessfulFinalDraftSave() throws {
+        var saves = 0
+        XCTAssertTrue(try answerQuitFailure(.alertSecondButtonReturn, preserveDraft: { saves += 1 }))
+        XCTAssertEqual(saves, 1)
+        XCTAssertThrowsError(try answerQuitFailure(.alertSecondButtonReturn, preserveDraft: {
+            saves += 1; throw SyntheticFailure.draftNotSaved
+        })) { error in
+            guard case SyntheticFailure.draftNotSaved = error else {
+                XCTFail("Expected draft-save refusal, received \(error)"); return
+            }
+        }
+        XCTAssertEqual(saves, 2)
     }
 
     func testDelayedStopsShowOneModalAndDisableAllVisibleWindowsWithoutReplacingDrafts() throws {
@@ -130,6 +186,15 @@ import XCTest
             XCTAssertEqual(draft.text, "Keep this unsent draft")
         }
         XCTAssertEqual(calls.count, 1, "An interrupted modal must await the one original stop")
+        var saved = ""
+        XCTAssertTrue(try answerQuitFailure(.alertSecondButtonReturn, preserveDraft: { saved = draft.text }) { _ in
+            XCTAssertFalse(progress.window?.isVisible == true)
+            XCTAssertFalse(workspace.isAccessibilityEnabled())
+            XCTAssertEqual(draft.alphaValue, 0.7)
+            XCTAssertTrue(workspace.contentView === draft)
+        })
+        XCTAssertEqual(saved, "Keep this unsent draft")
+        XCTAssertEqual(calls.count, 1, "Quit Anyway closes only the app; it never repeats the service stop")
     }
 }
 #endif

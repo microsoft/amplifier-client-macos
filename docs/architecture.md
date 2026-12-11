@@ -25,8 +25,11 @@ repeat native observations or write `settingsPane` or any preference.
 Its six-group native chooser is available only offline or without a host, in the
 same window. A no-host window has no synthetic destination or WebKit profile;
 choosing a saved computer attaches its ordinary page to that exact window.
-The content is scrollable, beside the web view in wide windows and below it in
-narrow windows. Local login, registry, Keychain, Tempo, notifications, service
+Offline native content fills the window below its normal titlebar. The existing
+web view and drafts remain hidden, with presentation suspended until returning
+to that computer or online Settings. Online native content stays scrollable,
+beside the web view in wide windows and below it in narrow windows.
+Local login, registry, Keychain, Tempo, notifications, service
 and Sparkle owners remain unchanged. Layout never sends one of their actions.
 
 Local status is a bounded `HostSetupRunner.observeInstalled` read on deliberate
@@ -171,8 +174,11 @@ without replacing pages, first responders or drafts. The same window covers ever
 stop and cannot cancel or repeat one. Existing `quitting` admission keeps Dock
 reopen/navigation out and saves incoming notification replies in the existing
 journal without sending them. Failure restores presentation before the error
-alert and leaves the app open; only the installed owner's confirmed result allows
-quit. Remote-only quit and the managed identity/handoff rechecks are unchanged.
+alert. Its default keeps the app open; explicit **Quit Anyway** saves the latest
+native draft and allows app termination without confirming the service stopped.
+It sends no observation or service action. A failed draft save still refuses
+termination, and an in-flight local operation retains its existing quit exclusion.
+Remote-only quit and the managed identity/handoff rechecks are unchanged.
 For an exact pending per-user removal, Quit uses the existing external
 `remove-observe` transport instead of requiring the deleted launcher. Only the
 canonical owner's fresh confirmed removal leaves that installation out of the
@@ -589,6 +595,15 @@ chat home. An existing consumer installation keeps its installed updater.
 The client neither searches legacy paths nor treats a service registration as
 authority to execute or replace it. Unified validates the discovered identity
 again before making changes and owns work preservation, handover and rollback.
+
+Explicit Repair from a complete app passes the saved local root to this same
+bundled owner. Native code checks that discovery selects that consumer root and
+round-trips the owner's opaque selection. It does not first run the old launcher
+or evaluate certificate trust: those are not ownership of the local program files
+that need repair. Unified validates the installation and preserves its home,
+configuration, connection and stopped state. Native completion follows the
+original operation without adding a trust request or a Start action. The
+independently installed online helper retains its separate witness protocol.
 
 After adoption starts, the window observes the original operation. When the
 host reports that replacement has not begun, its waiting instruction can offer

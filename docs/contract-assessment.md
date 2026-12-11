@@ -1,5 +1,44 @@
 # Mac contract assessment and work derived from gaps
 
+## Current private qualification (0.1.24 preparation)
+
+The native source through `d2053686` passed 400 native tests and the ordinary
+tooling checks. A disposable offline Mac installation then exercised Quit Anyway,
+one normal embedded Repair, stopped completion, Start, opening AI connections in
+the existing window, and normal Quit and Stop. Repair preserved all 77 compared
+table snapshots and eight native preferences before Start. Later service
+lifecycle changed runtime and projection rows as expected; row-by-row equality
+after lifecycle, populated drafts and real model continuity were not established.
+
+The retained-runtime signing and complete-download transition have focused
+producer checks. Final signed packages, both architecture update feeds and public
+delivery remain pending. These results do not establish Windows or Ubuntu parity.
+
+## Quit after an unconfirmed service outcome candidate (2026-12-10)
+
+An installed-owner observation refusal left normal app and macOS termination
+with only an error alert and no way to proceed. MR5 now offers explicit **Quit
+Anyway** after that refusal or an unconfirmed stop. The default keeps the app
+open. The fallback saves the latest native draft and permits app termination;
+it does not claim a stopped service, repeat a command or change a pending result.
+Normal Quit and Stop, active local-operation exclusion and owner checks remain.
+
+Focused native cases cover the actual alert, default/interrupted refusal, explicit
+exit, required draft saving and restored presentation without a repeated stop.
+They require macOS execution. Native CI, actual app/macOS termination and signed
+delivery are pending; Linux source inspection does not establish those results.
+
+## Embedded Repair admission source candidate (2026-12-10)
+
+A stopped disposable installation was refused before bundled discovery, although
+its saved identity and ordinary macOS verification's exact leaf/CA chain matched.
+The discarded inner error remains unknown. MR4 now delegates embedded Repair
+admission to the canonical owner, removing old-launcher and trust prerequisites;
+the independent online helper remains unchanged. Focused tests cover missing
+launcher/certificate files, selected-root/operation binding, canonical refusals,
+no replay and stopped completion without trust or pairing. Native CI and installed
+repair remain pending; source changes do not establish a successful repair.
+
 ## Same-window Settings source candidate (2026-12-10)
 
 MP5 now explicitly covers Settings in the current workspace document, with
@@ -30,9 +69,9 @@ canonical completed `consumer` or `script` result may reuse effective macOS SSL
 trust after private certificate, exact hostname and returned fingerprint checks.
 It returns no new trust request and keeps Apple Installer's parent result
 exchange. Unified retains discovery, confirmation, network preservation and
-operation authority. Explicit menu Repair retains its pre-effect and final
-witness checks; fresh/browser-wide trust and stopped-installation meanings stay
-unchanged. No native registry discovery or new trust mechanism is introduced.
+operation authority. For native-only downloads, explicit menu Repair retains its
+pre-effect and final witness checks; fresh/browser-wide trust and stopped-installation
+meanings stay unchanged. No native registry discovery or new trust mechanism is introduced.
 
 Affected cases cover both retained kinds, exact certificate/hostname inputs,
 fresh exclusion, failed trust, changed fingerprint, unsafe files and stopped

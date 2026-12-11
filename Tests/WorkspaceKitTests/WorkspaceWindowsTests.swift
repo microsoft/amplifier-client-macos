@@ -230,20 +230,60 @@ import ClientCore
         _ = NSApplication.shared
         let (service, target) = try destination()
         var renders = 0
+        let lowerControl = NSButton(title: "Lower setting", target: nil, action: nil)
+        lowerControl.frame = NSRect(x: 24, y: 10, width: 220, height: 32)
         let controller = WorkspaceWindow(destination: target, makeLocalSettings: { _ in
-            WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680))
+            view.addSubview(lowerControl)
+            return WorkspaceLocalSettings(view: view,
                 present: { _, _, _ in renders += 1 })
         })
         controller.update([service]); controller.show(); defer { controller.close() }
+        let window = try XCTUnwrap(controller.window), content = try XCTUnwrap(window.contentView)
         for size in [NSSize(width: 1200, height: 800), NSSize(width: 620, height: 440)] {
-            controller.window?.setContentSize(size)
+            window.setContentSize(size)
             controller.presentSettings(.group(.appearance))
             controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
-            controller.window?.contentView?.layoutSubtreeIfNeeded()
+            content.layoutSubtreeIfNeeded()
+            XCTAssertFalse(controller.webView.isHidden)
             XCTAssertGreaterThanOrEqual(controller.webView.bounds.width, 620)
             XCTAssertGreaterThan(controller.webView.bounds.height, 180)
         }
         XCTAssertEqual(renders, 1, "Resizing does not rebuild content or repeat native observations")
+        let scroll = try XCTUnwrap(content.subviews.compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTUnwrap(scroll.documentView)
+        // Match both the normal guest window and the minimum supported window.
+        // Switching online/offline at the same size must invalidate the layout.
+        for size in [NSSize(width: 1200, height: 800), NSSize(width: 1024, height: 680), NSSize(width: 620, height: 440)] {
+            window.setContentSize(size)
+            controller.integrateChrome(regions: [], background: nil)
+            controller.showNativeSettings(.updates)
+            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
+            content.layoutSubtreeIfNeeded()
+            XCTAssertTrue(controller.webView.isHidden)
+            XCTAssertFalse(controller.chromeIntegrated)
+            XCTAssertFalse(window.styleMask.contains(.fullSizeContentView))
+            XCTAssertFalse(scroll.isHidden)
+            XCTAssertEqual(scroll.frame, content.bounds, "Offline Settings owns the whole usable window")
+            controller.refresh()
+            XCTAssertTrue(controller.webView.isHidden, "A status refresh cannot uncover the retained page")
+            XCTAssertTrue(controller.nativeSettingsVisible)
+            // Ask AppKit to expose a real control through its enclosing scroll
+            // view. Dispatching a wheel event does not establish completed
+            // scrolling, nor does an arbitrary document origin prove reachability.
+            _ = lowerControl.scrollToVisible(lowerControl.bounds)
+            content.layoutSubtreeIfNeeded()
+            XCTAssertTrue(scroll.documentVisibleRect.contains(document.convert(lowerControl.bounds, from: lowerControl)),
+                          "AppKit scrolling must expose the whole lower control")
+            let point = lowerControl.convert(NSPoint(x: lowerControl.bounds.midX, y: lowerControl.bounds.midY), to: content.superview)
+            XCTAssertTrue(content.hitTest(point) === lowerControl,
+                          "The exposed native control must receive input instead of the retained page")
+            XCTAssertTrue(scroll.documentView === document)
+            controller.presentSettings(.group(.appearance))
+            content.layoutSubtreeIfNeeded()
+            XCTAssertFalse(controller.webView.isHidden)
+            XCTAssertLessThan(scroll.frame.height, content.bounds.height)
+        }
         controller.clearSettingsPresentation()
         XCTAssertEqual(controller.settingsPresentation, .hidden)
         controller.showNativeSettings(.updates); XCTAssertTrue(controller.nativeSettingsVisible)

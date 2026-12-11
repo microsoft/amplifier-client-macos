@@ -18,6 +18,14 @@ on:
         description: Exact original native producer run attempt
         type: string
         default: '1'
+      retained_runtime_source:
+        description: Optional exact original native producer source; reuse its runtime without rebuilding dependencies
+        type: string
+        required: false
+      retained_runtime_sha256:
+        description: Exact original reusable runtime ZIP digest; required with retained_runtime_source
+        type: string
+        required: false
       application_run:
         description: Original successful release.yml application run (blank uses legacy own prepare-candidate)
         type: string
@@ -47,6 +55,8 @@ jobs:
       PRODUCER_SOURCE: ${{ inputs.producer_source || inputs.source }}
       ORIGINAL_RUN: ${{ inputs.original_run }}
       ORIGINAL_ATTEMPT: ${{ inputs.original_attempt }}
+      RETAINED_RUNTIME_SOURCE: ${{ inputs.retained_runtime_source }}
+      RETAINED_RUNTIME_SHA256: ${{ inputs.retained_runtime_sha256 }}
       APPLICATION_RUN: ${{ inputs.application_run }}
       APPLICATION_ATTEMPT: ${{ inputs.application_attempt }}
       APPLICATION_CHECKOUT: ${{ inputs.application_run != '' && 'application-unified' || 'canonical-unified' }}
@@ -75,9 +85,10 @@ jobs:
         with:
           enable-cache: false
       - name: Check original source and completed native target before signing
+        id: original
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/signed-host-candidate.py validate --checkout canonical-unified --producer-source "$PRODUCER_SOURCE" --application-checkout "$APPLICATION_CHECKOUT" --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --original-attempt "$ORIGINAL_ATTEMPT" --application-run "$APPLICATION_RUN" --application-attempt "$APPLICATION_ATTEMPT" --target "$TARGET"
+        run: python scripts/signed-host-candidate.py validate --checkout canonical-unified --producer-source "$PRODUCER_SOURCE" --application-checkout "$APPLICATION_CHECKOUT" --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --original-attempt "$ORIGINAL_ATTEMPT" --application-run "$APPLICATION_RUN" --application-attempt "$APPLICATION_ATTEMPT" --target "$TARGET" --retained-runtime-source "$RETAINED_RUNTIME_SOURCE" --retained-runtime-sha256 "$RETAINED_RUNTIME_SHA256" --inputs original-inputs
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           repository: microsoft/amplifier-unified
@@ -93,13 +104,24 @@ jobs:
           name: host-source-resolution
           path: original-inputs/host-resolution
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.retained_runtime_source == ''
         with:
           repository: microsoft/amplifier-unified
           run-id: ${{ inputs.original_run }}
           github-token: ${{ github.token }}
           name: consumer-frozen-sources
           path: original-inputs/frozen
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.retained_runtime_source != ''
+        with:
+          repository: microsoft/amplifier-unified
+          run-id: ${{ inputs.original_run }}
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ steps.original.outputs.runtime_artifact }}
+          merge-multiple: true
+          path: original-inputs/retained
       - name: Bind frozen native sources to the selected original application run
+        if: inputs.retained_runtime_source == ''
         run: python scripts/signed-host-candidate.py validate-inputs --checkout canonical-unified --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --application-run "$APPLICATION_RUN" --application-attempt "$APPLICATION_ATTEMPT" --target "$TARGET" --inputs original-inputs
       - name: Prepare existing Developer ID and notary owner
         env:
@@ -111,6 +133,7 @@ jobs:
           AMPLIFIER_NOTARY_ISSUER_ID: ${{ secrets.AMPLIFIER_NOTARY_ISSUER_ID }}
         run: python scripts/ci-signing.py
       - name: Build native payload with Developer ID before canonical inventory and seal
+        if: inputs.retained_runtime_source == ''
         env:
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
         run: |
@@ -124,6 +147,13 @@ jobs:
             configuration_args=(--configuration "$GITHUB_WORKSPACE/original-inputs/frozen/runtime-configuration.json")
           fi
           python -B canonical-unified/scripts/build_consumer_candidate.py --source "$APPLICATION_SOURCE" "${application_args[@]}" "${configuration_args[@]}" --distributions "$GITHUB_WORKSPACE/original-inputs/distributions" --host-resolution "$GITHUB_WORKSPACE/original-inputs/host-resolution" --frozen-sources "$GITHUB_WORKSPACE/original-inputs/frozen/frozen-sources.json" --runtime-lock "$GITHUB_WORKSPACE/original-inputs/frozen/runtime-seed.lock" --output "$RUNNER_TEMP/signed-host" --mac-signing-identity "$AMPLIFIER_SIGNING_IDENTITY"
+      - name: Sign retained runtime and compose the original application without rebuilding dependencies
+        if: inputs.retained_runtime_source != ''
+        env:
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+        run: |
+          uv pip install --system 'packaging==25.0'
+          python -B scripts/signed-host-candidate.py reuse-runtime --checkout canonical-unified --producer-source "$PRODUCER_SOURCE" --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --target "$TARGET" --inputs original-inputs --native-output "$RUNNER_TEMP/signed-host" --retained-runtime-sha256 "$RETAINED_RUNTIME_SHA256"
       - name: Qualify actual signed Work worker with external networking denied
         run: |
           payload="$RUNNER_TEMP/signed-host/host"
@@ -140,7 +170,7 @@ jobs:
       - name: Submit the unchanged canonical host ZIP to the existing notary owner
         run: python scripts/signed-host-candidate.py notarize --checkout canonical-unified --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --target "$TARGET" --native-output "$RUNNER_TEMP/signed-host"
       - name: Verify final signed composition and record the original application handoff
-        run: python scripts/signed-host-candidate.py receipt --checkout canonical-unified --producer-source "$PRODUCER_SOURCE" --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --original-attempt "$ORIGINAL_ATTEMPT" --application-run "$APPLICATION_RUN" --application-attempt "$APPLICATION_ATTEMPT" --target "$TARGET" --inputs original-inputs --native-output "$RUNNER_TEMP/signed-host"
+        run: python scripts/signed-host-candidate.py receipt --checkout canonical-unified --producer-source "$PRODUCER_SOURCE" --source "$APPLICATION_SOURCE" --original-run "$ORIGINAL_RUN" --original-attempt "$ORIGINAL_ATTEMPT" --application-run "$APPLICATION_RUN" --application-attempt "$APPLICATION_ATTEMPT" --target "$TARGET" --inputs original-inputs --native-output "$RUNNER_TEMP/signed-host" --retained-runtime-source "$RETAINED_RUNTIME_SOURCE"
       - name: Remove temporary signing credentials
         if: always()
         run: python scripts/ci-signing.py cleanup
@@ -159,6 +189,8 @@ jobs:
             ${{ runner.temp }}/signed-host/inputs/materialization.json
             ${{ runner.temp }}/signed-host/inputs/wheel-receipts.json
             ${{ runner.temp }}/signed-host/inputs/uv.lock
+            ${{ runner.temp }}/signed-host/inputs/original-*.json
+            ${{ runner.temp }}/signed-host/inputs/application.json
             ${{ runner.temp }}/signed-host/first-chat/first-chat-result.json
             ${{ runner.temp }}/signed-host/first-chat/configuration-closure-result.json
           if-no-files-found: warn

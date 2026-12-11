@@ -116,6 +116,44 @@ class SourceBindingTests(unittest.TestCase):
             self.application, source=self.APPLICATION, attempt=2)
         self.assertIn(['gh', 'api', 'repos/microsoft/amplifier-unified/actions/runs/34/attempts/3/jobs?per_page=100'], self.commands)
 
+    def test_retained_runtime_binds_old_producer_and_attempt_separately_from_new_app_and_tools(self):
+        old_source = 'd' * 40
+        self.host.update(head_sha=old_source, run_started_at='2026-12-10T00:00:00Z', updated_at='2026-12-10T00:03:00Z')
+        artifact = {'id': 7, 'name': 'consumer-host-' + self.TARGET, 'expired': False,
+                    'created_at': '2026-12-10T00:02:00Z', 'digest': 'sha256:' + 'e' * 64,
+                    'workflow_run': {'id': 34, 'head_sha': old_source}}
+        def request(args, **kw):
+            if args[0] == 'gh' and '/artifacts?' in args[2]:
+                return json.dumps({'total_count': 1, 'artifacts': [artifact]})
+            return self.command(args, **kw)
+        with self.controlled(), patch.object(producer.subprocess, 'check_output', side_effect=request):
+            result = producer.validate_original(self.tools, self.APPLICATION, '34', self.TARGET,
+                **self.options, retained_runtime_source=old_source)
+            self.assertEqual(result['revision'], old_source)
+            self.assertEqual(result['artifactId'], 7)
+            self.assertEqual(result['transportSha256'], 'e' * 64)
+            self.canonical.validate_host_run.assert_called_with(
+                self.host, self.jobs['jobs'], source=old_source, target=self.TARGET)
+            for key, value in [('expired', True), ('created_at', '2026-12-09T00:02:00Z'), ('digest', 'unbound')]:
+                with self.subTest(key=key), patch.dict(artifact, {key: value}):
+                    with self.assertRaisesRegex(ValueError, 'selected original attempt'):
+                        producer.validate_original(self.tools, self.APPLICATION, '34', self.TARGET,
+                            **self.options, retained_runtime_source=old_source)
+
+    def test_retained_workflow_skips_materialization_and_keeps_original_application_download(self):
+        workflow = (Path(__file__).parents[1] / '.github/workflows/signed-host-candidate.yml').read_text()
+        steps = workflow.split('\n      - ')[1:]
+        distribution = next(row for row in steps if 'name: release-distributions' in row)
+        self.assertNotIn('if:', distribution)
+        frozen = next(row for row in steps if 'name: consumer-frozen-sources' in row)
+        self.assertIn("if: inputs.retained_runtime_source == ''", frozen)
+        materialize = next(row for row in steps if 'build_consumer_candidate.py' in row)
+        self.assertIn("if: inputs.retained_runtime_source == ''", materialize)
+        reuse = next(row for row in steps if ' reuse-runtime ' in row)
+        self.assertIn("if: inputs.retained_runtime_source != ''", reuse)
+        self.assertNotIn('build_consumer_candidate.py', reuse)
+        self.assertNotIn('prepare_sandbox', reuse)
+
     def test_changed_or_dirty_checkouts_are_rejected_before_run_selection(self):
         for path in (self.tools, self.app):
             with self.subTest(path=path.name):
@@ -337,7 +375,7 @@ class SourceBindingTests(unittest.TestCase):
     def test_workflow_downloads_application_and_native_inputs_from_distinct_owners(self):
         workflow = (Path(__file__).parents[1] / '.github/workflows/signed-host-candidate.yml').read_text()
         downloads = workflow.split('      - uses: actions/download-artifact@')[1:]
-        self.assertEqual(len(downloads), 3)
+        self.assertEqual(len(downloads), 4)
         for block, name in zip(downloads, ['release-distributions', 'host-source-resolution', 'consumer-frozen-sources']):
             self.assertIn('          name: ' + name + '\n', block)
             expected = 'inputs.original_run' if name == 'consumer-frozen-sources' else 'inputs.application_run || inputs.original_run'
@@ -428,6 +466,110 @@ class SourceBindingTests(unittest.TestCase):
                 if configured:
                     self.assertEqual(args[args.index('--configuration') + 1], str(configuration))
                     self.assertEqual(args[args.index('--configuration-sha256') + 1], digest or '')
+
+
+class RetainedRuntimeTests(unittest.TestCase):
+    """Producer orchestration; native signing and probe remain separate owners."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.inputs, self.output = self.root / 'inputs', self.root / 'output'
+        self.retained = self.inputs / 'retained'
+        self.target, self.old_source, self.source = 'darwin-aarch64', 'a' * 40, 'b' * 40
+        self.tools_source = 'c' * 40
+        def write(path, value):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(value))
+        self.write = write
+        self.manifest = {'source': self.old_source, 'version': '1.2.3', 'target': self.target,
+                         'python': 'python/bin/python3.13', 'build_inputs': {}, 'files': [],
+                         'composition': {'runtimeInputSha256': 'd' * 64}}
+        original = self.retained / 'archive' / f'amplifier-unified-1.2.3-{self.target}.manifest.json'
+        write(original, self.manifest)
+        self.runtime = self.retained / 'composition' / f'amplifier-runtime-1.2.3-{self.target}.zip'
+        self.runtime.parent.mkdir(); self.runtime.write_bytes(b'exact original runtime')
+        selected = {'name': self.runtime.name, 'sha256': producer.sha256(self.runtime),
+                    'size': self.runtime.stat().st_size, 'inputSha256': 'd' * 64}
+        self.runtime_sha256 = selected['sha256']
+        self.candidate = {'source': self.old_source, 'version': '1.2.3', 'target': self.target,
+                          'manifestSha256': producer.sha256(original), 'qualification': {'original': True},
+                          'composition': {'runtime': selected}}
+        write(self.retained / 'candidate.json', self.candidate)
+        write(self.retained / 'composition/inputs.json', self.candidate['composition'])
+        write(self.retained / 'producer-inputs.json', {'source': self.old_source, 'producerSource': 'e' * 40})
+        write(self.inputs / 'runtime-original.json', {'revision': 'e' * 40, 'artifactId': 7})
+        for name in ('materialization.json', 'wheel-receipts.json', 'uv.lock'):
+            path = self.retained / 'inputs' / name; path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'unchanged original ' + name.encode())
+        distributions = self.inputs / 'distributions'; distributions.mkdir()
+        (distributions / 'amplifier_unified-1.2.4-py3-none-any.whl').write_bytes(b'new original wheel')
+        (distributions / 'amplifier-application-1.2.4.zip').write_bytes(b'new original app')
+        self.qualification = SimpleNamespace(load=lambda p, **kw: json.loads(Path(p).read_bytes()),
+            verify=Mock(), reused_graph=Mock(), qualify=Mock(return_value={'currentProbe': True}))
+        self.signer = SimpleNamespace(sign_runtime=Mock(return_value={'kind': 'macos-codesign', 'adHoc': False}))
+        self.packaging = SimpleNamespace(read_wheel=Mock(return_value=SimpleNamespace(version='1.2.4')),
+                                         inventory=Mock(return_value=[]))
+        def manifest(app, runtime, path, **kw):
+            self.assertEqual(kw['expected_runtime_inputs'], 'd' * 64)
+            self.write(path, {**self.manifest, 'source': self.source, 'version': '1.2.4'})
+            return json.loads(path.read_bytes())
+        def compose(app, runtime, path, host, **kw):
+            self.assertEqual(kw['recipe']['runtime']['sha256'], producer.sha256(self.runtime))
+            host.mkdir(); (host / 'bundle.json').write_bytes(path.read_bytes())
+        def split(host, app, path, **kw):
+            path.write_bytes(b'signed runtime')
+            return {'composition': {'inputSha256': 'f' * 64}}
+        def seal(host, folder, **kw):
+            folder.mkdir()
+            return {'manifestSha256': kw['expected_sha256'], 'source': self.source, 'version': '1.2.4'}
+        self.shared = SimpleNamespace(_identity=Mock(), bundles=SimpleNamespace(_regular=lambda p: p.lstat(), MAX_MANIFEST_BYTES=1024**2),
+            _read_runtime_manifest=Mock(return_value=(b'original runtime descriptor', {'composition': {'inputSha256': 'd' * 64}})),
+            verify_application=Mock(return_value={'exactApplication': True}), write_manifest=manifest,
+            compose=compose, package_runtime=split, _json=lambda v: json.dumps(v).encode())
+        self.sealing = SimpleNamespace(seal=seal)
+
+    def produce(self):
+        return producer.reuse_runtime(self.root, self.inputs, self.output, source=self.source,
+            producer_source=self.tools_source, target=self.target, runtime_sha256=self.runtime_sha256,
+            identity='Developer ID Application: Test')
+
+    def test_reuses_originals_and_checks_new_signed_graph_without_materialization(self):
+        original = {p: p.read_bytes() for p in self.inputs.rglob('*') if p.is_file()}
+        with patch.object(producer, 'canonical_composition', return_value=self.shared), \
+             patch.object(producer, 'canonical_tools', return_value=(self.signer, self.qualification, self.sealing, self.packaging)):
+            result = self.produce()
+        self.assertEqual(original, {p: p.read_bytes() for p in self.inputs.rglob('*') if p.is_file()})
+        self.signer.sign_runtime.assert_called_once()
+        self.assertEqual(self.qualification.verify.call_args.args[0], {'original': True})
+        self.qualification.reused_graph.assert_called_once()
+        reuse = self.qualification.qualify.call_args.kwargs['runtime_reuse']
+        self.assertEqual(reuse['archive']['sha256'], producer.sha256(self.runtime))
+        self.assertEqual(result['composition']['runtime']['inputSha256'], 'f' * 64)
+        self.assertFalse(result['published'])
+        self.assertEqual((self.output / 'inputs/materialization.json').read_bytes(),
+                         (self.retained / 'inputs/materialization.json').read_bytes())
+
+    def test_wrong_original_runtime_stops_before_signing(self):
+        self.candidate['composition']['runtime']['sha256'] = '0' * 64
+        self.write(self.retained / 'candidate.json', self.candidate)
+        with patch.object(producer, 'canonical_composition', return_value=self.shared), \
+             patch.object(producer, 'canonical_tools', return_value=(self.signer, self.qualification, self.sealing, self.packaging)):
+            with self.assertRaisesRegex(ValueError, 'original composition'):
+                self.produce()
+        self.signer.sign_runtime.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_same_size_changed_runtime_archive_stops_before_signing(self):
+        original = self.runtime.read_bytes()
+        self.runtime.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        self.assertEqual(self.runtime.stat().st_size, len(original))
+        with patch.object(producer, 'canonical_composition', return_value=self.shared), \
+             patch.object(producer, 'canonical_tools', return_value=(self.signer, self.qualification, self.sealing, self.packaging)):
+            with self.assertRaisesRegex(ValueError, 'original composition'):
+                self.produce()
+        self.signer.sign_runtime.assert_not_called()
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == '__main__':

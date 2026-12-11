@@ -245,6 +245,71 @@ import ClientCore
         XCTAssertEqual(groups, [.updates, .privacy])
     }
 
+    func testOfflineSettingsSuspendsRetainedLayoutsAndRestoresSameDocument() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service), makeLocalSettings: { _ in
+            WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
+                                   present: { _, _, _ in })
+        })
+        controller.update([service]); controller.show(); defer { controller.close() }
+        let page = controller.webView, window = controller.window
+        page.load(URLRequest(url: URL(string: service.address)!))
+        try await eventually(page: page, controller: controller) { try await self.state(page) != nil }
+        _ = try await page.evaluateJavaScript("document.querySelector('textarea').value = 'unfinished draft'; window.name = 'kept document'; launchQueue.setConsumer(() => {})")
+        try await sendLayout(page)
+        _ = try await page.evaluateJavaScript("presentationTest.setSettings({group:'updates'})")
+        try await eventually(page: page, controller: controller) { controller.settingsPresentation == .group(.updates) }
+        _ = try await page.evaluateJavaScript("""
+        window.retainedLayout = {version:2,type:'layout',revision:amplifierWindow.getState().revision,
+          viewport:{width:innerWidth,height:innerHeight},dragRegions:[],background:null,settings:{group:'updates'}};
+        """)
+        controller.showNativeSettings(.updates)
+        try await eventually(page: page, controller: controller) { try await self.state(page) == nil }
+        _ = try await page.evaluateJavaScript("amplifierWindow.postMessage(retainedLayout)")
+        controller.refresh()
+        XCTAssertTrue(controller.nativeSettingsVisible)
+        XCTAssertTrue(page.isHidden)
+        XCTAssertFalse(controller.chromeIntegrated)
+        XCTAssertFalse((page.navigationDelegate as? WorkspacePage)?.chrome.hasSettingsDocument ?? true)
+
+        // A retained page's notice can clear while the host remains stopped.
+        // That is not an explicit request to leave native Settings.
+        let retainedPage = try XCTUnwrap(page.navigationDelegate as? WorkspacePage)
+        retainedPage.message("Synthetic retained page notice")
+        XCTAssertTrue(controller.nativeSettingsVisible)
+        retainedPage.message("")
+        // Drain an activation read and its following publication, if incorrectly
+        // started, through the existing WebKit boundary without a clock delay.
+        _ = try await state(page)
+        let afterNotice = try await state(page)
+        XCTAssertNil(afterNotice)
+        XCTAssertFalse(retainedPage.chrome.hasSettingsDocument)
+        XCTAssertTrue(controller.nativeSettingsVisible); XCTAssertTrue(page.isHidden)
+        XCTAssertFalse(controller.chromeIntegrated)
+
+        // The explicit online Settings command reactivates the same document.
+        controller.openSettings(.updates)
+        try await eventually(page: page, controller: controller) {
+            controller.settingsPresentation == .group(.updates) && !controller.nativeSettingsVisible
+        }
+        XCTAssertFalse(page.isHidden)
+        XCTAssertTrue(controller.window === window && controller.webView === page)
+        let draft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        let document = try await page.evaluateJavaScript("window.name") as? String
+        XCTAssertEqual(draft, "unfinished draft"); XCTAssertEqual(document, "kept document")
+
+        // Ordinary workspace and notification entry also leave offline Settings.
+        controller.showNativeSettings(.updates); controller.select(service)
+        XCTAssertFalse(controller.nativeSettingsVisible); XCTAssertFalse(page.isHidden)
+        controller.showNativeSettings(.updates)
+        controller.openChat(controller.destination.chat("synthetic-chat"))
+        XCTAssertFalse(controller.nativeSettingsVisible); XCTAssertFalse(page.isHidden)
+        XCTAssertTrue(controller.window === window && controller.webView === page)
+    }
+
     func testActualWebKitOwnsCanvasBlobBeforeItsObjectURLIsRevoked() async throws {
         let app = NSApplication.shared
         let priorPolicy = app.activationPolicy()

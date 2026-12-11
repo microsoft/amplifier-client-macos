@@ -1,5 +1,27 @@
 # Contract and host compatibility record
 
+## Complete-installation transition candidate (0.1.24)
+
+Existing paired installations receive an informational Sparkle offer linking to
+the complete download. That offer has no archive enclosure, so it cannot replace
+only the app and leave its old helper behind. Publication requires complete
+packages for both Mac architectures. After the one-time installation, each
+complete app uses its existing architecture-specific Sparkle feed.
+
+The signing producer can compose a new application with a compatible retained
+runtime. It verifies the original archive and dependency graph, signs the native
+files through the existing Developer ID owner, and records the changed signatures
+separately. The original runtime materialization remains unchanged evidence;
+new signing and package qualification are still required.
+
+## Embedded Repair admission source candidate (2026-12-10)
+
+Complete downloads delegate Repair admission to their bundled setup owner for the
+selected consumer root; no working old launcher or browser trust is required.
+There is no new wire field or fallback. Native-only downloads retain the independent
+online helper's witness protocol. See the [assessment](contract-assessment.md#embedded-repair-admission-source-candidate-2026-12-10)
+for evidence limits.
+
 ## Same-window Settings source candidate (2026-12-10)
 
 This candidate pairs the native adapter with web PR211, accepted revision
@@ -115,7 +137,7 @@ successful package installation, app relaunch or helper replacement.
 
 ## Same-account native Repair source candidate (2026-12-03)
 
-The existing installed Installer gains an explicit same-account Repair role,
+For native-only downloads, the existing installed Installer has an explicit same-account Repair role,
 sharing the canonical confirmation flow and read-only effective trust check.
 The app captures a freshly observed managed local identity and certificate
 witness; the helper revalidates it after each confirmation and at completion.

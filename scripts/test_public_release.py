@@ -140,6 +140,68 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(gh.call_count, 5)
             self.assertTrue(all(call.args[0] == 'api' for call in gh.call_args_list))
 
+    def complete_offer(self):
+        # Reuse the ordinary full-archive fixture: the transition must validate
+        # real embedded host selection, not just a list saying assets exist.
+        from test_full_updates import FullUpdateTests
+        from full_update_channels import configure_composed, names
+        selected = []
+        for target in publisher.TARGETS:
+            fixture = FullUpdateTests(); fixture.setUp(); self.addCleanup(fixture.doCleanups)
+            fixture.base['sourceRevision'] = self.metadata['sourceRevision']
+            fixture.manifest['target'] = target
+            fixture.selection.update(target=target, asset_name='amplifier-unified-1.2.0-' + target + '.zip')
+            fixture.write_manifest()
+            metadata = configure_composed(fixture.app, fixture.base, fixture.selection, fixture.key)
+            files = names(target)
+            fixture.archive(self.root / files['archive'])
+            (self.root / files['metadata']).write_text(json.dumps(metadata))
+            (self.root / files['diskImage']).write_bytes(b'complete image')
+            feed = self.feed.replace(publisher.ARCHIVE, files['archive']).replace(
+                'length="' + str((self.root / publisher.ARCHIVE).stat().st_size) + '"',
+                'length="' + str((self.root / files['archive']).stat().st_size) + '"')
+            (self.root / files['feed']).write_text(feed)
+            with (self.root / 'SHA256SUMS').open('a') as stream:
+                for name in ('archive', 'diskImage'):
+                    path = self.root / files[name]
+                    stream.write(publisher.digest(path) + '  ' + path.name + '\n')
+            selected.append(fixture.selection)
+        self.metadata.update(distribution=publisher.COMPLETE, minimumSystemVersion='26.0', fullPackages=selected)
+        self.write_info()
+        (self.root / 'appcast.xml').write_bytes(publisher.informational_feed(self.root))
+
+    def test_paired_install_can_move_to_verified_complete_downloads_without_app_only_update(self):
+        self.complete_offer()
+        with patch.dict(os.environ, GH_TOKEN='synthetic', RELEASE_TAG='v1.2.3', SOURCE_REVISION='revision'), \
+             patch('sys.argv', ['publish', str(self.root), 'notes.md']), \
+             patch.object(publisher, 'gh', side_effect=[json.dumps({'private': False}),
+                 json.dumps({'sha': 'revision'}),
+                 json.dumps([{'tag_name': 'v1.2.2', 'draft': False, 'prerelease': False}]),
+                 json.dumps({'assets': [{'name': 'BUILD-INFO.json', 'url': 'https://api.github.com/synthetic'}]}),
+                 json.dumps({'build': '23', 'distribution': publisher.PAIRED}), '', '']) as gh:
+            publisher.main()
+        self.assertEqual(gh.call_args_list[-1].args[:3], ('release', 'edit', 'v1.2.3'))
+        feed = ET.fromstring((self.root / 'appcast.xml').read_bytes())
+        self.assertEqual(feed.findall('.//enclosure'), [])
+        self.assertEqual(feed.findtext('./channel/item/link'), publisher.ROOT + '/tag/v1.2.3')
+
+    def test_complete_offer_refuses_app_only_feed_missing_target_or_substituted_full_host(self):
+        self.complete_offer()
+        offer = (self.root / 'appcast.xml').read_bytes()
+        (self.root / 'appcast.xml').write_text(self.feed)
+        with self.assertRaisesRegex(ValueError, 'must not install an app-only'):
+            publisher.validate(self.root, 'v1.2.3', 'revision')
+        (self.root / 'appcast.xml').write_bytes(offer)
+        selected = self.metadata['fullPackages']
+        self.metadata['fullPackages'] = selected[:1]; self.write_info()
+        with self.assertRaises(ValueError):
+            publisher.validate(self.root, 'v1.2.3', 'revision')
+        self.metadata['fullPackages'] = selected; self.write_info()
+        name = publisher.names(selected[0]['target'])['archive']
+        (self.root / name).write_bytes((self.root / publisher.ARCHIVE).read_bytes())
+        with self.assertRaises(ValueError):
+            publisher.validate(self.root, 'v1.2.3', 'revision')
+
 
 class PairedInstallerOfferTests(unittest.TestCase):
     """Synthetic provenance/offer checks; these do not verify Apple or EdDSA signatures."""

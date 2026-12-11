@@ -30,8 +30,11 @@ in a native app-modal progress window. Keep other windows visibly dimmed and
 unavailable to pointer, keyboard and accessibility interaction while preserving
 their pages and unsent drafts. Do not offer another Stop or imply that closing
 progress can cancel an admitted stop. If shutdown cannot be confirmed, remove
-the busy presentation before showing the failure and keep Amplifier open. A
-notification reply received during quitting stays saved for explicit Retry.
+the busy presentation before showing the failure. Offer **Keep Amplifier Open**
+by default and explicit **Quit Anyway**, explaining that work on this Mac may
+still be running. Quit Anyway saves the latest draft and closes only the app;
+it does not retry observation or Stop. A draft-save failure keeps the app open.
+A notification reply received during quitting stays saved for explicit Retry.
 
 ## Direct choices
 
@@ -208,9 +211,13 @@ local installation; if more than one is present, open Computers to choose one.
 The selected local computer's **Repair Amplifier…** control never chooses the
 default or a remote computer instead. Repair opens the existing native plan,
 with no generic preliminary Continue. It preserves paused connections and
-stopped services; unverified identity or HTTPS trust leads to clear signed-package
-guidance rather than an automatic elevated or repeated operation. Web settings
-has no native Repair bridge and must not imply otherwise.
+stopped services. A complete download uses its included installer to check and
+repair the selected local installation, even if its old program or browser
+connection does not work. Trust is checked separately when opening the connection;
+repair never imports it. Native-only downloads retain the installed online
+helper's connection checks and signed-package guidance. Neither route elevates
+or repeats an uncertain operation automatically. Web settings has no native Repair
+bridge and must not imply otherwise.
 
 The standard online package uses Apple Installer and one confirmation of the
 actual **Install Amplifier**, **Update Amplifier** or **Repair Amplifier** action

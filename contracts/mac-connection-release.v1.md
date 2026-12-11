@@ -72,9 +72,12 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
    A standard online package may obtain that complete payload through Unified's
    public channel owner. Recommended is the new-install default; repair preserves
    the saved channel and update preferences unless explicitly changed. Same-account
-   Repair preserves the exact existing secure connection when normal macOS SSL
-   evaluation accepts its hostname and certificate chain. It neither widens trust
-   nor requires a new browser-wide rule for that retained connection. Installer
+   Repair preserves the existing connection and stopped-service choice. With an
+   included host payload, its setup owner validates the selected installation and
+   admits repair; a working old launcher or browser trust is not a prerequisite.
+   Connection readiness still requires normal macOS SSL evaluation. The separate
+   installed online helper retains its existing connection-witness protocol.
+   Repair neither widens trust nor requires a new browser-wide rule. Installer
    may establish machine-wide SSL trust only for the exact validated, constrained
    installation CA under administrator approval. User data, private keys and
    service ownership remain with the confirmed intended account.
@@ -90,7 +93,10 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
    lifecycle owner and an informed confirmation if work may still be active.
    Remote-only connections own no local service. Existing saved local addresses
    do not silently acquire service ownership. Unknown effects are observed, not
-   automatically replayed. Updates respect the person's check/install choices.
+   automatically replayed. If observation or stopping fails, explicit **Quit
+   Anyway** closes only the app after saving its draft; it neither confirms the
+   service stopped nor sends another service command. Keeping the app open remains
+   the default. Updates respect the person's check/install choices.
    Broken: opening settings enables login startup or Quit starts a keep-alive loop.
    Affected: people controlling what runs on their Mac.
 
@@ -140,3 +146,8 @@ in Unified. Native Installer, trust and browser qualification remain required.
 2026-12-02: MR1 and MR5 adopt browser-only registration and explicit managed-local
 lifecycle under the common Amplifier product contracts. Existing credentials,
 remote authority and sign-in preferences remain intact.
+
+2026-12-10: MR4 separates embedded local Repair admission from connection
+readiness. The included canonical setup owner validates the selected root and
+preserves its data, connection and stopped state; native code no longer requires
+the old program or browser trust to work before offering that repair.

@@ -1168,14 +1168,11 @@ enum Keychain {
             var presentedEmbeddedRepair = false
             defer { if !presentedEmbeddedRepair { localOperation = false } }
             do {
-                try requireAvailableInstaller()
                 if HostSetupRunner.available {
-                    let witness = try await Task.detached { try OnlineBootstrap.repairWitness(for: local) }.value
                     guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
                         throw CompanionError.changedService
                     }
-                    hostSetup = HostSetupWindow(repairing: local,
-                        verify: { try OnlineBootstrap.verifyRepair(witness) }, completed: { [weak self] in
+                    hostSetup = HostSetupWindow(repairing: local, completed: { [weak self] in
                             guard let self else { return }
                             self.localOperation = false; self.refreshLocalService()
                         }, closed: { [weak self] in
@@ -1186,6 +1183,7 @@ enum Keychain {
                     hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
                     return
                 }
+                try requireAvailableInstaller()
                 let entry = try await Task.detached { try OnlineBootstrap.repairEntry(for: local) }.value
                 guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
                     throw CompanionError.changedService
@@ -1280,10 +1278,10 @@ enum Keychain {
         guard !quitting, !localOperation else { return .terminateCancel }
         quitting = true
         Task {
-            var confirmed = false
+            var allowTermination = false
             defer {
                 shutdownWindow?.finish(); shutdownWindow = nil
-                quitting = false; sender.reply(toApplicationShouldTerminate: confirmed)
+                quitting = false; sender.reply(toApplicationShouldTerminate: allowTermination)
             }
             do {
                 let pending = try InstalledAppHandoff.pending()
@@ -1320,10 +1318,13 @@ enum Keychain {
                 // Preserve any editing completed during that interval before exit.
                 try preserveComposerDraft()
                 try unchanged()
-                confirmed = true
+                allowTermination = true
             } catch {
                 shutdownWindow?.finish(); shutdownWindow = nil
-                showLocalError(error, title: "Amplifier couldn’t finish shutting down")
+                do {
+                    allowTermination = try WorkspaceShutdownWindow.confirmQuitAfterFailure(error,
+                        preserveDraft: preserveComposerDraft)
+                } catch { showLocalError(error, title: "Your draft couldn’t be saved") }
             }
         }
         return .terminateLater
