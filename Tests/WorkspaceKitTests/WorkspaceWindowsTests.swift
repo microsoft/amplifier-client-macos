@@ -309,6 +309,7 @@ import ClientCore
         const frame = document.createElement('iframe');
         frame.srcdoc = `<script>window.webkit.messageHandlers.amplifierSettings.postMessage({operation:'perform',action:'service-stop',args:{revision:3}}).then(()=>parent.frameRefused=false,()=>parent.frameRefused=true)</script>`;
         document.body.appendChild(frame);
+        true;
         """)
         try await launchEventually(page) { try await page.evaluateJavaScript("window.frameRefused === true") as? Bool == true }
         XCTAssertEqual(actions, ["preference"])
