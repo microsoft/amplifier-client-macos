@@ -74,7 +74,9 @@ class SourceBindingTests(unittest.TestCase):
         self.jobs = {'total_count': 2, 'jobs': [
             {'name': 'freeze', 'status': 'completed', 'conclusion': 'success'},
             {'name': 'native (darwin-aarch64, macos-15)', 'status': 'completed', 'conclusion': 'success'}]}
-        self.canonical = SimpleNamespace(validate_host_run=Mock(), validate_application_run=Mock())
+        self.artifacts = {'total_count': 0, 'artifacts': []}
+        self.canonical = SimpleNamespace(validate_host_run=Mock(), validate_application_run=Mock(),
+                                         validate_materialized_host_run=Mock())
         self.commands = []
         self.options = dict(producer_source=self.PRODUCER, original_attempt=3,
                             application_checkout=self.app, application_run='12', application_attempt=2)
@@ -95,6 +97,7 @@ class SourceBindingTests(unittest.TestCase):
             return self.heads[args[2]] if args[3] == 'rev-parse' else self.dirty.get(args[2], '')
         paths = {'repos/microsoft/amplifier-unified/actions/runs/34': self.host,
                  'repos/microsoft/amplifier-unified/actions/runs/34/attempts/3/jobs?per_page=100': self.jobs,
+                 'repos/microsoft/amplifier-unified/actions/runs/34/artifacts?per_page=100': self.artifacts,
                  'repos/microsoft/amplifier-unified/actions/runs/12': self.application}
         return json.dumps(paths[args[2]])
 
@@ -114,31 +117,55 @@ class SourceBindingTests(unittest.TestCase):
             self.host, self.jobs['jobs'], source=self.PRODUCER, target=self.TARGET)
         self.canonical.validate_application_run.assert_called_once_with(
             self.application, source=self.APPLICATION, attempt=2)
+        self.canonical.validate_materialized_host_run.assert_not_called()
         self.assertIn(['gh', 'api', 'repos/microsoft/amplifier-unified/actions/runs/34/attempts/3/jobs?per_page=100'], self.commands)
 
     def test_retained_runtime_binds_old_producer_and_attempt_separately_from_new_app_and_tools(self):
         old_source = 'd' * 40
-        self.host.update(head_sha=old_source, run_started_at='2026-12-10T00:00:00Z', updated_at='2026-12-10T00:03:00Z')
+        self.host.update(head_sha=old_source, status='completed', conclusion='cancelled',
+                         run_started_at='2026-12-10T00:00:00Z', updated_at='2026-12-10T00:03:00Z')
+        self.jobs['jobs'][1]['conclusion'] = 'cancelled'
         artifact = {'id': 7, 'name': 'consumer-host-' + self.TARGET, 'expired': False,
                     'created_at': '2026-12-10T00:02:00Z', 'digest': 'sha256:' + 'e' * 64,
                     'workflow_run': {'id': 34, 'head_sha': old_source}}
-        def request(args, **kw):
-            if args[0] == 'gh' and '/artifacts?' in args[2]:
-                return json.dumps({'total_count': 1, 'artifacts': [artifact]})
-            return self.command(args, **kw)
-        with self.controlled(), patch.object(producer.subprocess, 'check_output', side_effect=request):
+        self.artifacts.update(total_count=1, artifacts=[artifact])
+        selected = {**producer.run_identity(old_source, '34', 3),
+                    'artifactId': 7, 'artifact': artifact['name'], 'transportSha256': 'e' * 64,
+                    'materialization': {'scope': 'materialized-runtime-only',
+                                        'runConclusion': 'cancelled', 'targetConclusion': 'cancelled',
+                                        'freezeJobId': 8, 'nativeJobId': 9, 'steps': [
+                                            {'name': 'Run actual Work first chat under macOS loopback-only policy',
+                                             'number': 12, 'status': 'completed', 'conclusion': 'cancelled'}]}}
+        self.canonical.validate_materialized_host_run.return_value = selected
+        original = json.dumps([self.host, self.jobs, self.artifacts], sort_keys=True)
+        with self.controlled():
             result = producer.validate_original(self.tools, self.APPLICATION, '34', self.TARGET,
                 **self.options, retained_runtime_source=old_source)
-            self.assertEqual(result['revision'], old_source)
-            self.assertEqual(result['artifactId'], 7)
-            self.assertEqual(result['transportSha256'], 'e' * 64)
-            self.canonical.validate_host_run.assert_called_with(
-                self.host, self.jobs['jobs'], source=old_source, target=self.TARGET)
-            for key, value in [('expired', True), ('created_at', '2026-12-09T00:02:00Z'), ('digest', 'unbound')]:
-                with self.subTest(key=key), patch.dict(artifact, {key: value}):
-                    with self.assertRaisesRegex(ValueError, 'selected original attempt'):
-                        producer.validate_original(self.tools, self.APPLICATION, '34', self.TARGET,
-                            **self.options, retained_runtime_source=old_source)
+        self.assertIs(result, selected, 'Keep the canonical materialization evidence, including original outcomes')
+        self.assertEqual(json.dumps([self.host, self.jobs, self.artifacts], sort_keys=True), original)
+        self.canonical.validate_materialized_host_run.assert_called_once_with(
+            self.host, self.jobs, self.artifacts, source=old_source, target=self.TARGET,
+            run_id='34', attempt='3')
+        self.canonical.validate_host_run.assert_not_called()
+        self.canonical.validate_application_run.assert_called_once_with(
+            self.application, source=self.APPLICATION, attempt=2)
+
+    def test_retained_canonical_refusal_has_no_local_artifact_fallback(self):
+        self.canonical.validate_materialized_host_run.side_effect = ValueError('original materialization refused')
+        with self.controlled(), self.assertRaisesRegex(ValueError, 'original materialization refused'):
+            producer.validate_original(self.tools, self.APPLICATION, '34', self.TARGET,
+                **self.options, retained_runtime_source='d' * 40)
+        self.canonical.validate_host_run.assert_not_called()
+
+    def test_nonretained_cancelled_run_keeps_strict_host_validation(self):
+        self.host.update(status='completed', conclusion='cancelled')
+        self.canonical.validate_host_run.side_effect = ValueError('host build was not completed normally')
+        with self.controlled(), self.assertRaisesRegex(ValueError, 'not completed normally'):
+            self.validate()
+        self.canonical.validate_host_run.assert_called_once_with(
+            self.host, self.jobs['jobs'], source=self.PRODUCER, target=self.TARGET)
+        self.canonical.validate_materialized_host_run.assert_not_called()
+        self.canonical.validate_application_run.assert_not_called()
 
     def test_retained_workflow_skips_materialization_and_keeps_original_application_download(self):
         workflow = (Path(__file__).parents[1] / '.github/workflows/signed-host-candidate.yml').read_text()

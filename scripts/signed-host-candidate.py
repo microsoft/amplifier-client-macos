@@ -1,6 +1,5 @@
 """Bind a native signing candidate to canonical Unified producer inputs/output."""
 import argparse
-from datetime import datetime
 import hashlib
 import importlib.util
 import json
@@ -66,7 +65,8 @@ def validate_original(checkout, source, run_id, target, *, producer_source=None,
                    + '/attempts/' + host['run_attempt'] + '/jobs?per_page=100')
     if jobs['total_count'] != len(jobs['jobs']):
         raise ValueError('The full original job evidence is required')
-    module.validate_host_run(run, jobs['jobs'], source=host['revision'], target=target)
+    if not retained_runtime_source:
+        module.validate_host_run(run, jobs['jobs'], source=host['revision'], target=target)
     if application_run:
         app = run_identity(source, application_run, application_attempt)
         observed = request('repos/microsoft/amplifier-unified/actions/runs/' + app['run_id'])
@@ -80,21 +80,9 @@ def validate_original(checkout, source, run_id, target, *, producer_source=None,
             raise ValueError('Select the run that produced its own exact wheel and resolution inputs')
     if retained_runtime_source:
         assets = request('repos/microsoft/amplifier-unified/actions/runs/' + run_id + '/artifacts?per_page=100')
-        if assets.get('total_count') != len(assets.get('artifacts', [])):
-            raise ValueError('The complete retained artifact listing is required')
-        rows = [row for row in assets['artifacts'] if row.get('name') == 'consumer-host-' + target]
-        if len(rows) != 1:
-            raise ValueError('Select one original runtime artifact')
-        asset = rows[0]
-        started, created, ended = (datetime.fromisoformat(value.replace('Z', '+00:00'))
-                                  for value in (run['run_started_at'], asset['created_at'], run['updated_at']))
-        if (asset.get('expired') is not False or not started <= created <= ended
-                or asset.get('workflow_run', {}).get('id') != int(run_id)
-                or asset.get('workflow_run', {}).get('head_sha') != retained_runtime_source
-                or not re.fullmatch('sha256:[a-f0-9]{64}', str(asset.get('digest', '')))):
-            raise ValueError('Retained runtime artifact does not belong to the selected original attempt')
-        return {**host, 'artifactId': asset['id'], 'artifact': asset['name'],
-                'transportSha256': asset['digest'].removeprefix('sha256:')}
+        return module.validate_materialized_host_run(
+            run, jobs, assets, source=host['revision'], target=target,
+            run_id=host['run_id'], attempt=host['run_attempt'])
 
 
 def validate_frozen_application(inputs, *, source, application_run, application_attempt):
