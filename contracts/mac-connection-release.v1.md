@@ -59,6 +59,8 @@ Signed candidate -> notarization / Gatekeeper / upgrade qualification -> release
 4. **MR4 — Updates are verifiable and local.** Use signed Sparkle archives and
    HTTPS feeds, notarized app distribution and standard installation UI. Preserve
    app identity, credentials, preferences and saved intent across qualified upgrades.
+   A standard Finder-installed app can open without administrator-owned program
+   files. Eligibility for privileged all-accounts removal is separate from startup.
    The full download may install its included standalone Unified host after the
    person chooses setup on this Mac. Reuse Unified's verified installation,
    service and update owners; an existing host is never replaced as a side effect
@@ -151,3 +153,7 @@ remote authority and sign-in preferences remain intact.
 readiness. The included canonical setup owner validates the selected root and
 preserves its data, connection and stopped state; native code no longer requires
 the old program or browser trust to work before offering that repair.
+
+2026-12-11: MR4 makes ordinary Finder installation independent of privileged
+all-accounts removal eligibility. Startup still participates in executable-use
+coordination; it does not acquire removal authority.

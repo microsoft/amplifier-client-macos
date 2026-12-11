@@ -229,6 +229,13 @@ no other account or host is stopped. Advisory executable leases fence the marked
 entrypoints, not older code or arbitrary Installer replacement. Live process
 checks and exact identity checks remain necessary at each destructive boundary.
 
+Ordinary startup takes the shared executable lease after either Finder or Apple
+Installer placement. It records the opened file's actual owner and keeps that
+owner, path, inode, link count and non-writable-by-others mode unchanged for the
+lease. It does not require root ownership merely to run. Privileged removal still
+requires the root-owned signed pair and exclusive leases; a user-owned Finder
+copy is not made eligible for administrative deletion by opening it.
+
 The read-only scanner normally classifies the kernel executable path. A missing
 path (`ENOENT`) with a confirmed same-live BSD identity is still unknown, not
 absence. Only that boundary may use positive kernel code-signing evidence:

@@ -1,5 +1,22 @@
 # Mac contract assessment and work derived from gaps
 
+## Finder installation startup ownership correction
+
+The complete DMG directs people to drag Amplifier into Applications, but startup
+required the executable to belong to root. An ordinary user-owned copy therefore
+failed before the workspace opened. That ownership condition came from
+all-accounts removal and was not a dependency of ordinary app use.
+
+The existing shared executable lease now records and rechecks its actual owner.
+Fixed installed paths, the admission marker, exact inode/path/link/mode checks and
+the strict root-owned signed-pair/exclusive removal path remain. Focused cases use
+real user-owned temporary files and cover shared-lock exclusion, changed
+identities and unchanged removal refusal. Existing bundle tests retain the marker
+and exact-executable checks. Native execution is pending ordinary Mac CI; actual
+Finder-installed startup at `/Applications/Amplifier.app` remains a separate
+qualification result. The earlier Sparkle external-bundle checks did not launch
+that canonical path, and temporary file tests do not replace that check.
+
 ## Saved installation channel source candidate
 
 MR4/MR5 and the shared local-update meaning require new full-app update checks to

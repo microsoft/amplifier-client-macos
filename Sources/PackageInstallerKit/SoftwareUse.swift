@@ -74,7 +74,9 @@ public enum SoftwareUse {
         guard let target = Target.allCases.first(where: { $0.bundle.path == Bundle.main.bundleURL.path }) else { return nil }
         try requireAdmissionContract(target)
         guard Bundle.main.executableURL?.absoluteString == target.executable.absoluteString else { throw unavailable }
-        return try ExecutableLease(executable: target.executable, exclusive: false, owner: 0)
+        // Finder copies can belong to the installing account. Running takes a
+        // lease on that exact file; root-owned software is required for removal.
+        return try ExecutableLease(executable: target.executable, exclusive: false, owner: nil)
     }
 
     /// Caller first verifies the exact signed bundles. The marker is a versioned
@@ -158,8 +160,12 @@ public final class ExecutableLease {
     private let inode: ino_t
     private let owner: uid_t
 
-    init(executable: URL, exclusive: Bool, owner: uid_t,
+    init(executable: URL, exclusive: Bool, owner: uid_t?,
          observeFailure: ((SoftwareUse.LeaseFailure) -> Void)? = nil) throws {
+        guard !exclusive || owner != nil else {
+            observeFailure?(SoftwareUse.LeaseFailure(stage: .metadata, outcome: .unavailable))
+            throw SoftwareUse.unavailable
+        }
         guard executable.isFileURL, executable.path.hasPrefix("/"),
               executable.standardizedFileURL.path == executable.path,
               executable.resolvingSymlinksInPath().path == executable.path else {
@@ -175,7 +181,7 @@ public final class ExecutableLease {
         defer { if !keep { close(fd) } }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == owner, info.st_nlink == 1, info.st_mode & 0o022 == 0 else {
+              info.st_uid == (owner ?? info.st_uid), info.st_nlink == 1, info.st_mode & 0o022 == 0 else {
             observeFailure?(SoftwareUse.LeaseFailure(stage: .metadata, outcome: .unavailable))
             throw SoftwareUse.unavailable
         }
@@ -203,12 +209,12 @@ public final class ExecutableLease {
         }
         var named = stat()
         guard lstat(executable.path, &named) == 0, named.st_dev == info.st_dev, named.st_ino == info.st_ino,
-              named.st_uid == owner, named.st_nlink == 1, named.st_mode & S_IFMT == S_IFREG,
+              named.st_uid == info.st_uid, named.st_nlink == 1, named.st_mode & S_IFMT == S_IFREG,
               named.st_mode & 0o022 == 0 else {
             observeFailure?(SoftwareUse.LeaseFailure(stage: .namedIdentity, outcome: .unavailable))
             throw SoftwareUse.unavailable
         }
-        self.executable = executable; descriptor = fd; device = info.st_dev; inode = info.st_ino; self.owner = owner
+        self.executable = executable; descriptor = fd; device = info.st_dev; inode = info.st_ino; self.owner = info.st_uid
         keep = true
     }
     deinit { flock(descriptor, LOCK_UN); close(descriptor) }

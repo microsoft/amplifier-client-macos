@@ -81,6 +81,57 @@ final class SoftwareUseTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: binary), Data("synthetic executable, never launched".utf8))
     }
 
+    func testUserOwnedSharedLeaseDoesNotGrantRootOwnedRemoval() throws {
+        try XCTSkipIf(getuid() == 0 || geteuid() == 0,
+                      "An ordinary account is required for a non-root-owned executable.")
+        let file = try executable()
+        var before = stat()
+        XCTAssertEqual(lstat(file.path, &before), 0)
+        XCTAssertEqual(before.st_uid, geteuid())
+        XCTAssertNotEqual(before.st_uid, 0)
+        var shared: ExecutableLease? = try ExecutableLease(executable: file, exclusive: false, owner: nil)
+        try XCTUnwrap(shared).verifyUnchanged()
+        try withExtendedLifetime(shared) {
+            XCTAssertThrowsError(try ExecutableLease(executable: file, exclusive: true, owner: before.st_uid)) { error in
+                XCTAssertEqual(error.localizedDescription, SoftwareUse.busy.localizedDescription)
+            }
+        }
+        shared = nil
+        var refusals: [SoftwareUse.LeaseFailure] = []
+        XCTAssertThrowsError(try ExecutableLease(executable: file, exclusive: true, owner: 0,
+                                                 observeFailure: { refusals.append($0) })) { error in
+            XCTAssertEqual(error.localizedDescription, SoftwareUse.unavailable.localizedDescription)
+        }
+        XCTAssertEqual(refusals.map(\.stage), [.metadata], "Removal must refuse ownership, not a leftover shared lock")
+        let available = try ExecutableLease(executable: file, exclusive: true, owner: before.st_uid)
+        try available.verifyUnchanged()
+        var after = stat()
+        XCTAssertEqual(lstat(file.path, &after), 0)
+        XCTAssertEqual(after.st_dev, before.st_dev)
+        XCTAssertEqual(after.st_ino, before.st_ino)
+        XCTAssertEqual(after.st_uid, before.st_uid)
+        XCTAssertEqual(after.st_mode, before.st_mode)
+        XCTAssertEqual(after.st_nlink, before.st_nlink)
+        XCTAssertEqual(try Data(contentsOf: file), Data("synthetic executable identity".utf8))
+    }
+
+    func testSharedLeaseWithoutRequiredOwnerKeepsModeAndInodeChecks() throws {
+        let file = try executable()
+        XCTAssertThrowsError(try ExecutableLease(executable: file, exclusive: true, owner: nil))
+        let shared = try ExecutableLease(executable: file, exclusive: false, owner: nil)
+        try shared.verifyUnchanged()
+        try FileManager.default.setAttributes([.posixPermissions: 0o522], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try shared.verifyUnchanged())
+        XCTAssertThrowsError(try ExecutableLease(executable: file, exclusive: false, owner: nil))
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: file.path)
+        try shared.verifyUnchanged()
+        let replacement = file.appendingPathExtension("replacement")
+        try Data("different synthetic executable".utf8).write(to: replacement)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: replacement.path)
+        XCTAssertEqual(rename(replacement.path, file.path), 0)
+        XCTAssertThrowsError(try shared.verifyUnchanged())
+    }
+
     private func executable() throws -> URL {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Amplifier-software-use-" + UUID().uuidString)
