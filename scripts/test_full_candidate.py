@@ -2,6 +2,7 @@ import importlib.util
 import json
 from pathlib import Path
 import plistlib
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -117,6 +118,96 @@ class CandidateTests(unittest.TestCase):
         (fixture.host / 'host.zip').write_bytes(b'missing selected runtime')
         with self.assertRaisesRegex(ValueError, 'lost its exact'):
             upgrade.verify_installed(fixture.app, metadata)
+
+    def test_full_release_stages_only_final_archives_and_keeps_the_informational_offer(self):
+        from full_update_channels import names
+        output = self.root / 'complete'; output.mkdir()
+        app = output / 'Amplifier.app/Contents'; app.mkdir(parents=True)
+        (app / 'Info.plist').write_bytes(plistlib.dumps({'LSMinimumSystemVersion': '26.0'}))
+        (output / 'BUILD-INFO.json').write_text(json.dumps({
+            'notarizationRequired': True, 'diskImageNotarizationRequired': True}))
+        first = candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+        second = dict(first, target='darwin-x86_64', asset_name='amplifier-unified-1.2.3-darwin-x86_64.zip')
+        def composed(row, output, checkout, archive):
+            for kind in ('archive', 'diskImage'):
+                (output / names(row['target'])[kind]).write_bytes((row['target'] + kind).encode())
+        with patch.dict('os.environ', AMPLIFIER_REQUIRE_NOTARIZATION='1'), \
+             patch.object(release.subprocess, 'check_output', return_value=first['source'] + '\n'), \
+             patch.object(release, 'run') as run, patch.object(release, 'compose', side_effect=composed) as compose:
+            release.build([first, second], output)
+        self.assertEqual(compose.call_count, 2)
+        info = json.loads((output / 'BUILD-INFO.json').read_bytes())
+        self.assertEqual(info['fullPackages'], [first, second])
+        self.assertEqual(info['distribution'], 'complete-installer-offer')
+        self.assertEqual(info['minimumSystemVersion'], '26.0')
+        sums = dict(row.split()[::-1] for row in (output / 'SHA256SUMS').read_text().splitlines())
+        self.assertEqual(sums, {names(row['target'])[kind]: candidate.digest(output / names(row['target'])[kind])
+                               for row in (first, second) for kind in ('archive', 'diskImage')})
+        self.assertFalse((output / 'Amplifier-macOS.zip').exists())
+        self.assertFalse((output / 'Amplifier-macOS.dmg').exists())
+        self.assertEqual(run.call_args.args, ('bash', release.ROOT / 'scripts/generate-appcast.sh',
+                                             '--complete-installer-offer', output.resolve()))
+
+    def test_local_upgrade_baseline_needs_no_archive_or_notary_but_final_checks_remain_required(self):
+        from full_update_channels import configure_composed, names
+        fixture = test_full_updates.FullUpdateTests(); fixture.setUp(); self.addCleanup(fixture.doCleanups)
+        metadata = configure_composed(fixture.app, fixture.base, fixture.selection, fixture.key)
+        dist = fixture.root / 'dist'; dist.mkdir()
+        files = names(fixture.selection['target'])
+        archive = dist / files['archive']; fixture.archive(archive)
+        (dist / files['metadata']).write_text(json.dumps(metadata))
+        for fault in ('none', 'not-replaced', 'signature', 'gatekeeper'):
+            with self.subTest(fault=fault):
+                output = self.root / ('qualification-' + fault)
+                commands = []
+                def execute(command, **kwargs):
+                    commands.append(command)
+                    self.assertNotIn('notarize-app.sh', command)
+                    self.assertNotIn('-c', command)
+                    code = 0
+                    if command[:3] == ['ditto', '-x', '-k']:
+                        with zipfile.ZipFile(command[3]) as package:
+                            package.extractall(command[4])
+                    elif Path(command[0]).name == 'generate_appcast':
+                        Path(command[command.index('-o') + 1]).write_text('signed loopback fixture feed')
+                    elif command[0] == 'synthetic-sparkle-cli':
+                        if fault != 'not-replaced':
+                            with zipfile.ZipFile(archive) as package:
+                                package.extractall(output / 'baseline')
+                    elif command[0] == 'codesign' and fault == 'signature':
+                        code = 1
+                    elif command[0] == 'spctl' and fault == 'gatekeeper':
+                        code = 1
+                    return subprocess.CompletedProcess(command, code, stdout=b'', stderr=b'')
+                with patch.dict('os.environ', GITHUB_ACTIONS='true', RUNNER_OS='macOS', RUNNER_TEMP=str(self.root),
+                                AMPLIFIER_REQUIRE_NOTARIZATION='1', AMPLIFIER_SPARKLE_PRIVATE_KEY='synthetic'), \
+                     patch.object(upgrade, 'ROOT', fixture.root), \
+                     patch.object(upgrade, 'build_updater_cli', return_value=('synthetic-sparkle-cli', {})), \
+                     patch.object(upgrade.subprocess, 'run', side_effect=execute), \
+                     patch.object(upgrade.http.server, 'ThreadingHTTPServer') as server, \
+                     patch.object(upgrade.threading, 'Thread'):
+                    server.return_value.server_address = ('127.0.0.1', 12345)
+                    server.return_value.fileno.return_value = -1
+                    if fault == 'none':
+                        upgrade.qualify(fixture.selection['target'], output)
+                    else:
+                        with self.assertRaises(ValueError):
+                            upgrade.qualify(fixture.selection['target'], output)
+                receipt = json.loads((output / 'QUALIFICATION.json').read_bytes())
+                self.assertEqual(receipt['ok'], fault == 'none')
+                self.assertEqual(receipt['baseline']['scope'], 'local-only-non-distribution')
+                self.assertEqual(receipt['baseline']['sourceArchiveSha256'], candidate.digest(archive))
+                self.assertEqual(set(receipt['baseline']['changedFiles']),
+                                 {'Contents/Info.plist', 'Contents/Resources/BUILD-INFO.json'})
+                self.assertEqual(receipt['baseline-sign'], {'exitCode': 0})
+                self.assertIn('sparkle-install', receipt)
+                self.assertNotIn('baselineArchiveSha256', receipt)
+                self.assertFalse((output / 'Amplifier-full-upgrade-baseline.zip').exists())
+                self.assertTrue(all(receipt['cleanup'].values()))
+                if fault == 'none':
+                    self.assertEqual(receipt['installed-signature'], {'exitCode': 0})
+                    self.assertEqual(receipt['installed-assessment'], {'exitCode': 0})
+                    self.assertTrue(any(command[:2] == ['bash', 'sign-app.sh'] for command in commands))
 
     def test_fixture_retry_reuses_exact_signed_candidate_after_later_failure(self):
         from full_update_channels import configure_composed, names

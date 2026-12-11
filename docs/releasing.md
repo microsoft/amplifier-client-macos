@@ -69,12 +69,16 @@ sequence. It builds the current architecture incrementally and ad-hoc signs the
 app without tests, archives, Apple submissions or update feeds. Run affected tests
 as work changes; keep the ordinary required native checks on the source PR.
 
-The full-candidate workflow uses `bash build-app.sh --for-composition`: it keeps
-the core/native checks and universal build, but stages the native app without
-signing or packaging that temporary container. The existing complete-package
-owner then embeds the retained host and signs/notarizes the final complete app
-and DMG. This removes a discarded native-only ZIP/DMG and their Apple submissions;
-it does not skip any final-package signature, notary or updater check.
+The full-candidate workflow and a **Signed release** with complete-download
+selections use `bash build-app.sh --for-composition`: it keeps the core/native
+checks and universal build, but stages the native app without signing or
+packaging that temporary container. The existing complete-package owner then
+embeds the retained host and signs/notarizes the final complete app and DMG.
+Only the final target archives, disk images, metadata and feeds are published,
+with checksums and the informational legacy `appcast.xml`. This removes a
+discarded native-only ZIP/DMG and their Apple submissions; it does not skip any
+final-package signature, notary or updater check. Independent client-only and
+paired-installer releases keep their existing paths.
 
 Stable Developer ID identity can be used without notarization for development
 checks that exercise Keychain, login-item or protected helper boundaries. This
@@ -201,18 +205,30 @@ manifest, accepted notarization request and offline Work evidence. The full
 package calls the same canonical composer and outer signing/notary owners as
 the public release; it never reseals or changes the selected host ZIP.
 
+For published inputs, **Signed release** selects each immutable host ZIP and
+manifest using GitHub's per-asset SHA-256 digest, verifies the downloaded
+manifest and binds the archive digest into the canonical composition. It does
+not change or extend an already-published `SHA256SUMS`. Missing digests or a
+manifest/source mismatch stop selection.
+
 `qualify_upgrade` defaults to true. An explicitly selected composition-only
 candidate can disable that check while preparing a fresh review container after
 a native change unrelated to Sparkle. `UPGRADE-CHECK.json` records the choice;
 absence of a successful `QUALIFICATION.json` never becomes update acceptance.
-Earlier source-bound results stay separate, and the public release's existing
-qualification gate is unchanged.
+Earlier source-bound results stay separate. A complete public release runs the
+existing real Sparkle qualifier for each final target before credential cleanup
+and retains its finite result/logs in the original signed artifact, including on
+failure.
 
 The existing upgrade-qualification entry point accepts `--full-target` for this
-workflow. It creates a signed/notarized build-zero fixture in an owned runner
+workflow. It creates a Developer ID signed build-zero fixture in an owned runner
 folder, serves a signed feed on an allocated loopback port, and invokes the
 pinned [Sparkle CLI](https://sparkle-project.org/documentation/sparkle-cli/)
-to perform the actual update. It checks the installed client version, full
+to perform the actual update. The local fixture is never launched, downloaded
+or distributed, so it has no ZIP or Apple submission. Its receipt binds the
+original candidate archive and changed `Info.plist`/`BUILD-INFO.json` hashes;
+the existing signing owner verifies its signature. The qualifier checks the
+installed client version, full
 channel, host archive/manifest bytes, code signature and Gatekeeper assessment,
 then removes the fixture app and closes the listener. The original full update
 archive is served unchanged. Results and bounded logs are retained even on a

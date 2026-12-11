@@ -1,3 +1,15 @@
+# Amplifier for Mac 0.1.25
+
+App update checks follow the update channel saved for this installation, without
+waiting for another download-catalog check. Updates that are ready to install can
+finish through the normal update window.
+
+Settings opens in your current Amplifier window, with this Mac's controls
+available even when its service is stopped. The complete Amplifier download
+brings the app, local service, web interface and included tools together. Install
+it once if you are using an earlier app-only release; your chats and settings stay
+in place.
+
 # Amplifier for Mac 0.1.24
 
 Settings now opens in your current Amplifier window. Chat, AI connections,

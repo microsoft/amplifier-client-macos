@@ -109,13 +109,20 @@ jobs:
           AMPLIFIER_NOTARY_KEY_ID: ${{ secrets.AMPLIFIER_NOTARY_KEY_ID }}
           AMPLIFIER_NOTARY_ISSUER_ID: ${{ secrets.AMPLIFIER_NOTARY_ISSUER_ID }}
         run: python3 scripts/ci-signing.py
-      - name: Test, build, sign and notarize
+      - name: Test and build the selected distribution
         env:
+          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
           AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
           AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
-        run: bash build-app.sh
+        run: |
+          if [[ "$FULL_HOSTS" == '[]' ]]; then
+            bash build-app.sh
+          else
+            bash build-app.sh --for-composition
+          fi
       - name: Generate and verify signed update feed
+        if: needs.source.outputs.full_hosts == '[]'
         env:
           AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
           AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
@@ -128,6 +135,7 @@ jobs:
           FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
           GH_TOKEN: ${{ github.token }}
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
           AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
           AMPLIFIER_UPDATE_DOWNLOAD_PREFIX: https://github.com/microsoft/amplifier-client-macos/releases/download/${{ inputs.tag }}/
           AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
@@ -138,6 +146,21 @@ jobs:
           Path('full-hosts.json').write_text(os.environ['FULL_HOSTS'])
           PY
           python3 scripts/package-full-release.py --selections full-hosts.json
+      - name: Install each final complete update with the real Sparkle owner
+        if: needs.source.outputs.full_hosts != '[]'
+        env:
+          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          for row in json.loads(os.environ['FULL_HOSTS']):
+              output = Path(os.environ['RUNNER_TEMP']) / ('full-upgrade-' + row['target'])
+              subprocess.run(['bash', 'scripts/prepare-upgrade-qualification.sh',
+                              '--full-target', row['target'], '--output', str(output)], check=True)
+          PY
       - name: Prepare initial signed upgrade qualification
         if: inputs.qualify_initial_upgrade
         env:
@@ -148,7 +171,26 @@ jobs:
       - name: Remove temporary signing credentials
         if: always()
         run: python3 scripts/ci-signing.py cleanup
+      - name: Retain finite complete-update qualification evidence
+        if: always() && needs.source.outputs.full_hosts != '[]'
+        env:
+          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          for row in json.loads(os.environ['FULL_HOSTS']):
+              source = Path(os.environ['RUNNER_TEMP']) / ('full-upgrade-' + row['target'])
+              output = Path('dist/qualification') / row['target']
+              output.mkdir(parents=True, exist_ok=True)
+              for path in list(source.glob('*.json')) + list(source.glob('*.log')):
+                  shutil.copyfile(path, output / path.name)
+              feed = source / 'feed/appcast.xml'
+              if feed.is_file():
+                  shutil.copyfile(feed, output / 'appcast.xml')
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
           name: Amplifier-macOS-signed
           path: |
@@ -161,7 +203,8 @@ jobs:
             dist/Amplifier-macOS-full-*.dmg
             dist/BUILD-INFO-full-*.json
             dist/appcast-full-*.xml
-          if-no-files-found: error
+            dist/qualification
+          if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.qualify_initial_upgrade
         with:
