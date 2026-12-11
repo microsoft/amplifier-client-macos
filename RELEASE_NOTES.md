@@ -1,3 +1,20 @@
+# Amplifier for Mac 0.1.24
+
+Settings now opens in your current Amplifier window. Chat, AI connections,
+Computers, Appearance, Updates, and Backup and repair share one place, with this
+Mac's controls alongside the connected service's settings. Local settings remain
+available when the service is stopped.
+
+Install the complete Amplifier download once to bring the Mac app, local service,
+web interface and included tools together. Your chats and settings stay in place.
+The complete app then uses its normal update channel; existing installations are
+offered the complete download instead of an app-only replacement. Computer access
+still uses your choices and the normal macOS permission prompts.
+
+Repair uses the setup included in the complete app, even when the old launcher
+cannot run. If the service's stop result cannot be confirmed, you can choose
+Quit Anyway without repeating the stop or being told it succeeded.
+
 # Amplifier for Mac 0.1.23
 
 Installing the paired package over an existing Amplifier installation now keeps

@@ -61,6 +61,23 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'bytes changed'):
             candidate.selected_host(self.root, self.run, 'darwin-aarch64')
 
+    def test_complete_candidate_keeps_new_app_and_original_runtime_source_separate(self):
+        original = self.root / 'inputs/original-manifest.json'; original.parent.mkdir()
+        original.write_text(json.dumps({'source': 'd' * 40}))
+        producer = {'repository': 'microsoft/amplifier-unified', 'revision': 'e' * 40,
+                    'run_id': '56', 'run_attempt': '1'}
+        reuse = {'manifestSha256': candidate.digest(original), 'producer': producer}
+        qualified = {'manifestSha256': self.info['manifest']['sha256'], 'qualification': {'runtimeReuse': reuse}}
+        (self.root / 'candidate.json').write_text(json.dumps(qualified))
+        self.info.update(runtimeReuse=reuse, host_producer=producer, application={'revision': self.info['source']})
+        self.info['original_inputs']['source'] = 'd' * 40
+        (self.root / 'SIGNED-HOST-INFO.json').write_text(json.dumps(self.info))
+        self.assertEqual(candidate.selected_host(self.root, self.run, 'darwin-aarch64')['source'], 'a' * 40)
+        self.info['application']['revision'] = 'd' * 40
+        (self.root / 'SIGNED-HOST-INFO.json').write_text(json.dumps(self.info))
+        with self.assertRaisesRegex(ValueError, 'qualified signing provenance'):
+            candidate.selected_host(self.root, self.run, 'darwin-aarch64')
+
     def test_composer_passes_a_canonical_parent_when_native_temp_is_an_alias(self):
         real = self.root / 'actual-temp'; real.mkdir()
         alias = self.root / 'temp-alias'; alias.symlink_to(real, target_is_directory=True)

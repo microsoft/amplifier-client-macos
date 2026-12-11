@@ -1,5 +1,19 @@
 # Mac contract assessment and work derived from gaps
 
+## Current private qualification (0.1.24 preparation)
+
+The native source through `d2053686` passed 400 native tests and the ordinary
+tooling checks. A disposable offline Mac installation then exercised Quit Anyway,
+one normal embedded Repair, stopped completion, Start, opening AI connections in
+the existing window, and normal Quit and Stop. Repair preserved all 77 compared
+table snapshots and eight native preferences before Start. Later service
+lifecycle changed runtime and projection rows as expected; row-by-row equality
+after lifecycle, populated drafts and real model continuity were not established.
+
+The retained-runtime signing and complete-download transition have focused
+producer checks. Final signed packages, both architecture update feeds and public
+delivery remain pending. These results do not establish Windows or Ubuntu parity.
+
 ## Quit after an unconfirmed service outcome candidate (2026-12-10)
 
 An installed-owner observation refusal left normal app and macOS termination

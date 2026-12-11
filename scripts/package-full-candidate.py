@@ -109,6 +109,7 @@ def selected_host(root, run, target):
     producer = info.get('producer', {})
     signing = info.get('signing', {})
     qualification = info.get('qualification', {})
+    reuse = info.get('runtimeReuse')
     if (run.get('status') != 'completed' or run.get('conclusion') != 'success'
             or run.get('repository', {}).get('full_name') != REPO
             or run.get('path') != '.github/workflows/signed-host-candidate.yml'
@@ -121,8 +122,21 @@ def selected_host(root, run, target):
             or any(signing.get(key) is not True for key in ('nativeSignaturesVerified', 'notarized', 'archiveUnchanged'))
             or qualification.get('firstChatNetworkBlocked') is not True
             or qualification.get('publicRelease') is not False
-            or info.get('original_inputs', {}).get('source') != info.get('source')):
+            or (reuse is None and info.get('original_inputs', {}).get('source') != info.get('source'))):
         raise ValueError('Select a completed exact signed-host candidate run')
+    if reuse is not None:
+        # The successful signing owner already ran the canonical locked-graph
+        # check. Keep its old-runtime and new-application identities separate.
+        candidate = json.loads((root / 'candidate.json').read_bytes())
+        original = root / 'inputs/original-manifest.json'
+        if (not isinstance(reuse, dict) or candidate.get('qualification', {}).get('runtimeReuse') != reuse
+                or digest(original) != reuse.get('manifestSha256')
+                or json.loads(original.read_bytes()).get('source') != info.get('original_inputs', {}).get('source')
+                or candidate.get('manifestSha256') != info.get('manifest', {}).get('sha256')
+                or info.get('application', {}).get('revision') != info.get('source')
+                or info.get('host_producer') != {key: reuse.get('producer', {}).get(key)
+                    for key in ('repository', 'revision', 'run_id', 'run_attempt')}):
+            raise ValueError('Retained runtime lost its qualified signing provenance')
     selection = host_selection(dict(info, asset_name=info['archive']['name'],
                                     archive_sha256=info['archive']['sha256'],
                                     manifest_sha256=info['manifest']['sha256']))

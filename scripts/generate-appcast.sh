@@ -5,9 +5,11 @@ cd "$(dirname "$0")/.."
 : "${AMPLIFIER_UPDATE_PUBLIC_KEY:?Public update key required}"
 : "${AMPLIFIER_SPARKLE_PRIVATE_KEY:?Private update signing key required}"
 printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | swift scripts/verify-update-key.swift
-if [[ "${1:-}" == --paired-installer-offer ]]; then
+if [[ "${1:-}" == --paired-installer-offer || "${1:-}" == --complete-installer-offer ]]; then
   tempo_offer=${2:?Select the prepared original paired-installer offer}
-  python3 scripts/publish-public.py write-paired-feed "$tempo_offer"
+  tempo_operation=write-paired-feed
+  if [[ "$1" == --complete-installer-offer ]]; then tempo_operation=write-complete-feed; fi
+  python3 scripts/publish-public.py "$tempo_operation" "$tempo_offer"
   # The pinned Sparkle tool signs XML itself. An informational item has no
   # archive enclosure and never asks Sparkle to install the linked package.
   printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update \

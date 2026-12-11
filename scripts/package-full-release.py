@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,9 @@ def build(rows, output):
             compose(row, output, checkout, inputs / row['asset_name'])
     # Publish the expanded selection only after every required channel completed.
     base_info['fullPackages'] = rows
+    base_info['distribution'] = 'complete-installer-offer'
+    base_info['minimumSystemVersion'] = plistlib.loads(
+        (output / 'Amplifier.app/Contents/Info.plist').read_bytes())['LSMinimumSystemVersion']
     (output / 'BUILD-INFO.json').write_text(json.dumps(base_info, indent=2) + '\n')
     assets = ['Amplifier-macOS.zip', 'Amplifier-macOS.dmg']
     assets += [names(row['target'])[kind] for row in rows for kind in ('archive', 'diskImage')]
@@ -88,6 +92,7 @@ def build(rows, output):
         for name in assets:
             with (output / name).open('rb') as asset:
                 stream.write(hashlib.file_digest(asset, 'sha256').hexdigest() + '  ' + name + '\n')
+    run('bash', ROOT / 'scripts/generate-appcast.sh', '--complete-installer-offer', output)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,19 @@
 # Contract and host compatibility record
 
+## Complete-installation transition candidate (0.1.24)
+
+Existing paired installations receive an informational Sparkle offer linking to
+the complete download. That offer has no archive enclosure, so it cannot replace
+only the app and leave its old helper behind. Publication requires complete
+packages for both Mac architectures. After the one-time installation, each
+complete app uses its existing architecture-specific Sparkle feed.
+
+The signing producer can compose a new application with a compatible retained
+runtime. It verifies the original archive and dependency graph, signs the native
+files through the existing Developer ID owner, and records the changed signatures
+separately. The original runtime materialization remains unchanged evidence;
+new signing and package qualification are still required.
+
 ## Embedded Repair admission source candidate (2026-12-10)
 
 Complete downloads delegate Repair admission to their bundled setup owner for the
