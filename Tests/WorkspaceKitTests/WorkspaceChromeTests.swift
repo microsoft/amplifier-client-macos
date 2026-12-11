@@ -251,21 +251,38 @@ import ClientCore
         XCTAssertEqual(groups, [.updates, .privacy])
     }
 
-    func testOfflineSettingsSuspendsRetainedLayoutsAndRestoresSameDocument() async throws {
+    func testSettingsWithoutClientLayoutAndOfflineSettingsRetainSameDocument() async throws {
         _ = NSApplication.shared
         let server = try PresentationServer(); defer { server.stop() }
         let port = try await server.start()
         let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        var presented: [(WorkspaceSettingsSection?, Bool)] = []
         let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service), makeLocalSettings: { _ in
             WorkspaceLocalSettings(view: NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 680)),
-                                   present: { _, _, _ in })
+                                   present: { section, _, nativeOnly in presented.append((section, nativeOnly)) })
         })
         controller.update([service]); controller.show(); defer { controller.close() }
         let page = controller.webView, window = controller.window
         page.load(URLRequest(url: URL(string: service.address)!))
         try await eventually(page: page, controller: controller) { try await self.state(page) != nil }
         _ = try await page.evaluateJavaScript("document.querySelector('textarea').value = 'unfinished draft'; window.name = 'kept document'; launchQueue.setConsumer(() => {})")
+        XCTAssertFalse(controller.chromeIntegrated)
+        controller.openSettings(.computers)
+        XCTAssertTrue(controller.nativeSettingsVisible, "An injected bridge without a client layout must not hide local Settings")
+        XCTAssertTrue(page.isHidden)
+        XCTAssertEqual(presented.last?.0, .computers); XCTAssertEqual(presented.last?.1, true)
+        try await eventually(page: page, controller: controller) { try await self.state(page) != nil }
+        XCTAssertTrue(controller.window === window && controller.webView === page)
+        let retainedDraft = try await page.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        let retainedDocument = try await page.evaluateJavaScript("window.name") as? String
+        XCTAssertEqual(retainedDraft, "unfinished draft"); XCTAssertEqual(retainedDocument, "kept document")
+
+        // A valid Chat layout is enough; Settings need not already be open.
         try await sendLayout(page)
+        try await eventually(page: page, controller: controller) { controller.chromeIntegrated && !controller.nativeSettingsVisible }
+        XCTAssertEqual(controller.settingsPresentation, .hidden); XCTAssertFalse(page.isHidden)
+        controller.openSettings(.updates)
+        XCTAssertFalse(controller.nativeSettingsVisible)
         _ = try await page.evaluateJavaScript("presentationTest.setSettings({group:'updates'})")
         try await eventually(page: page, controller: controller) { controller.settingsPresentation == .group(.updates) }
         _ = try await page.evaluateJavaScript("""
@@ -279,7 +296,6 @@ import ClientCore
         XCTAssertTrue(controller.nativeSettingsVisible)
         XCTAssertTrue(page.isHidden)
         XCTAssertFalse(controller.chromeIntegrated)
-        XCTAssertFalse((page.navigationDelegate as? WorkspacePage)?.chrome.hasSettingsDocument ?? true)
 
         // A retained page's notice can clear while the host remains stopped.
         // That is not an explicit request to leave native Settings.
@@ -292,7 +308,6 @@ import ClientCore
         _ = try await state(page)
         let afterNotice = try await state(page)
         XCTAssertNil(afterNotice)
-        XCTAssertFalse(retainedPage.chrome.hasSettingsDocument)
         XCTAssertTrue(controller.nativeSettingsVisible); XCTAssertTrue(page.isHidden)
         XCTAssertFalse(controller.chromeIntegrated)
 

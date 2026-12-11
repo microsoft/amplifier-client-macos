@@ -201,8 +201,6 @@ enum WorkspaceChromeMessage {
     private var geometry: WorkspaceChromeGeometry?
     private var origin: String
     let version: Int
-    var hasSettingsDocument: Bool { version >= 2 && committed && document != nil }
-
     init(origin: URL, settingsSupported: Bool = false) {
         version = settingsSupported ? 3 : 1
         var parts = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
