@@ -1,3 +1,16 @@
+# Amplifier for Mac 0.1.27
+
+Choosing **Check for Updates…** from the app menu now opens Updates & repair
+and starts the check for this Mac's installed service and desktop app.
+
+If an app update needs you to finish an edit, upload or sign-in, Amplifier
+explains what needs attention and offers **Show Window** when it can identify
+the affected window. **Continue Update…** in the app menu resumes that same
+pending installation after you are ready.
+
+This release includes the shared Settings assets from Amplifier 0.143.1.
+Your existing settings and connections stay in place.
+
 # Amplifier for Mac 0.1.26
 
 Settings now uses one set of pages for the Mac app and connected workspace.

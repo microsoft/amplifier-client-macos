@@ -59,7 +59,8 @@ Settings has six functional groups matching the shared client: General, AI &
 tools, Computers & connections, Appearance & notifications, Updates & repair,
 and Privacy & data. App-menu Settings, Command-Comma and menu-bar Settings enter
 the current workspace document. Check for Updates requests its Updates & repair
-group through the same navigation guard, retaining unfinished editors.
+group through the same navigation guard, retaining unfinished editors, and starts
+the existing guarded check for this Mac's installed service and desktop app.
 
 One shared navigation and content surface presents each group. Native app
 preferences appear inline with related host preferences, using the same visual

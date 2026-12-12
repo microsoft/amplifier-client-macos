@@ -607,13 +607,17 @@ enum Keychain {
         allSettings.forEach { $0.refreshDesktopUpdates() }
         Task {
             defer { maintenanceBusy = false; allSettings.forEach { $0.refreshDesktopUpdates() } }
-            if let saved = try? registry.managedWorkspace(), let local = saved.managedLocal,
-               !saved.paused, localSnapshot?.installation == local, localSnapshot?.ready == true {
+            // Menu/Settings observation clears its presentation snapshot while
+            // refreshing. The installed owner's fresh status below admits work.
+            if registryReady, let saved = try? registry.managedWorkspace(), let local = saved.managedLocal,
+               !saved.paused {
                 do {
                     let observed = try await Task.detached { try HostSetupRunner.maintenance(installation: local) }.value
                     let current = try InstalledMaintenance(data: observed)
                     maintenanceMessage = current.title + (current.detail.isEmpty ? "" : "\n" + current.detail)
-                    guard !quitting, registry.services.contains(saved) else { throw CompanionError.changedService }
+                    guard !quitting, registryReady, (try? registry.managedWorkspace()) == saved else {
+                        throw CompanionError.changedService
+                    }
                     let pending = try InstalledMaintenanceRequest.observePending(in: defaults, installation: local, current: current)
                     if !pending && current.ready && (check || current.canInstall) {
                         let request = check ? nil : InstalledMaintenanceRequest(installation: local)
@@ -627,7 +631,9 @@ enum Keychain {
                         let data = try await Task.detached {
                             try HostSetupRunner.maintenance(installation: local, check: check, request: request)
                         }.value
-                        guard registry.services.contains(saved) else { throw CompanionError.changedService }
+                        guard registryReady, (try? registry.managedWorkspace()) == saved else {
+                            throw CompanionError.changedService
+                        }
                         let result = try InstalledMaintenanceRequest.result(data, action: check ? "updates.check" : "updates.install", id: request?.id)
                         if result != "unknown" { request?.retire(in: defaults) }
                         maintenanceMessage = result == "accepted" ? "Checking the service’s current update result…"
@@ -1545,6 +1551,7 @@ enum Keychain {
     @objc private func showUpdateSettings() {
         if updater.awaitingRelaunch { performMaintenance(check: true); return }
         openSettings(section: .updates)
+        performMaintenance(check: true)
     }
     @objc private func showHelp() {
         NSWorkspace.shared.open(URL(string: "https://github.com/microsoft/amplifier-client-macos/blob/main/SUPPORT.md")!)

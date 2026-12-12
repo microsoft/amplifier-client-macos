@@ -1,9 +1,9 @@
 {
-  "applicationVersion": "0.142.26",
-  "applicationSource": "2756ce6cddd668b5da8776390ece58f2adad3247",
-  "clientRevision": "40a75c310f72cd1697d432ffd994eec47d0ab3d0",
+  "applicationVersion": "0.143.1",
+  "applicationSource": "6fb0efe6a09233808b131867fbbf6cc7dc5cf36c",
+  "clientRevision": "7e9fb47c75275a50f1eeaeca3625abc8b531ceae",
   "wheel": {
-    "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.142.26/amplifier_unified-0.142.26-py3-none-any.whl",
-    "sha256": "ce3b44f3aa394a9d30f0b1c640a8ede2fc44e28c7b875b7d12ecc18df3b82bcf"
+    "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.143.1/amplifier_unified-0.143.1-py3-none-any.whl",
+    "sha256": "ab75fb022a7707f7c23f9d516a9c63786004e05b98e93b3e07f3df7d1d1d9f55"
   }
 }
