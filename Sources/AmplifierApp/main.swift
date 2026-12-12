@@ -1545,6 +1545,7 @@ enum Keychain {
     @objc private func showUpdateSettings() {
         if updater.awaitingRelaunch { performMaintenance(check: true); return }
         openSettings(section: .updates)
+        performMaintenance(check: true)
     }
     @objc private func showHelp() {
         NSWorkspace.shared.open(URL(string: "https://github.com/microsoft/amplifier-client-macos/blob/main/SUPPORT.md")!)
