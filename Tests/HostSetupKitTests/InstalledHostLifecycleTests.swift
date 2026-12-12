@@ -81,6 +81,8 @@ final class InstalledHostLifecycleTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("channel-calls"), encoding: .utf8),
                        "channel --json\nchannel --json\n")
         let observed = try InstalledMaintenance(data: HostSetupRunner.maintenance(installation: initial.installation))
+        // Admission reads the installed owner now, not the earlier stopped
+        // observation used by menu/Settings presentation.
         XCTAssertTrue(observed.ready)
         let update = InstalledMaintenanceRequest(installation: initial.installation)
         let command: [String: Any] = ["ok": true, "id": update.id, "action": "updates.install",
@@ -96,6 +98,9 @@ final class InstalledHostLifecycleTests: XCTestCase {
         _ = try HostSetupRunner.maintenance(installation: initial.installation)
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("maintenance-calls"), encoding: .utf8), "check\n" + update.id + "\n")
         XCTAssertTrue(try HostSetupRunner.service(.stop, installation: initial.installation).stopped)
+        let stopped = try InstalledMaintenance(data: HostSetupRunner.maintenance(installation: initial.installation))
+        XCTAssertFalse(stopped.ready, "A previous ready observation must not admit work after the owner stops")
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("maintenance-calls"), encoding: .utf8), "check\n" + update.id + "\n")
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "start\nstop\n")
         try Data().write(to: root.appendingPathComponent("refuse-channel"))
         XCTAssertThrowsError(try HostSetupRunner.channel(installation: initial.installation))
@@ -110,6 +115,10 @@ final class InstalledHostLifecycleTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "start\nstop\n")
         let changed = try ManagedLocalInstallation(root: root.path, home: "/different/home", origin: initial.installation.origin)
         XCTAssertThrowsError(try HostSetupRunner.service(.start, installation: changed))
+        XCTAssertThrowsError(try HostSetupRunner.maintenance(installation: changed))
+        XCTAssertThrowsError(try HostSetupRunner.maintenance(installation: changed, check: true))
+        XCTAssertThrowsError(try HostSetupRunner.maintenance(installation: changed, request: update))
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("maintenance-calls"), encoding: .utf8), "check\n" + update.id + "\n")
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "start\nstop\n")
         try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: launcher.path)
         XCTAssertThrowsError(try HostSetupRunner.observeInstalled(at: root))
