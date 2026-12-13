@@ -1,5 +1,24 @@
 # Contract and host compatibility record
 
+## Quiet desktop checks and cached menu status candidate
+
+Against native baseline `b64d48a405a40173511e5e14c7d4ef6700e6e85c`,
+the existing `amplifierSettings` v1 snapshot adds optional
+`updates.canCheckSilently`. An opted-in shared web client may send
+`update-check-silent` with only its current `revision`; this probes Sparkle
+without service maintenance, installation or native no-update dialogs.
+Absent/false capability grants no probe. Existing clients can ignore the additive
+field. Ordinary desktop checks and the app-menu Check use the same information
+path; explicit Update/Continue retains Sparkle's installation/relaunch owner.
+Local channel admission, document identity and revision checks are unchanged.
+
+Under MP2/MR4 and CX8, menu observation retains the last confirmed local state
+and actions, coalesces successful reads for five seconds, and forces refresh on
+wake/registration. Service mutations invalidate earlier reads and still use the
+installed owner's fresh admission. Native AppUpdater and Settings checks cover
+dispatch and retained installation; source checks cover menu wiring. These do
+not establish signed-feed delivery, installed adoption or visual menu acceptance.
+
 ## Shared Settings surface candidate (2026-12-11)
 
 The paired web client owns the online Settings surface and the reusable local

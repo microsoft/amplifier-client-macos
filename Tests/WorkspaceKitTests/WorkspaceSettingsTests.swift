@@ -4,6 +4,13 @@ import Foundation
 @testable import WorkspaceKit
 
 final class WorkspaceSettingsTests: XCTestCase {
+    func testSilentUpdateCheckIsRevisionBoundAndCannotNameAnotherTarget() {
+        XCTAssertNotNil(WorkspaceSettingsRequest.read("update-check-silent", arguments: ["revision": 1]))
+        XCTAssertNil(WorkspaceSettingsRequest.read("update-check-silent", arguments: [:]))
+        XCTAssertNil(WorkspaceSettingsRequest.read("update-check-silent", arguments: ["revision": true]))
+        XCTAssertNil(WorkspaceSettingsRequest.read("update-check-silent", arguments: ["revision": 1, "url": "https://other.example.test"]))
+        XCTAssertNil(WorkspaceSettingsRequest.read("update-check-silent", arguments: ["revision": 1, "root": "/another-installation"]))
+    }
     func testClosedSettingsRequestsRefuseCommandsCredentialsAndExtraTargets() {
         XCTAssertNotNil(WorkspaceSettingsRequest.read("service-stop", arguments: ["revision": 1]))
         XCTAssertNotNil(WorkspaceSettingsRequest.read("connection-open", arguments: ["revision": 1, "id": "saved-connection"]))

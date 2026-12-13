@@ -21,12 +21,16 @@ import WorkspaceKit
     private(set) var relaunchRefusal: WorkspaceRestartRefusal?
     private(set) var relaunching = false
     private(set) var summary = "Desktop app updates have not been checked."
-    private var available = false
+    private(set) var available = false
     private var cycle = UUID()
     private var pendingInstall: (() -> Void)?
     private var preparing = false
     var awaitingRelaunch: Bool { pendingInstall != nil }
     var updateMenuTitle: String { awaitingRelaunch ? "Continue Update…" : "Check for Updates…" }
+    init(controller: SPUStandardUpdaterController? = nil) {
+        self.controller = controller
+        super.init()
+    }
     func start() {
         guard controller == nil else { return }
         if let resources = Bundle.main.resourceURL {
@@ -64,8 +68,22 @@ import WorkspaceKit
         return configurationFeed ?? channel?.feed.absoluteString ?? ""
     }
     var canCheck: Bool { !preparing && !admission.isPending && (pendingInstall != nil || (controller?.updater.canCheckForUpdates ?? true)) }
+    var canCheckSilently: Bool {
+        canCheck && !awaitingRelaunch && !relaunching && controller != nil && controller?.updater.sessionInProgress == false
+    }
     var automaticallyChecks: Bool? { controller?.updater.automaticallyChecksForUpdates }
     func setAutomaticallyChecks(_ enabled: Bool) { controller?.updater.automaticallyChecksForUpdates = enabled }
+    /// Probe only: Sparkle reports availability through the existing delegates,
+    /// without its standard checking/no-update UI or resuming a deferred install.
+    func checkSilently() {
+        guard canCheckSilently, let updater = controller?.updater else { return }
+        if fullTarget != nil {
+            beginChannelRead(.information, waitingForSession: false)
+            return
+        }
+        cycle = UUID(); available = false; summary = "Checking app updates…"; changed?()
+        updater.checkForUpdateInformation()
+    }
     func check(_ sender: Any? = nil) {
         if resumePendingInstall() { return }
         if let controller {
