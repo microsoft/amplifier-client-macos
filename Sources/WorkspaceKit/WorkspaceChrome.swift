@@ -201,6 +201,8 @@ enum WorkspaceChromeMessage {
     private var navigation = 0
     private(set) var revision = 0
     private var geometry: WorkspaceChromeGeometry?
+    private(set) var publishedGeometry: WorkspaceChromeGeometry?
+    private var publishingRevision: Int?
     private var origin: String
     let version: Int
     init(origin: URL, settingsSupported: Bool = false) {
@@ -243,8 +245,9 @@ enum WorkspaceChromeMessage {
           Object.defineProperty(window, '__amplifierPresentation', {value: Object.freeze({
             documentID, origin: location.origin,
             publish: (expected, state) => {
-              if (expected !== documentID) return;
+              if (expected !== documentID) return false;
               window.dispatchEvent(new CustomEvent('_amplifier-window-state', {detail: JSON.stringify(state)}));
+              return true;
             }
           })});
           window.addEventListener('_amplifier-window-request', event => {
@@ -258,14 +261,20 @@ enum WorkspaceChromeMessage {
     func invalidate() {
         if let document { publish(nil, document: document) }
         navigation += 1; committed = false; document = nil; geometry = nil
+        publishedGeometry = nil; publishingRevision = nil
         if let page, page.owner?.accepts(page) == true { page.owner?.fallbackChrome() }
     }
     func didCommit() { invalidate(); committed = true; activate() }
+    func didFinish() {
+        guard committed, page?.owner?.nativeSettingsVisible != true else { return }
+        if document == nil { activate() }
+        else { updateGeometry() }
+    }
     func deactivate() {
         if let page, page.owner?.accepts(page) == true { page.owner?.clearSettingsPresentation() }
         navigation += 1
         if let document { publish(nil, document: document) }
-        document = nil; geometry = nil
+        document = nil; geometry = nil; publishedGeometry = nil; publishingRevision = nil
     }
     func activate() {
         guard committed, let page, page.status.isEmpty, page.owner?.accepts(page) == true,
@@ -273,18 +282,27 @@ enum WorkspaceChromeMessage {
         let expectedNavigation = navigation
         page.webView.evaluateJavaScript("window.__amplifierPresentation && ({documentID: window.__amplifierPresentation.documentID, origin: window.__amplifierPresentation.origin})",
                                       in: nil, in: Self.world) { [weak self] result in
-            guard let self, self.navigation == expectedNavigation, let page = self.page,
+            guard let self, self.committed, self.navigation == expectedNavigation, let page = self.page,
                   page.status.isEmpty, page.owner?.accepts(page) == true,
                   case .success(let raw) = result, let value = raw as? [String: Any],
                   value["origin"] as? String == self.origin, let id = value["documentID"] as? String,
                   !id.isEmpty, id.count <= 100 else { return }
-            self.document = id; self.geometry = nil; self.updateGeometry()
+            // Commit and finish can both have a binding read in flight. A second
+            // successful read of this document must not reset its presentation.
+            if self.document != id {
+                self.document = id; self.geometry = nil
+                self.publishedGeometry = nil; self.publishingRevision = nil
+            }
+            self.updateGeometry()
         }
     }
     func updateGeometry(force: Bool = false) {
         guard let document, let page, page.status.isEmpty, page.owner?.accepts(page) == true,
-              let next = page.owner?.chromeGeometry(), force || next != geometry else { return }
+              let next = page.owner?.chromeGeometry(),
+              force || next != geometry || (next != publishedGeometry && publishingRevision == nil) else { return }
         geometry = next; revision += 1
+        let expectedRevision = revision, expectedNavigation = navigation
+        publishedGeometry = nil; publishingRevision = expectedRevision
         // Rectangles from the preceding size/zoom can never intercept new input.
         page.owner?.clearDragRegions()
         let title: Any = next.title.map { $0.json as Any } ?? NSNull()
@@ -294,12 +312,31 @@ enum WorkspaceChromeMessage {
                  "visible": next.title != nil, "rect": title, "scale": next.scale,
                  "computerName": name.isEmpty ? "This computer" : name]
         if version >= 3 { state["localMaintenance"] = page.owner?.hasLocalMaintenance == true }
-        publish(state, document: document)
+        publish(state, document: document) { [weak self] delivered in
+            guard let self, self.navigation == expectedNavigation, self.document == document,
+                  self.revision == expectedRevision else { return }
+            self.publishingRevision = nil
+            if delivered { self.publishedGeometry = next }
+        }
     }
-    private func publish(_ state: [String: Any]?, document: String) {
-        page?.webView.callAsyncJavaScript("window.__amplifierPresentation?.publish(documentID, state)",
-            arguments: ["documentID": document, "state": state as Any? ?? NSNull()],
-            in: nil, in: Self.world, completionHandler: nil)
+    private func publish(_ state: [String: Any]?, document: String, completion: ((Bool) -> Void)? = nil) {
+        let arguments: [Any] = [document, state as Any? ?? NSNull()]
+        let encoded = String(data: try! JSONSerialization.data(withJSONObject: arguments), encoding: .utf8)!
+        page?.webView.evaluateJavaScript("window.__amplifierPresentation?.publish(...\(encoded)) === true",
+            in: nil, in: Self.world) { result in
+                if case .success(let delivered) = result { completion?(delivered as? Bool == true) }
+                else { completion?(false) }
+            }
+    }
+    private func reject(_ payload: [String: Any]?, owner: WorkspaceWindow) {
+        // Bad layout geometry must never intercept clicks, but it does not
+        // revoke this committed document's native identity or safe clearance.
+        // Invalid commands/Settings still use the existing full fallback.
+        if let payload, payload["type"] as? String == "layout",
+           WorkspaceChromeRect.number(payload["version"]) == Double(version),
+           version < 2 || WorkspaceSettingsPresentation.read(payload["settings"]) != nil {
+            owner.clearDragRegions()
+        } else { invalidate() }
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == Self.handler, message.frameInfo.isMainFrame,
@@ -314,10 +351,14 @@ enum WorkspaceChromeMessage {
         guard (port == 0 ? (page.destination.url.scheme == "https" ? 443 : 80) : port)
             == (page.destination.url.port ?? (page.destination.url.scheme == "https" ? 443 : 80)) else { return }
         guard let payload = envelope["payload"] as? [String: Any],
-              let receivedRevision = WorkspaceChromeRect.number(payload["revision"]) else { invalidate(); return }
+              let receivedRevision = WorkspaceChromeRect.number(payload["revision"]) else {
+            reject(envelope["payload"] as? [String: Any], owner: owner); return
+        }
         // A layout already in flight during a resize is obsolete, not a new intent.
         guard receivedRevision == Double(revision) else { return }
-        guard let command = WorkspaceChromeMessage.read(payload, geometry: geometry, version: version) else { invalidate(); return }
+        guard let command = WorkspaceChromeMessage.read(payload, geometry: geometry, version: version) else {
+            reject(payload, owner: owner); return
+        }
         switch command {
         case .layout(let rectangles, let background, let settings):
             owner.integrateChrome(regions: rectangles, background: background)

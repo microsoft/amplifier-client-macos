@@ -315,11 +315,25 @@ enum Keychain {
         let help = section("Help")
         help.addItem(withTitle: "Amplifier Help", action: #selector(showHelp), keyEquivalent: "").target = self
         help.addItem(withTitle: "Send Feedback…", action: #selector(showFeedback), keyEquivalent: "").target = self
-        help.addItem(withTitle: "Connection Details…", action: #selector(showConnectionDetails), keyEquivalent: "").target = self
         help.addItem(.separator())
-        help.addItem(withTitle: "Repair This Mac…", action: #selector(repairThisMac), keyEquivalent: "").target = self
+        help.addItem(withTitle: "Troubleshooting", action: nil, keyEquivalent: "").submenu = troubleshootingMenu()
         NSApp.helpMenu = help
         NSApp.windowsMenu = window; NSApp.mainMenu = root
+    }
+    private func troubleshootingMenu(includeServiceControls: Bool = false) -> NSMenu {
+        let menu = NSMenu(title: "Troubleshooting")
+        menu.autoenablesItems = false
+        menu.addItem(withTitle: "Connection Details…", action: #selector(showConnectionDetails), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Repair This Mac…", action: #selector(repairThisMac), keyEquivalent: "").target = self
+        if includeServiceControls {
+            let commands = localServiceActions
+            if !commands.isEmpty { menu.addItem(.separator()) }
+            for command in commands {
+                let row = menu.addItem(withTitle: command.capitalized + " Amplifier", action: #selector(changeLocalService(_:)), keyEquivalent: "")
+                row.representedObject = command; row.target = self
+            }
+        }
+        return menu
     }
     func applicationWillTerminate(_ notification: Notification) {
         for connection in orderedConnections { connection.stop() }
@@ -412,9 +426,11 @@ enum Keychain {
     }
     private func deliver(_ alert: AttentionItem, snapshot: ObservationSnapshot, endpoint: Endpoint, preview: String?, serviceName: String) {
         let content = UNMutableNotificationContent()
-        content.title = registry.services.count > 1 ? "Amplifier · " + serviceName : "Amplifier"; content.subtitle = alert.title; content.body = preview ?? alert.summary
+        let presentation = NotificationPresentation(chatTitle: alert.title, summary: alert.summary, preview: preview,
+            serviceName: serviceName, serviceCount: registry.services.count)
+        content.title = presentation.title; content.subtitle = presentation.subtitle; content.body = presentation.body
         content.categoryIdentifier = alert.allowsReply ? "response" : "attention"
-        content.threadIdentifier = endpoint.url.absoluteString + "|" + snapshot.hostIdentity + ":" + alert.sessionId
+        content.threadIdentifier = presentation.threadIdentifier
         content.userInfo = ["endpoint": endpoint.url.absoluteString, "host": snapshot.hostIdentity,
                             "session": alert.sessionId, "replyAllowed": alert.allowsReply]
         let key = try! JSONEncoder().encode([endpoint.url.absoluteString, snapshot.hostIdentity, alert.key])
@@ -456,8 +472,10 @@ enum Keychain {
     }
     @objc private func testNotification() {
         let content = UNMutableNotificationContent()
-        content.title = "Amplifier"
-        content.body = "Desktop notifications are working. This is a test; no chat message was sent."
+        let presentation = NotificationPresentation(chatTitle: "Amplifier",
+            summary: "Desktop notifications are working. This is a test; no chat message was sent.")
+        content.title = presentation.title; content.subtitle = presentation.subtitle; content.body = presentation.body
+        content.threadIdentifier = presentation.threadIdentifier
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "tempo-test-" + UUID().uuidString,
             content: content, trigger: nil)) { [weak self] error in
                 Task { @MainActor in self?.recordNotificationResult(error) }
@@ -805,10 +823,6 @@ enum Keychain {
         }
         menu.addItem(withTitle: companionToggleTitle, action: #selector(toggleTempo), keyEquivalent: "").target = self
         companionViewMenuItem?.title = companionToggleTitle
-        for command in localServiceActions {
-            let row = menu.addItem(withTitle: command.capitalized + " Amplifier", action: #selector(changeLocalService(_:)), keyEquivalent: "")
-            row.representedObject = command; row.target = self
-        }
         item.button?.title = ""; menuAttention.isHidden = unread == 0; item.button?.toolTip = localStatus
         savedMessagesMenu.removeAllItems(); savedMessagesMenu.autoenablesItems = false
         let pending = journal.replies.filter { $0.status != "accepted" }
@@ -831,6 +845,7 @@ enum Keychain {
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        menu.addItem(withTitle: "Troubleshooting", action: nil, keyEquivalent: "").submenu = troubleshootingMenu(includeServiceControls: true)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Amplifier", action: #selector(quitAmplifier), keyEquivalent: "q").target = self
         item.menu = menu; sprite.setAccessibilityLabel("Amplifier: " + detail)

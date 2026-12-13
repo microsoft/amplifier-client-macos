@@ -974,7 +974,11 @@ import ClientCore
         if let url = committedURL, !destination.contains(url) || !["", "/", "/login"].contains(url.path) { cancelChatLaunch() }
         chrome.didCommit(); bindChatDocument()
     }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { if !retired { message("") } }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !retired else { return }
+        message("")
+        chrome.didFinish()
+    }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard (error as NSError).code != NSURLErrorCancelled else { return }
         cancelChatLaunch(); documentRevision += 1; chatDocument = nil

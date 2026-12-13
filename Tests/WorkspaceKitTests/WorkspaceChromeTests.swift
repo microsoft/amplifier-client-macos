@@ -120,6 +120,134 @@ import ClientCore
         XCTAssertEqual(window.zoomActions, 1); XCTAssertEqual(window.minimizeActions, 1)
     }
 
+    func testFinishRetriesMissedCommitBindingWithoutResettingOrRevivingAnInvalidDocument() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service))
+        controller.update([service]); controller.show(); defer { controller.close() }
+        let web = controller.webView
+        let page = try XCTUnwrap(web.navigationDelegate as? WorkspacePage)
+        // Load the real document-start scripts without automatic delegate callbacks.
+        web.navigationDelegate = nil
+        defer { web.navigationDelegate = page }
+        web.load(URLRequest(url: URL(string: service.address)!))
+        try await eventually(page: web, controller: controller) {
+            try await web.evaluateJavaScript("document.readyState === 'complete' && !!window.amplifierWindow") as? Bool == true
+        }
+        // A commit-time activation can be unavailable while the document remains
+        // committed. Finish must recover it through the same validated binding.
+        page.owner = nil; page.chrome.didCommit(); page.owner = controller
+        let beforeFinish = try await state(web)
+        XCTAssertNil(beforeFinish)
+        page.webView(web, didFinish: nil)
+        try await eventually(page: web, controller: controller) {
+            try await self.state(web) != nil && page.chrome.publishedGeometry == controller.chromeGeometry()
+        }
+        let revision = page.chrome.revision
+        for _ in 0..<3 { page.webView(web, didFinish: nil) }
+        let unchanged = try await state(web)
+        XCTAssertEqual(unchanged?["revision"] as? Int, revision, "Finish is idempotent for a bound document")
+
+        // A pending finish-time lookup may not cross an invalidation generation.
+        page.chrome.deactivate(); page.webView(web, didFinish: nil); page.chrome.invalidate()
+        _ = try await state(web)
+        let invalidated = try await state(web)
+        XCTAssertNil(invalidated); XCTAssertNil(page.chrome.publishedGeometry)
+        page.webView(web, didFinish: nil)
+        let afterLateFinish = try await state(web)
+        XCTAssertNil(afterLateFinish, "Finish alone cannot declare an invalid document committed")
+    }
+
+    func testFailedGeometryPublicationIsRetriedOnTheNextOrdinaryUpdate() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service))
+        controller.update([service]); controller.show(); defer { controller.close() }
+        let web = controller.webView
+        web.load(URLRequest(url: URL(string: service.address)!))
+        let page = try XCTUnwrap(web.navigationDelegate as? WorkspacePage)
+        try await eventually(page: web, controller: controller) {
+            try await self.state(web) != nil && page.chrome.publishedGeometry == controller.chromeGeometry()
+        }
+        let originalRevision = page.chrome.revision
+        // Fail the actual isolated-world evaluation, not a mock transport.
+        _ = try await isolated(web, """
+        window.savedPresentationDispatch = window.dispatchEvent;
+        window.failedPublications = 0;
+        window.dispatchEvent = () => { window.failedPublications += 1; throw new Error('Synthetic publication failure'); };
+        true;
+        """)
+        page.chrome.updateGeometry(force: true)
+        try await eventually(page: web, controller: controller) {
+            let failures = try await self.isolated(web, "window.failedPublications") as? Int
+            return failures == 1 && page.chrome.publishedGeometry == nil
+        }
+        let failedRevision = page.chrome.revision
+        XCTAssertGreaterThan(failedRevision, originalRevision)
+        let undelivered = try await state(web)
+        XCTAssertEqual(undelivered?["revision"] as? Int, originalRevision)
+        _ = try await isolated(web, "window.dispatchEvent = window.savedPresentationDispatch; true")
+        page.chrome.updateGeometry() // No force, resize or new document required.
+        try await eventually(page: web, controller: controller) {
+            try await self.state(web)?["revision"] as? Int == page.chrome.revision
+                && page.chrome.publishedGeometry == controller.chromeGeometry()
+        }
+        XCTAssertGreaterThan(page.chrome.revision, failedRevision)
+        let deliveredRevision = page.chrome.revision
+        page.chrome.updateGeometry()
+        XCTAssertEqual(page.chrome.revision, deliveredRevision, "Confirmed geometry is cached without a revision loop")
+        page.chrome.updateGeometry(force: true); page.chrome.invalidate()
+        _ = try await state(web)
+        XCTAssertNil(page.chrome.publishedGeometry, "A late success cannot repopulate an invalidated document's cache")
+    }
+
+    func testMalformedDragRectanglesClearHitRegionsButTheSameDocumentCanRecover() async throws {
+        _ = NSApplication.shared
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        let service = try RegisteredService(address: "http://127.0.0.1:\(port)")
+        let controller = WorkspaceWindow(destination: try WorkspaceDestination(service: service))
+        controller.update([service]); controller.show(); defer { controller.close() }
+        let web = controller.webView
+        web.load(URLRequest(url: URL(string: service.address)!))
+        try await eventually(page: web, controller: controller) { try await self.state(web) != nil }
+        try await sendLayout(web)
+        try await eventually(page: web, controller: controller) {
+            controller.chromeIntegrated && controller.window?.appearance?.name == .darkAqua
+        }
+        let dragView = try XCTUnwrap(controller.window?.contentView?.subviews.compactMap { $0 as? WorkspaceDragView }.first)
+        func report(_ regions: String) async throws {
+            _ = try await web.evaluateJavaScript("""
+            (() => {
+              const state = amplifierWindow.getState(), rect = state.rect;
+              amplifierWindow.postMessage({version:state.version,type:'layout',revision:state.revision,
+                viewport:{width:innerWidth,height:innerHeight},dragRegions:\(regions),background:'#18202A'});
+            })()
+            """)
+        }
+        let valid = "[{x:rect.x+10,y:rect.y,width:100,height:rect.height}]"
+        for invalid in ["[{x:0,y:0,width:20,height:20}]", "[{x:-1,y:0,width:100,height:20}]",
+                        "[{x:300,y:0,width:0,height:20}]"] {
+            try await report(valid)
+            try await eventually(page: web, controller: controller) { !dragView.regions.isEmpty }
+            let before = try await state(web)
+            try await report(invalid)
+            try await eventually(page: web, controller: controller) { dragView.regions.isEmpty }
+            let rejected = try await state(web)
+            XCTAssertNotNil(rejected)
+            XCTAssertEqual(rejected?["revision"] as? Int, before?["revision"] as? Int)
+            XCTAssertTrue(controller.chromeIntegrated)
+            XCTAssertEqual(controller.window?.titleVisibility, .hidden, "Safe native clearance survives a bad rectangle")
+        }
+        try await report(valid)
+        try await eventually(page: web, controller: controller) { !dragView.regions.isEmpty }
+        XCTAssertTrue(controller.chromeIntegrated, "The next valid report restores dragging without navigation or reactivation")
+    }
+
     func testActualWebKitHandshakeBindingFallbackAndZoom() async throws {
         let app = NSApplication.shared
         let priorPolicy = app.activationPolicy()
@@ -303,6 +431,7 @@ import ClientCore
         retainedPage.message("Synthetic retained page notice")
         XCTAssertTrue(controller.nativeSettingsVisible)
         retainedPage.message("")
+        retainedPage.webView(page, didFinish: nil)
         // Drain an activation read and its following publication, if incorrectly
         // started, through the existing WebKit boundary without a clock delay.
         _ = try await state(page)
@@ -531,6 +660,13 @@ import ClientCore
         XCTAssertFalse(next.webView === page)
     }
 
+    private func isolated(_ page: WKWebView, _ script: String) async throws -> Any {
+        try await withCheckedThrowingContinuation { continuation in
+            page.evaluateJavaScript(script, in: nil, in: WorkspaceChrome.world) {
+                continuation.resume(with: $0)
+            }
+        }
+    }
     private func state(_ page: WKWebView) async throws -> [String: Any]? {
         try await page.evaluateJavaScript("window.amplifierWindow?.getState() ?? null") as? [String: Any]
     }
