@@ -31,7 +31,9 @@ else
                   "$tempo_framework/Versions/B/XPCServices/Installer.xpc" \
                   "$tempo_framework/Versions/B/Updater.app" \
                   "$tempo_framework/Versions/B/Autoupdate" \
-                  "$tempo_framework" "$tempo_app")
+                  "$tempo_framework" \
+                  "$tempo_app/Contents/Helpers/Amplifier Service.app" \
+                  "$tempo_app")
 fi
 for tempo_part in "${tempo_parts[@]}"; do
   [[ -e "$tempo_part" ]] || { echo "Missing required code: $tempo_part" >&2; exit 1; }

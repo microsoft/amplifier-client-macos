@@ -84,12 +84,14 @@ def stage(app, *, binaries, framework, source, environment=None, require_updates
     if not re.fullmatch('[a-f0-9]{40}', source):
         raise ValueError('Select the exact native source')
     executable = binaries / 'Amplifier'
+    service_helper = binaries / 'AmplifierService'
     resources = binaries / 'AmplifierMac_AmplifierApp.bundle'
-    if not executable.is_file() or not resources.is_dir() or not framework.is_dir():
-        raise ValueError('The native executable, resources and Sparkle framework are required')
-    actual_architectures = subprocess.check_output(['lipo', '-archs', str(executable)], text=True).split()
-    if sorted(actual_architectures) != sorted(architectures):
-        raise ValueError('The native executable does not match the selected architectures')
+    if not executable.is_file() or not service_helper.is_file() or not resources.is_dir() or not framework.is_dir():
+        raise ValueError('The native executables, resources and Sparkle framework are required')
+    for binary in (executable, service_helper):
+        actual_architectures = subprocess.check_output(['lipo', '-archs', str(binary)], text=True).split()
+        if sorted(actual_architectures) != sorted(architectures):
+            raise ValueError('The native executable does not match the selected architectures')
     settings_files, settings_metadata = settings_input(
         settings_directory or environment.get("AMPLIFIER_SETTINGS_DIRECTORY"),
         settings_source or environment.get("AMPLIFIER_SETTINGS_SOURCE"))
@@ -110,6 +112,31 @@ def stage(app, *, binaries, framework, source, environment=None, require_updates
     subprocess.run(['python3', str(ROOT / 'configure-updates.py'), str(contents / 'Info.plist')],
                    check=True, env=environment)
     info = plistlib.loads((contents / 'Info.plist').read_bytes())
+    helper_contents = contents / 'Helpers/Amplifier Service.app/Contents'
+    (helper_contents / 'MacOS').mkdir(parents=True)
+    (helper_contents / 'Resources').mkdir()
+    shutil.copy2(service_helper, helper_contents / 'MacOS/AmplifierService')
+    shutil.copy2(ROOT / 'Assets/Amplifier.icns', helper_contents / 'Resources/Amplifier.icns')
+    helper_plist = {
+        'CFBundleDevelopmentRegion': 'en',
+        'CFBundleDisplayName': 'Amplifier',
+        'CFBundleExecutable': 'AmplifierService',
+        'CFBundleIconFile': 'Amplifier',
+        'CFBundleIdentifier': 'com.microsoft.amplifier.service',
+        'CFBundleInfoDictionaryVersion': '6.0',
+        'CFBundleName': 'Amplifier',
+        'CFBundlePackageType': 'APPL',
+        'CFBundleShortVersionString': info['CFBundleShortVersionString'],
+        'CFBundleVersion': info['CFBundleVersion'],
+        'LSMinimumSystemVersion': info['LSMinimumSystemVersion'],
+        'LSUIElement': True,
+        'NSDocumentsFolderUsageDescription': 'Amplifier accesses files in your Documents folder when you work on them.',
+        'NSDesktopFolderUsageDescription': 'Amplifier accesses files on your Desktop when you work on them.',
+        'NSDownloadsFolderUsageDescription': 'Amplifier accesses files in your Downloads folder when you work on them.',
+        'NSNetworkVolumesUsageDescription': 'Amplifier accesses files on network volumes when you work on them.',
+        'NSAppleEventsUsageDescription': 'Amplifier uses automation when tools you run need to interact with other apps.',
+    }
+    (helper_contents / 'Info.plist').write_bytes(plistlib.dumps(helper_plist))
     metadata = {
         'product': 'Amplifier for Mac', 'bundleIdentifier': info['CFBundleIdentifier'],
         'version': info['CFBundleShortVersionString'], 'build': info['CFBundleVersion'],

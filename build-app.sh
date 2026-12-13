@@ -20,6 +20,7 @@ if [[ "$tempo_mode" == --development ]]; then
     tempo_arch=$(uname -m)
     case "$tempo_arch" in arm64|x86_64) ;; *) echo 'Unsupported development architecture.' >&2; exit 1 ;; esac
     swift build -c debug --arch "$tempo_arch" --product Amplifier
+    swift build -c debug --arch "$tempo_arch" --product AmplifierService
     tempo_bin=$(swift build -c debug --arch "$tempo_arch" --show-bin-path)
     tempo_output="$PWD/dist/development"
     tempo_app="$tempo_output/Amplifier.app"
@@ -142,6 +143,8 @@ python3 scripts/stage-desktop-app.py --app "$companion_app" --binaries "$compani
   --metadata-directory "$PWD/dist"
 tempo_archs=$(lipo -archs "$companion_app/Contents/MacOS/Amplifier")
 [[ " $tempo_archs " == *" arm64 "* && " $tempo_archs " == *" x86_64 "* ]] || { echo "Missing universal architecture." >&2; exit 1; }
+tempo_helper_archs=$(lipo -archs "$companion_app/Contents/Helpers/Amplifier Service.app/Contents/MacOS/AmplifierService")
+[[ " $tempo_helper_archs " == *" arm64 "* && " $tempo_helper_archs " == *" x86_64 "* ]] || { echo "Missing universal architecture for AmplifierService." >&2; exit 1; }
 # Reuse this exact compiled check for paired installed-client restoration in
 # disposable Macs. It is not included in the app or consumer installer.
 cp "$tempo_check_dir/package-application-check" "$PWD/dist/package-application-check"
