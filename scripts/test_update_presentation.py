@@ -56,6 +56,32 @@ class UpdatePresentationTests(unittest.TestCase):
         self.assertIn('if updater.awaitingRelaunch { updater.check(); return }', maintenance)
         self.assertIn('if check { updater.checkSilently() } else { updater.check() }', maintenance)
 
+    def test_maintenance_publishes_progress_before_starting_async_work(self):
+        maintenance = self.main.split('private func performMaintenance(', 1)[1].split(
+            'private var nativeRestartRefusal:', 1)[0]
+        progress = 'maintenanceMessage = check ? "Checking Amplifier updates…" : "Starting Amplifier update…"'
+        self.assertLess(maintenance.index('maintenanceBusy = true'), maintenance.index(progress))
+        self.assertLess(maintenance.index(progress), maintenance.index('allSettings.forEach'))
+        self.assertLess(maintenance.index('allSettings.forEach'), maintenance.index('Task {'))
+        self.assertLess(maintenance.index('Task {'), maintenance.index('await Task.detached'))
+        # The app menu and shared Settings Check both reach this same owner.
+        menu = self.main.split('@objc private func showUpdateSettings()', 1)[1].split(
+            '\n    }', 1)[0]
+        self.assertIn('performMaintenance(check: true)', menu)
+        self.assertIn('checkAmplifierUpdate: { [weak self] in self?.performMaintenance(check: true) }', self.main)
+
+    def test_silent_checks_publish_before_channel_or_sparkle_work(self):
+        updater = (ROOT / 'Sources/AmplifierApp/AppUpdater.swift').read_text()
+        silent = updater.split('func checkSilently()', 1)[1].split('func check(', 1)[0]
+        self.assertLess(silent.index('summary = "Checking app updates…"'), silent.index('changed?()'))
+        self.assertLess(silent.index('changed?()'), silent.index('updater.checkForUpdateInformation()'))
+        self.assertIn('beginChannelRead(.information, waitingForSession: false)', silent)
+        channel = updater.split('private func beginChannelRead(', 1)[1].split(
+            'private func continueChannelCheck()', 1)[0]
+        self.assertLess(channel.index('summary = "Reading this installation’s update channel…"'),
+                        channel.index('changed?()'))
+        self.assertLess(channel.index('changed?()'), channel.index('Task {'))
+
 
 if __name__ == '__main__':
     unittest.main()
