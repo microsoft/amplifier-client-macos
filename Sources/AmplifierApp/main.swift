@@ -638,6 +638,7 @@ enum Keychain {
         guard !maintenanceBusy, !localOperation, !quitting, !workspaces.restarting else { return }
         if updater.awaitingRelaunch { updater.check(); return }
         maintenanceBusy = true; maintenanceRevision += 1
+        maintenanceMessage = check ? "Checking Amplifier updates…" : "Starting Amplifier update…"
         allSettings.forEach { $0.refreshDesktopUpdates() }
         Task {
             defer { maintenanceBusy = false; allSettings.forEach { $0.refreshDesktopUpdates() } }

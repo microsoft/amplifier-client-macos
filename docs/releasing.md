@@ -104,7 +104,8 @@ continue through the final Developer ID, notarization and Gatekeeper path.
    then qualify the exact app/DMG and signed feed. A rebuilt candidate is a new
    artifact requiring its own verification.
 6. Approve the protected publication job only after qualification. It uses the
-   repository-scoped `GITHUB_TOKEN`; no cross-repository publishing token is needed.
+   repository-scoped `GITHUB_TOKEN` for native release assets. Complete Mac feeds
+   also use the optional cross-repository credential described below.
 7. Verify anonymous download, checksums and the installed update configuration.
 
 Run **Signed online Mac installer candidate** and **Signed release** in parallel
@@ -280,6 +281,58 @@ its own architecture-specific ZIP, DMG, metadata and signed feed named
 `appcast-full-darwin-aarch64.xml` or `appcast-full-darwin-x86_64.xml`.
 The ordinary universal client retains `appcast.xml` and its existing filenames.
 All use the same Sparkle owner, bundle identity and increasing client build.
+
+### Publishing the installed Mac channel feeds
+
+Full apps follow the installation's saved channel at
+`https://raw.githubusercontent.com/microsoft/amplifier-unified/release-channels/macos/{experimental,preview,recommended}/appcast-full-darwin-{aarch64,x86_64}.xml`.
+Uploading XML to the native GitHub Release alone does **not** update those URLs.
+Under MR4/MR6, the release publisher must copy the original signed XML bytes;
+editing or regenerating them invalidates the Sparkle feed signature.
+
+Configure optional secret `RELEASE_CHANNELS_TOKEN` in the `public-release`
+environment: a dedicated credential with **Contents: write** on
+`microsoft/amplifier-unified` and permission to push its `release-channels` branch.
+The normal native `GITHUB_TOKEN` cannot write another repository. Do not grant
+signing secrets or change main's protection. Immediately after publishing the
+qualified native release, the workflow uses `scripts/publish-channel-feeds.py`
+to fetch both published full feeds, compare each SHA-256 with GitHub Release
+asset metadata, and check their version/build, architecture-specific archive URL,
+signature-block format and signed-content byte length. It then shallow-clones
+`release-channels`, copies both feeds byte-for-byte to all three channels, commits
+`Publish signed Mac X.Y.Z update feeds`, and pushes without force. Unchanged feeds
+are a successful no-op; backward or changed same-build feeds are refused.
+Sparkle's signing owner and installed verifier retain cryptographic verification;
+these structural/digest checks do not replace signing or native qualification.
+
+If the secret is missing, native release publication still succeeds, but the
+workflow emits a warning and an exact recovery command in its job summary. With
+`gh` authenticated to a credential that can push the target branch (or `GH_TOKEN`
+set securely), run from the release checkout:
+
+```sh
+python3 scripts/publish-channel-feeds.py --tag vX.Y.Z
+```
+
+This is also recovery after a channel-step failure: inspect the release and target
+branch first, then run only this idempotent script, **not** the native publisher
+(which must not replace an existing release). A rejected concurrent push is not
+retried automatically. The script reads back the remote branch commit after push;
+anonymous raw-URL/CDN readback and installed update discovery remain separate checks.
+The default channels are `experimental,preview,recommended`; `--channels` can
+explicitly narrow the copy. `--repo`, `--target-repo` and `--target-branch` select
+alternate release/branch owners without changing feed bytes.
+
+`--dry-run` validates without cloning, committing or pushing. For offline tests or
+retained artifact input, use `--local-dir DIRECTORY`; it requires both XML files
+and `SHA256SUMS` entries for **both XML files** (the normal package-only checksum
+manifest is insufficient). Acquire those expected XML hashes independently from
+the original release metadata/verified artifact; do not hash untrusted XML to
+manufacture its own verification evidence. For example:
+
+```sh
+python3 scripts/publish-channel-feeds.py --tag vX.Y.Z --local-dir verified-feeds --dry-run
+```
 
 Leaving `full_host_tag` blank preserves and revalidates the previous public
 release's exact host selections automatically. Once a complete channel exists,

@@ -797,11 +797,15 @@ MainActor.assumeIsolated {
     var serviceActions: [String] = []
     var appChecks = 0, silentChecks = 0, desktopInstalls = 0, amplifierUpdates = 0; var automaticChanges: [Bool] = []
     var silentReady = true, desktopAvailable = false
+    var maintenanceSummary = "You're up to date"
     let unifiedSettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil,
         preferenceChanged: { _ in }, localServiceAction: { serviceActions.append($0) }, checkDesktopUpdate: { desktopInstalls += 1 },
-        checkDesktopUpdateSilently: { silentChecks += 1 }, checkAmplifierUpdate: { appChecks += 1 },
+        checkDesktopUpdateSilently: { silentChecks += 1 }, checkAmplifierUpdate: {
+            appChecks += 1; maintenanceSummary = "Checking Amplifier updates…"
+        },
         desktopUpdateState: { (true, silentReady, desktopAvailable, false, "Desktop app is current") }, automaticDesktopUpdates: { automaticChanges.append($0) },
-        updateAmplifier: { amplifierUpdates += 1 }, maintenanceState: { ("You're up to date", true) },
+        updateAmplifier: { amplifierUpdates += 1; maintenanceSummary = "Starting Amplifier update…" },
+        maintenanceState: { (maintenanceSummary, true) },
         connect: { _, _, _ in preconditionFailure("Settings navigation must not connect or grant access") }))
     unifiedSettings.updateServices(catalog.services, preferredID: lab.id, statuses: [:])
     unifiedSettings.setContext(localRecord); unifiedSettings.showWindow(nil)
@@ -823,7 +827,11 @@ MainActor.assumeIsolated {
     refused { try act(unifiedSettings, "service-start") }
     unifiedSettings.present(section: .general, service: nil, nativeOnly: true)
     precondition(beforePresentation.isEqual(to: preferences.dictionaryRepresentation()))
-    try! act(unifiedSettings, "update-check"); try! act(unifiedSettings, "update-install")
+    let checkingSnapshot = try! unifiedSettings.perform("update-check", args: ["revision": unifiedSettings.read()["revision"]!])
+    precondition((checkingSnapshot["updates"] as! [String: Any])["summary"] as? String == "Checking Amplifier updates…",
+                 "The synchronous Check reply must expose progress without waiting for maintenance completion")
+    let startingSnapshot = try! unifiedSettings.perform("update-install", args: ["revision": unifiedSettings.read()["revision"]!])
+    precondition((startingSnapshot["updates"] as! [String: Any])["summary"] as? String == "Starting Amplifier update…")
     try! act(unifiedSettings, "update-automatic", ["value": true])
     precondition(appChecks == 1 && amplifierUpdates == 1 && automaticChanges == [true])
     precondition((unifiedSettings.read()["updates"] as! [String: Any])["canCheckSilently"] as? Bool == true)

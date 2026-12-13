@@ -34,9 +34,10 @@ import WorkspaceKit
 @MainActor private final class ProbeUpdater: SPUUpdater {
     var informationChecks = 0, manualChecks = 0
     var allowed = true, inProgress = false
+    var beforeInformationCheck: (() -> Void)?
     override var canCheckForUpdates: Bool { allowed }
     override var sessionInProgress: Bool { inProgress }
-    override func checkForUpdateInformation() { informationChecks += 1 }
+    override func checkForUpdateInformation() { beforeInformationCheck?(); informationChecks += 1 }
     override func checkForUpdates() { manualChecks += 1 }
 }
 
@@ -55,6 +56,10 @@ import WorkspaceKit
     let updater = AppUpdater(controller: controller)
     var publications = 0
     updater.changed = { publications += 1 }
+    controller.probe.beforeInformationCheck = {
+        precondition(updater.summary == "Checking app updates…" && publications > 0,
+                     "Checking must be published before Sparkle starts any asynchronous work")
+    }
     precondition(updater.canCheckSilently)
     updater.checkSilently()
     precondition(controller.probe.informationChecks == 1 && controller.probe.manualChecks == 0)
@@ -77,6 +82,7 @@ import WorkspaceKit
     controller.probe.allowed = true
     updater.check()
     precondition(controller.probe.manualChecks == 1, "Explicit installation retains Sparkle's interactive path")
+    controller.probe.beforeInformationCheck = nil
 }
 
 @MainActor private func retainedContinuation() async {
