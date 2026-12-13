@@ -1,3 +1,17 @@
+# Amplifier for Mac 0.1.28
+
+Checking for updates from the app menu or inside Settings now probes desktop
+app updates silently without showing a native "You're up to date!" dialog.
+When a desktop update is available, Amplifier shows an in-app update button
+and opens the native installer only when you choose to install.
+
+Opening the menubar menu keeps your last confirmed service status visible
+instead of flashing "checking service…" while refreshing quietly in the
+background.
+
+This release includes the shared Settings assets from Amplifier 0.143.12.
+Your existing settings and connections stay in place.
+
 # Amplifier for Mac 0.1.27
 
 Choosing **Check for Updates…** from the app menu now opens Updates & repair
