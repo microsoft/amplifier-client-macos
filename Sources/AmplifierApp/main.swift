@@ -65,6 +65,8 @@ enum Keychain {
     private var localOperation = false
     private var observingLocalService = false
     private var localSnapshot: InstalledHostSnapshot?
+    private var lastLocalObservation: Date?
+    private var localServiceRevision = 0
     private var localStatus = "Checking this Mac’s service…"
     private var maintenanceBusy = false
     private var maintenanceReading = false
@@ -313,7 +315,7 @@ enum Keychain {
         for connection in orderedConnections { connection.stop() }
         clientStore = nil
     }
-    @objc private func wake() { connect(); refreshLocalService() }
+    @objc private func wake() { connect(); refreshLocalService(force: true) }
     private func persist() throws {
         guard storageReady else { throw NSError(domain: "Companion", code: 1,
             userInfo: [NSLocalizedDescriptionKey: "Saved replies could not be loaded. Keep the journal file for recovery; no reply was sent."] ) }
@@ -526,7 +528,7 @@ enum Keychain {
         }
     }
     private var localServiceActions: [String] {
-        guard !quitting, !workspaces.restarting, !maintenanceBusy, !localOperation, !observingLocalService, registryReady,
+        guard !quitting, !workspaces.restarting, !maintenanceBusy, !localOperation, registryReady,
               let saved = try? registry.managedWorkspace(), let local = saved.managedLocal,
               !saved.paused, let snapshot = localSnapshot, snapshot.installation == local, snapshot.registered else { return [] }
         if snapshot.ready { return ["stop", "restart"] }
@@ -534,39 +536,61 @@ enum Keychain {
     }
     private func updateLocalPresentation() {
         allSettings.forEach { $0.updateLocalService(localStatus, actions: localServiceActions,
-            hostAvailable: localSnapshot?.ready == true && !localOperation && !observingLocalService) }
+            hostAvailable: localSnapshot?.ready == true && !localOperation) }
     }
     func menuWillOpen(_ menu: NSMenu) { refreshLocalService() }
     /// Read on deliberate menu/Settings entry, completed local registration and
     /// ordinary wake, never on every chat publication. No timer or inferred PID state.
-    private func refreshLocalService() {
+    private func refreshLocalService(force: Bool = false) {
         guard !observingLocalService, !localOperation, !quitting else { return }
-        localSnapshot = nil
         let service: RegisteredService
         do {
             guard registryReady else { throw CompanionError.uncertain }
             guard let saved = try registry.managedWorkspace() else {
+                localSnapshot = nil; lastLocalObservation = nil
                 localStatus = "This Mac: no managed local service"; updateLocalPresentation(); rebuildMenu(); return
             }
             service = saved
         } catch {
+            localSnapshot = nil; lastLocalObservation = nil
             localStatus = "This Mac: choose a local installation in Settings"; updateLocalPresentation(); rebuildMenu(); return
         }
         guard let local = service.managedLocal else { return }
-        observingLocalService = true; localStatus = "This Mac: checking service…"
-        updateLocalPresentation(); rebuildMenu()
+        if localSnapshot?.installation != local { localSnapshot = nil; lastLocalObservation = nil }
+        if !force, let lastLocalObservation, localSnapshot != nil,
+           (0..<5).contains(Date().timeIntervalSince(lastLocalObservation)) { return }
+        let revision = localServiceRevision
+        observingLocalService = true
+        // Keep the last confirmed state and its actions during a read. The
+        // installed owner still revalidates every Start/Stop/Restart command.
+        if localSnapshot == nil {
+            localStatus = "This Mac: checking service…"
+            updateLocalPresentation(); rebuildMenu()
+        }
+        let previousStatus = localStatus, previousActions = localServiceActions
         Task {
-            defer { observingLocalService = false; updateLocalPresentation(); rebuildMenu() }
+            defer {
+                observingLocalService = false
+                if localStatus != previousStatus || localServiceActions != previousActions {
+                    updateLocalPresentation(); rebuildMenu()
+                }
+            }
             do {
                 let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: local.root)) }.value
+                guard revision == localServiceRevision else { return }
                 guard !localOperation, registryReady, registry.services.contains(service),
                       observed.installation == local else {
+                    localSnapshot = nil; lastLocalObservation = nil
                     localStatus = "This Mac: connection changed — open Settings"; return
                 }
-                localSnapshot = observed
+                localSnapshot = observed; lastLocalObservation = Date()
                 localStatus = observed.ready ? "This Mac: running" : (observed.stopped ? "This Mac: stopped" : "This Mac: service needs attention")
                 refreshMaintenance(local)
-            } catch { localStatus = "This Mac: service could not be confirmed — open Settings" }
+            } catch {
+                guard revision == localServiceRevision else { return }
+                localSnapshot = nil; lastLocalObservation = nil
+                localStatus = "This Mac: service could not be confirmed — open Settings"
+            }
         }
     }
     private func refreshMaintenance(_ installation: ManagedLocalInstallation) {
@@ -607,8 +631,8 @@ enum Keychain {
         allSettings.forEach { $0.refreshDesktopUpdates() }
         Task {
             defer { maintenanceBusy = false; allSettings.forEach { $0.refreshDesktopUpdates() } }
-            // Menu/Settings observation clears its presentation snapshot while
-            // refreshing. The installed owner's fresh status below admits work.
+            // The cached menu snapshot is presentation only. The installed
+            // owner's fresh status below admits maintenance work.
             if registryReady, let saved = try? registry.managedWorkspace(), let local = saved.managedLocal,
                !saved.paused {
                 do {
@@ -647,7 +671,7 @@ enum Keychain {
             // A component refusal is not a dependency of desktop replacement.
             maintenanceBusy = false
             guard !quitting, !explicitQuit else { return }
-            updater.check()
+            if check { updater.checkSilently() } else { updater.check() }
             if let local = (try? registry.managedWorkspace())?.managedLocal { refreshMaintenance(local) }
         }
     }
@@ -723,7 +747,7 @@ enum Keychain {
                   try InstalledAppHandoff.pending() == pending else { throw CompanionError.changedService }
             try preserveComposerDraft()
         } catch { showLocalError(error); return }
-        localOperation = true; localSnapshot = nil
+        localOperation = true; localSnapshot = nil; lastLocalObservation = nil; localServiceRevision += 1
         localStatus = "This Mac: " + (command == .start ? "starting…" : command == .stop ? "stopping…" : "restarting…")
         updateLocalPresentation(); rebuildMenu()
         let progress = WorkspaceStartupWindow(); startupWindow = progress
@@ -733,7 +757,8 @@ enum Keychain {
             do {
                 let after = try await Task.detached { try HostSetupRunner.service(command, installation: local) }.value
                 guard registryReady, registry.services.contains(saved), after.installation == local else { throw CompanionError.changedService }
-                localSnapshot = after; localStatus = after.ready ? "This Mac: running" : "This Mac: stopped"
+                localSnapshot = after; lastLocalObservation = Date()
+                localStatus = after.ready ? "This Mac: running" : "This Mac: stopped"
                 connect()
             } catch {
                 localStatus = "This Mac: service change is unconfirmed — open Settings"
@@ -1339,10 +1364,10 @@ enum Keychain {
                     }
                     hostSetup = HostSetupWindow(repairing: local, completed: { [weak self] in
                             guard let self else { return }
-                            self.localOperation = false; self.refreshLocalService()
+                            self.localOperation = false; self.refreshLocalService(force: true)
                         }, closed: { [weak self] in
                             guard let self, self.localOperation else { return }
-                            self.localOperation = false; self.refreshLocalService()
+                            self.localOperation = false; self.refreshLocalService(force: true)
                         })
                     presentedEmbeddedRepair = true
                     hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
@@ -1390,7 +1415,7 @@ enum Keychain {
             var registeredLocal = false
             defer {
                 localOperation = false
-                if registeredLocal { refreshLocalService() }
+                if registeredLocal { refreshLocalService(force: true) }
             }
             do {
                 let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: root) }.value
@@ -1571,7 +1596,7 @@ enum Keychain {
         guard !quitting else { shutdownWindow?.show(); return }
         let service = workspaces.focusedService ?? selected?.registration
         let available = registryReady && (service?.managedLocal == nil || (localSnapshot?.ready == true
-            && localSnapshot?.installation == service?.managedLocal && !localOperation && !observingLocalService))
+            && localSnapshot?.installation == service?.managedLocal && !localOperation))
         workspaces.openSettings(service, section: section, hostAvailable: available)
         updateSettingsServices(); updateLocalPresentation(); refreshLocalService()
     }
@@ -1656,8 +1681,11 @@ enum Keychain {
                 }, localServiceAction: { [weak self] command in self?.performLocalService(command) },
                 removeSoftware: { [weak self] in self?.removeSharedSoftware() },
                 checkDesktopUpdate: { [weak self] in self?.updater.check() },
+                checkDesktopUpdateSilently: { [weak self] in self?.updater.checkSilently() },
                 checkAmplifierUpdate: { [weak self] in self?.performMaintenance(check: true) },
-                desktopUpdateState: { [weak self] in (self?.updater.canCheck ?? false, self?.updater.automaticallyChecks, self?.updater.summary ?? "Updates unavailable") },
+                desktopUpdateState: { [weak self] in (self?.updater.canCheck ?? false,
+                    self?.updater.canCheckSilently ?? false, self?.updater.available ?? false,
+                    self?.updater.automaticallyChecks, self?.updater.summary ?? "Updates unavailable") },
                 automaticDesktopUpdates: { [weak self] enabled in self?.updater.setAutomaticallyChecks(enabled) },
                 updateAmplifier: { [weak self] in self?.performMaintenance(check: false) },
                 maintenanceState: { [weak self] in

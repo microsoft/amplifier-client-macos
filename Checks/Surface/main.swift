@@ -786,10 +786,12 @@ MainActor.assumeIsolated {
     surface.handle.update(connected: false, working: true, attention: true)
     precondition(surface.handle.activeAnimations.isEmpty, "Offline must clear stale work and attention")
     var serviceActions: [String] = []
-    var appChecks = 0, amplifierUpdates = 0; var automaticChanges: [Bool] = []
+    var appChecks = 0, silentChecks = 0, desktopInstalls = 0, amplifierUpdates = 0; var automaticChanges: [Bool] = []
+    var silentReady = true, desktopAvailable = false
     let unifiedSettings = mountSettings(SettingsContent(defaults: preferences, recoveryPath: nil,
-        preferenceChanged: { _ in }, localServiceAction: { serviceActions.append($0) }, checkDesktopUpdate: { appChecks += 1 }, checkAmplifierUpdate: { appChecks += 1 },
-        desktopUpdateState: { (true, false, "Desktop app is current") }, automaticDesktopUpdates: { automaticChanges.append($0) },
+        preferenceChanged: { _ in }, localServiceAction: { serviceActions.append($0) }, checkDesktopUpdate: { desktopInstalls += 1 },
+        checkDesktopUpdateSilently: { silentChecks += 1 }, checkAmplifierUpdate: { appChecks += 1 },
+        desktopUpdateState: { (true, silentReady, desktopAvailable, false, "Desktop app is current") }, automaticDesktopUpdates: { automaticChanges.append($0) },
         updateAmplifier: { amplifierUpdates += 1 }, maintenanceState: { ("You're up to date", true) },
         connect: { _, _, _ in preconditionFailure("Settings navigation must not connect or grant access") }))
     unifiedSettings.updateServices(catalog.services, preferredID: lab.id, statuses: [:])
@@ -815,6 +817,28 @@ MainActor.assumeIsolated {
     try! act(unifiedSettings, "update-check"); try! act(unifiedSettings, "update-install")
     try! act(unifiedSettings, "update-automatic", ["value": true])
     precondition(appChecks == 1 && amplifierUpdates == 1 && automaticChanges == [true])
+    precondition((unifiedSettings.read()["updates"] as! [String: Any])["canCheckSilently"] as? Bool == true)
+    let staleUpdateRevision = unifiedSettings.read()["revision"]!
+    silentReady = false
+    refused { try unifiedSettings.perform("update-check-silent", args: ["revision": staleUpdateRevision]) }
+    refused { try act(unifiedSettings, "update-check-silent") }
+    precondition(silentChecks == 0)
+    silentReady = true
+    try! act(unifiedSettings, "update-check-silent")
+    precondition(silentChecks == 1 && appChecks == 1 && amplifierUpdates == 1,
+                 "A silent desktop probe must not submit service maintenance or install")
+    unifiedSettings.setContext(office)
+    try! act(unifiedSettings, "update-check")
+    precondition(silentChecks == 2 && desktopInstalls == 0,
+                 "Desktop-only checks must be silent too")
+    refused { try act(unifiedSettings, "update-install") }
+    desktopAvailable = true
+    try! act(unifiedSettings, "update-install")
+    precondition(desktopInstalls == 1 && amplifierUpdates == 1,
+                 "Only explicit desktop installation uses interactive Sparkle from a remote workspace")
+    let unsupportedUpdates = settings.read()["updates"] as! [String: Any]
+    precondition(unsupportedUpdates["canCheckSilently"] as? Bool == false)
+    refused { try act(settings, "update-check-silent") }
     unifiedSettings.close()
     var secondLocal = try! RegisteredService(address: "https://second-local.example.test", name: "Other local installation")
     secondLocal.managedLocal = try! ManagedLocalInstallation(root: "/example/second-installation", home: "/example/second-data", origin: secondLocal.address)
@@ -824,6 +848,7 @@ MainActor.assumeIsolated {
     precondition(local(ambiguous)["canRepair"] as? Bool == false)
     refused { try act(ambiguous, "repair") }; ambiguous.close()
     print("PASS: one shared Settings surface, explicit native actions, current revisions, saved connection identity and offline service controls")
+    print("PASS: silent desktop capability, current revisions, unavailable probe refusal, service-independent checks and explicit desktop install")
     print("PASS: six shapes, exposed color swatches and glass choices, combined work/attention, hidden/offline animation suspension")
     print("PASS: avatar and preferences apply immediately; editing connection fields does not connect")
     window.orderOut(nil)

@@ -10,7 +10,7 @@ public struct WorkspaceSettingsRequest {
     public let arguments: [String: Any]
     public static func read(_ action: String, arguments: [String: Any]) -> Self? {
         let plain: Set<String> = ["connection-add", "connection-local", "manage-devices", "login-settings",
-            "service-start", "service-stop", "service-restart", "update-check", "update-install",
+            "service-start", "service-stop", "service-restart", "update-check", "update-check-silent", "update-install",
             "repair", "reset", "remove-host", "remove-app"]
         let connection: Set<String> = ["connection-edit", "connection-default", "connection-open",
             "connection-disconnect", "connection-forget", "connection-tempo"]

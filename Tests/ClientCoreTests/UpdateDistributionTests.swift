@@ -102,6 +102,21 @@ final class UpdateDistributionTests: XCTestCase {
         gate.sessionFinished() // A duplicate old completion cannot grant another.
         XCTAssertNil(gate.continuation(sessionInProgress: false))
     }
+    func testSilentReadKeepsInformationKindThroughScheduledAdmissionRace() throws {
+        var gate = DesktopUpdateAdmission()
+        let id = try XCTUnwrap(gate.begin(.information, waitingForSession: false))
+        gate.waitForSession()
+        XCTAssertNil(gate.begin(.background, waitingForSession: true))
+        XCTAssertTrue(gate.receive(id, channel: try saved()))
+        XCTAssertNil(gate.continuation(sessionInProgress: false))
+        gate.sessionFinished()
+        XCTAssertEqual(gate.continuation(sessionInProgress: false), .information)
+        XCTAssertNil(gate.admit(.manual), "A silent probe must not become an interactive check")
+        XCTAssertNil(gate.admit(.background))
+        XCTAssertEqual(gate.admit(.information), try saved())
+        XCTAssertNil(gate.continuation(sessionInProgress: false))
+        XCTAssertFalse(gate.isPending)
+    }
     func testFailureCancellationAndLateResultsDoNotAdmitOrBlockANewCheck() throws {
         var gate = DesktopUpdateAdmission()
         let old = try XCTUnwrap(gate.begin(.information, waitingForSession: true))

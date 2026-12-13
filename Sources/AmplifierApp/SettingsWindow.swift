@@ -51,15 +51,16 @@ enum ConnectionAction { case pause, resume, forget }
     private let localServiceAction: ((String) -> Void)?
     private let removeSoftware: (() -> Void)?
     private let checkDesktopUpdate: (() -> Void)?
+    private let checkDesktopUpdateSilently: (() -> Void)?
     private let checkAmplifierUpdate: (() -> Void)?
-    private let desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?, summary: String))?
+    private let desktopUpdateState: (() -> (canCheck: Bool, canCheckSilently: Bool, available: Bool, automatic: Bool?, summary: String))?
     private let automaticDesktopUpdates: ((Bool) -> Void)?
     private let updateAmplifier: (() -> Void)?
     private let maintenanceState: (() -> (summary: String, canUpdate: Bool))?
     private let connect: (String, String, String) throws -> Void
 
     init(defaults: UserDefaults, recoveryPath: String?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, checkAmplifierUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, automatic: Bool?, summary: String))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, updateAmplifier: (() -> Void)? = nil, maintenanceState: (() -> (summary: String, canUpdate: Bool))? = nil, connect: @escaping (String, String, String) throws -> Void, rendererURL: URL? = nil) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, checkDesktopUpdateSilently: (() -> Void)? = nil, checkAmplifierUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, canCheckSilently: Bool, available: Bool, automatic: Bool?, summary: String))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, updateAmplifier: (() -> Void)? = nil, maintenanceState: (() -> (summary: String, canUpdate: Bool))? = nil, connect: @escaping (String, String, String) throws -> Void, rendererURL: URL? = nil) {
         self.defaults = defaults
         self.preferenceChanged = preferenceChanged; self.connectionAction = connectionAction
         self.selectService = selectService; self.renameService = renameService; self.manageDevices = manageDevices
@@ -67,6 +68,7 @@ enum ConnectionAction { case pause, resume, forget }
         self.repairLocal = repairLocal; self.resetLocal = resetLocal; self.removeLocal = removeLocal; self.pair = pair
         self.localServiceAction = localServiceAction; self.removeSoftware = removeSoftware
         self.checkDesktopUpdate = checkDesktopUpdate; self.checkAmplifierUpdate = checkAmplifierUpdate; self.desktopUpdateState = desktopUpdateState
+        self.checkDesktopUpdateSilently = checkDesktopUpdateSilently
         self.automaticDesktopUpdates = automaticDesktopUpdates; self.updateAmplifier = updateAmplifier
         self.maintenanceState = maintenanceState; self.connect = connect
         self.rendererURL = rendererURL ?? Bundle.main.resourceURL?.appendingPathComponent("Settings/native-settings.html")
@@ -163,8 +165,10 @@ enum ConnectionAction { case pause, resume, forget }
                 "canReset": usable && local != nil && local?.paused == false && resetLocal != nil,
                 "canRemoveHost": usable && local != nil && removeLocal != nil],
             "updates": ["summary": local != nil ? (maintenance?.summary ?? "Checking Amplifier updates…") : (desktop?.summary ?? "Desktop app updates apply to this Mac."),
-                "canCheck": (local != nil ? checkAmplifierUpdate != nil : checkDesktopUpdate != nil) && desktop?.canCheck != false,
-                "canUpdate": local != nil && updateAmplifier != nil && maintenance?.canUpdate == true,
+                "canCheck": (local != nil ? checkAmplifierUpdate != nil : checkDesktopUpdateSilently != nil) && desktop?.canCheck != false,
+                "canCheckSilently": checkDesktopUpdateSilently != nil && desktop?.canCheckSilently == true,
+                "canUpdate": local != nil ? (updateAmplifier != nil && maintenance?.canUpdate == true)
+                    : (checkDesktopUpdate != nil && desktop?.available == true && desktop?.canCheck == true),
                 "automatic": automatic],
             "canRemoveApp": removeSoftware != nil,
             "appearance": ["colorScheme": view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"],
@@ -258,9 +262,14 @@ enum ConnectionAction { case pause, resume, forget }
             localServiceAction(command)
         case "update-check":
             guard (current["updates"] as? [String: Any])?["canCheck"] as? Bool == true else { throw SettingsError.unavailable }
-            if localRecord != nil { checkAmplifierUpdate?() } else { checkDesktopUpdate?() }
+            if localRecord != nil { checkAmplifierUpdate?() } else { checkDesktopUpdateSilently?() }
+        case "update-check-silent":
+            guard (current["updates"] as? [String: Any])?["canCheckSilently"] as? Bool == true,
+                  let checkDesktopUpdateSilently else { throw SettingsError.unavailable }
+            checkDesktopUpdateSilently()
         case "update-install":
-            guard localRecord != nil, maintenanceState?().canUpdate == true, let updateAmplifier else { throw SettingsError.unavailable }; updateAmplifier()
+            guard (current["updates"] as? [String: Any])?["canUpdate"] as? Bool == true else { throw SettingsError.unavailable }
+            if localRecord != nil { updateAmplifier?() } else { checkDesktopUpdate?() }
         case "update-automatic": guard let automaticDesktopUpdates else { throw SettingsError.unavailable }; automaticDesktopUpdates(args["value"] as! Bool)
         case "repair": guard let local = localRecord, let repairLocal else { throw SettingsError.unavailable }; repairLocal(local.id)
         case "reset": guard let local = localRecord, !local.paused, let resetLocal else { throw SettingsError.unavailable }; resetLocal(local.id)

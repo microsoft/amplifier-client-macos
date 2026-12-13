@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import Sparkle
 import WorkspaceKit
 
 // Exercise the real AppUpdater without starting Sparkle or opening a window.
@@ -26,6 +27,56 @@ import WorkspaceKit
         precondition(Date() < deadline, "Timed out: " + description)
         await Task.yield()
     }
+}
+
+// No Sparkle updater is started, no feed is read and no native dialog is opened.
+// Override only the framework boundary to verify the real AppUpdater dispatch.
+@MainActor private final class ProbeUpdater: SPUUpdater {
+    var informationChecks = 0, manualChecks = 0
+    var allowed = true, inProgress = false
+    override var canCheckForUpdates: Bool { allowed }
+    override var sessionInProgress: Bool { inProgress }
+    override func checkForUpdateInformation() { informationChecks += 1 }
+    override func checkForUpdates() { manualChecks += 1 }
+}
+
+@MainActor private final class ProbeController: SPUStandardUpdaterController {
+    let probe = ProbeUpdater(hostBundle: .main, applicationBundle: .main,
+        userDriver: SPUStandardUserDriver(hostBundle: .main, delegate: nil), delegate: nil)
+    override var updater: SPUUpdater { probe }
+    override func checkForUpdates(_ sender: Any?) { probe.checkForUpdates() }
+}
+
+@MainActor private func silentChecks() {
+    let unsupported = AppUpdater()
+    precondition(!unsupported.canCheckSilently)
+    unsupported.checkSilently() // Must not fall through to the Preview dialog.
+    let controller = ProbeController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
+    let updater = AppUpdater(controller: controller)
+    var publications = 0
+    updater.changed = { publications += 1 }
+    precondition(updater.canCheckSilently)
+    updater.checkSilently()
+    precondition(controller.probe.informationChecks == 1 && controller.probe.manualChecks == 0)
+    precondition(updater.summary == "Checking app updates…" && publications == 1)
+    updater.updater(controller.probe, didFindValidUpdate: .empty())
+    updater.updater(controller.probe, didFinishUpdateCycleFor: .updateInformation, error: nil)
+    precondition(updater.available && updater.summary == "An app update is available.")
+    updater.checkSilently()
+    precondition(!updater.available && controller.probe.informationChecks == 2)
+    updater.updaterDidNotFindUpdate(controller.probe)
+    updater.updater(controller.probe, didFinishUpdateCycleFor: .updateInformation, error: nil)
+    precondition(!updater.available && updater.summary == "Desktop app is up to date.")
+    controller.probe.inProgress = true
+    precondition(!updater.canCheckSilently)
+    updater.checkSilently()
+    controller.probe.inProgress = false; controller.probe.allowed = false
+    precondition(!updater.canCheckSilently)
+    updater.checkSilently()
+    precondition(controller.probe.informationChecks == 2 && controller.probe.manualChecks == 0)
+    controller.probe.allowed = true
+    updater.check()
+    precondition(controller.probe.manualChecks == 1, "Explicit installation retains Sparkle's interactive path")
 }
 
 @MainActor private func retainedContinuation() async {
@@ -57,6 +108,9 @@ import WorkspaceKit
     precondition(updater.awaitingRelaunch && installs == 0 && !updater.relaunching)
     precondition(updater.relaunchRefusal?.reason == blocked.reason)
     precondition(updater.summary == blockedSummary)
+    updater.checkSilently()
+    precondition(!updater.canCheckSilently && preparation.calls == 1 && updater.summary == blockedSummary,
+                 "A silent check cannot resume or replace a pending installer")
     precondition(refusals[0].windowTitle == "Example workspace")
     precondition(shownWindows == 0, "Receiving a refusal must not discard or alter its workspace")
     refusals[0].showWindow?()
@@ -127,11 +181,13 @@ DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
 MainActor.assumeIsolated {
     NSApplication.shared.setActivationPolicy(.prohibited)
     Task { @MainActor in
+        silentChecks()
         await retainedContinuation()
         await invalidatedPreparation(.ready)
         await invalidatedPreparation(.blocked(WorkspaceRestartRefusal(.unavailable)))
         await clearedRefusal()
         print("PASS: real AppUpdater retains and resumes one installer, exposes Continue, preserves refusal, rejects stale completion and clears transient refusal")
+        print("PASS: silent information dispatch, no-update summary, busy/unconfigured refusal and preserved interactive install")
         exit(0)
     }
 }
