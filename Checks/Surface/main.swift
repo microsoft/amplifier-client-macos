@@ -593,9 +593,12 @@ MainActor.assumeIsolated {
     precondition(settingsPublications == initialPublications + 1
                  && settings.read()["revision"] as! Int == beforePresentationRevision,
                  "Opening a preloaded page publishes the unchanged state without invalidating it")
+    let beforeStatusRevision = settings.read()["revision"] as! Int
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Checking"])
     precondition(settingsPublications == initialPublications + 2,
                  "A changed service status publishes once")
+    precondition(settings.read()["revision"] as! Int == beforeStatusRevision,
+                 "Background service status polls must not invalidate Settings clicks")
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
     precondition(settings.window!.level == .normal && settings.window!.toolbar == nil)
     precondition(!settings.window!.styleMask.contains(.fullSizeContentView))
@@ -624,6 +627,12 @@ MainActor.assumeIsolated {
     precondition(preferences.string(forKey: "palette") == "cyan-amber" && preferences.string(forKey: "finish") == "dark")
     refused { try settings.perform("preference", args: ["revision": unchangedRevision, "key": "tempoEnabled", "value": false]) }
     precondition(!preferences.bool(forKey: "hideTempo"), "An older page cannot overwrite a changed choice")
+    let revBeforePoll = settings.read()["revision"] as! Int
+    settings.updateServices([service], preferredID: service.id, statuses: [service.id: "2 working"])
+    try! settings.perform("preference", args: ["revision": revBeforePoll, "key": "tempoEnabled", "value": false])
+    precondition(preferences.bool(forKey: "hideTempo"), "Show Tempo succeeds after a background status poll")
+    try! act(settings, "preference", ["key": "tempoEnabled", "value": true])
+    settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
     try! act(settings, "connection-disconnect", ["id": service.id])
     try! act(settings, "connection-disconnect", ["id": service.id])
     precondition(connectionActions == [.pause, .resume] && !service.paused && connections == 0)

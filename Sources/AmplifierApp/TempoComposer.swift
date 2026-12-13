@@ -54,7 +54,7 @@ enum ComposerError: Error, LocalizedError {
         if includesDefaultNewChat { target.addItem(withTitle: "New chat") } else { ids = [] }
         for (id, title) in chats { ids.append(id); target.addItem(withTitle: title) }
         target.bezelStyle = .recessed; target.isBordered = false; target.font = .systemFont(ofSize: 12)
-        target.toolTip = "Active and pinned chats, plus chats you use in Tempo"; target.setAccessibilityLabel("Chat")
+        target.toolTip = "Active and pinned chats, plus chats you use in Desktop Companion"; target.setAccessibilityLabel("Chat")
         material.content.addSubview(target)
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
         editor.isRichText = false; editor.drawsBackground = false; editor.font = .systemFont(ofSize: 15)
@@ -165,12 +165,12 @@ enum ComposerError: Error, LocalizedError {
                 let id = try await onSend(selected, text)
                 if let index = ids.firstIndex(where: { $0 == id }) { target.selectItem(at: index) }
                 else { ids.append(id); target.addItem(withTitle: titleForTarget?(id) ?? "This chat"); target.selectItem(at: ids.count - 1) }
-                editor.string = ""; status.stringValue = "Sent · replies will appear in Tempo."
+                editor.string = ""; status.stringValue = "Sent · replies will appear in Desktop Companion."
                 target.isEnabled = true; editor.isEditable = true
             } catch ComposerError.unavailable(let message) {
                 status.stringValue = message; target.isEnabled = true; editor.isEditable = true
             } catch {
-                recovery = true; status.stringValue = "Delivery unconfirmed. Check Saved messages in the Tempo menu."
+                recovery = true; status.stringValue = "Delivery unconfirmed. Check Saved messages in the View menu."
                 status.toolTip = error.localizedDescription
             }
             sending = false; textDidChange(Notification(name: NSText.didChangeNotification))

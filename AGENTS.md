@@ -5,7 +5,13 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 Read docs/VISION.md, contracts/README.md, docs/compatibility.md and
 docs/contract-assessment.md before changing product behavior. Use
 docs/architecture.md and docs/ux-contract.md for implementation detail. Amplifier
-is the app; Tempo is its optional companion. Keep implemented behavior and future workspace/device capabilities clearly separated.
+is the app; Desktop Companion (formerly Tempo) is its optional floating companion.
+Keep implemented behavior and future workspace/device capabilities clearly separated.
+
+Proactively strip down over-engineered state, whole-snapshot hashing/serialization,
+redundant round-trips, and duplicated lists/paths as you touch nearby code.
+Guest-editing agents should actively leave touched paths simpler, faster, and
+cleaner rather than bolting workarounds onto legacy complexity.
 
 Run meaningful core/native checks for behavioral changes and release-tool tests
 for packaging/publication changes. Native acceptance requires macOS; fixtures do

@@ -36,6 +36,7 @@ enum ConnectionAction { case pause, resume, forget }
     private var revision = 0
     private var documentRevision = 0
     private var lastSnapshot: Data?
+    private var lastActionState: Data?
     private let preferenceChanged: (String) -> Void
     private let connectionAction: ((ConnectionAction, String) throws -> Void)?
     private let selectService: ((String) throws -> Void)?
@@ -130,6 +131,10 @@ enum ConnectionAction { case pause, resume, forget }
         context = service; nativeOnly = false
         return read()
     }
+    private static func boundedLabel(_ text: String) -> String {
+        let clean = String(text.unicodeScalars.filter { $0.value >= 32 || $0.value == 9 || $0.value == 10 })
+        return clean.count <= 500 ? clean : String(clean.prefix(499)) + "…"
+    }
     func read() -> [String: Any] {
         let local = localRecord, desktop = desktopUpdateState?(), maintenance = maintenanceState?()
         let automatic: Any
@@ -146,45 +151,71 @@ enum ConnectionAction { case pause, resume, forget }
             ("tempoShape", "shape", "relay"), ("tempoPalette", "palette", "blue"), ("tempoFinish", "finish", "clear")] {
             preferences[field] = defaults.string(forKey: key) ?? fallback
         }
+        let connectionRows: [[String: Any]] = services.map { record in
+            let detail = statuses[record.id] ?? ""
+            return ["id": record.id, "name": record.displayName,
+                "isDefault": record.id == preferredID,
+                "status": record.paused ? "disconnected" : (!nativeOnly && contextService?.id == record.id) ? "ready" : "saved",
+                "tempoStatus": Self.boundedLabel(detail.isEmpty ? "Not enabled" : detail)]
+        }
+        let localService: [String: Any] = ["state": state,
+            "summary": Self.boundedLabel(localContext ? localStatus : "This computer is managed from its Amplifier workspace."),
+            "canStart": actions.contains("start"), "canStop": actions.contains("stop"), "canRestart": actions.contains("restart"),
+            "canRepair": usable && local != nil && repairLocal != nil,
+            "canReset": usable && local != nil && local?.paused == false && resetLocal != nil,
+            "canRemoveHost": usable && local != nil && removeLocal != nil]
+        let updates: [String: Any] = ["summary": Self.boundedLabel(local != nil ? (maintenance?.summary ?? "Checking Amplifier updates…") : (desktop?.summary ?? "Desktop app updates apply to this Mac.")),
+            "canCheck": (local != nil ? checkAmplifierUpdate != nil : checkDesktopUpdateSilently != nil) && desktop?.canCheck != false,
+            "canCheckSilently": checkDesktopUpdateSilently != nil && desktop?.canCheckSilently == true,
+            "canUpdate": local != nil ? (updateAmplifier != nil && maintenance?.canUpdate == true)
+                : (checkDesktopUpdate != nil && desktop?.available == true && desktop?.canCheck == true),
+            "automatic": automatic]
         var snapshot: [String: Any] = ["version": 1, "platform": "macos",
-            "deviceName": Host.current().localizedName ?? "This Mac",
-            "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development",
-            "preferences": preferences, "login": ["detail": loginItem.detail, "needsApproval": loginItem.needsApproval],
-            "connections": services.map { record -> [String: Any] in
-                let detail = statuses[record.id] ?? ""
-                return ["id": record.id, "name": record.displayName,
-                    "isDefault": record.id == preferredID,
-                    "status": record.paused ? "disconnected" : (!nativeOnly && contextService?.id == record.id) ? "ready" : "saved",
-                    "tempoStatus": detail.isEmpty ? "Not enabled" : detail]
-            },
+            "deviceName": Self.boundedLabel(Host.current().localizedName ?? "This Mac"),
+            "appVersion": Self.boundedLabel(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"),
+            "preferences": preferences, "login": ["detail": Self.boundedLabel(loginItem.detail), "needsApproval": loginItem.needsApproval],
+            "connections": connectionRows,
             "currentConnectionId": contextService?.id as Any? ?? NSNull(),
             "pairingConnectionId": pairingConnectionID as Any? ?? NSNull(),
-            "localService": ["state": state, "summary": localContext ? localStatus : "This computer is managed from its Amplifier workspace.",
-                "canStart": actions.contains("start"), "canStop": actions.contains("stop"), "canRestart": actions.contains("restart"),
-                "canRepair": usable && local != nil && repairLocal != nil,
-                "canReset": usable && local != nil && local?.paused == false && resetLocal != nil,
-                "canRemoveHost": usable && local != nil && removeLocal != nil],
-            "updates": ["summary": local != nil ? (maintenance?.summary ?? "Checking Amplifier updates…") : (desktop?.summary ?? "Desktop app updates apply to this Mac."),
-                "canCheck": (local != nil ? checkAmplifierUpdate != nil : checkDesktopUpdateSilently != nil) && desktop?.canCheck != false,
-                "canCheckSilently": checkDesktopUpdateSilently != nil && desktop?.canCheckSilently == true,
-                "canUpdate": local != nil ? (updateAmplifier != nil && maintenance?.canUpdate == true)
-                    : (checkDesktopUpdate != nil && desktop?.available == true && desktop?.canCheck == true),
-                "automatic": automatic],
+            "localService": localService,
+            "updates": updates,
             "canRemoveApp": removeSoftware != nil,
             "appearance": ["colorScheme": view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"],
-            "notice": notice]
+            "notice": Self.boundedLabel(notice)]
         if let current = contextService {
             snapshot["connectedHost"] = ["id": current.id, "name": current.displayName,
                 "isLocal": current.managedLocal != nil, "available": !nativeOnly && !current.paused]
         } else { snapshot["connectedHost"] = NSNull() }
-        let data = try? JSONSerialization.data(withJSONObject: snapshot, options: [.sortedKeys])
-        if data != lastSnapshot { revision += 1; lastSnapshot = data }
+        // Compare only actionable Settings inputs for revision. Background polls of
+        // live chat counts or hidden-view appearance must not invalidate a click.
+        let actionState: [String: Any] = [
+            "preferences": preferences,
+            "connections": connectionRows.map { row in
+                ["id": row["id"]!, "name": row["name"]!, "isDefault": row["isDefault"]!, "status": row["status"]!]
+            },
+            "currentConnectionId": snapshot["currentConnectionId"]!,
+            "pairingConnectionId": snapshot["pairingConnectionId"]!,
+            "connectedHost": snapshot["connectedHost"]!,
+            "catalogAvailable": catalogAvailable,
+            "localService": ["state": state, "canStart": localService["canStart"]!, "canStop": localService["canStop"]!,
+                "canRestart": localService["canRestart"]!, "canRepair": localService["canRepair"]!,
+                "canReset": localService["canReset"]!, "canRemoveHost": localService["canRemoveHost"]!],
+            "updates": ["canCheck": updates["canCheck"]!, "canUpdate": updates["canUpdate"]!, "automatic": automatic],
+            "canRemoveApp": removeSoftware != nil
+        ]
+        let actionData = try? JSONSerialization.data(withJSONObject: actionState, options: [.sortedKeys])
+        if actionData != lastActionState { revision += 1; lastActionState = actionData }
         snapshot["revision"] = revision
         return snapshot
     }
     private func publish(forPresentation: Bool = false) {
-        let previous = revision, snapshot = read()
-        guard forPresentation || revision != previous else { return }
+        let snapshot = read()
+        var display = snapshot
+        display.removeValue(forKey: "revision")
+        let data = try? JSONSerialization.data(withJSONObject: display, options: [.sortedKeys])
+        let changedDisplay = data != lastSnapshot
+        if changedDisplay { lastSnapshot = data }
+        guard forPresentation || changedDisplay else { return }
         bridge?.publish(snapshot); changed?()
     }
     func updateServices(_ records: [RegisteredService], preferredID: String?, statuses: [String: String], catalogError: String? = nil) {

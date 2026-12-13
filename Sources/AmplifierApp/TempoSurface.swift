@@ -55,7 +55,7 @@ import CoreText
         strip.content.addSubview(badge)
         handle.frame = NSRect(x: 58, y: 27, width: 44, height: 24)
         handle.isBordered = false; handle.target = self; handle.action = #selector(toggle)
-        handle.setAccessibilityLabel("Show Tempo controls")
+        handle.setAccessibilityLabel("Show Desktop Companion controls")
         addSubview(handle)
         updateStatus(connected: true, working: 0, unread: 0, detail: "Ready")
         setExpanded(false)
@@ -133,8 +133,8 @@ import CoreText
         handle.font = .systemFont(ofSize: 12, weight: .medium)
         handle.contentTintColor = !connected ? .systemOrange : (working > 0 ? .controlAccentColor : .secondaryLabelColor)
         let meaning = !connected ? detail : (error ? "Error needs review" : (count > 0 ? "\(count) chat\(count == 1 ? "" : "s")" : (working > 0 ? "Working" : "Idle")))
-        handle.toolTip = "\(meaning) · Show Tempo controls"
-        handle.setAccessibilityLabel("\(meaning). Show Tempo controls")
+        handle.toolTip = "\(meaning) · Show Desktop Companion controls"
+        handle.setAccessibilityLabel("\(meaning). Show Desktop Companion controls")
     }
 }
 
