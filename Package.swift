@@ -4,6 +4,7 @@ import PackageDescription
 let package = Package(
     name: "AmplifierMac", platforms: [.macOS("26.0")],
     products: [.executable(name: "Amplifier", targets: ["AmplifierApp"]),
+               .executable(name: "AmplifierService", targets: ["AmplifierService"]),
                .executable(name: "AmplifierHostSetup", targets: ["HostSetupApp"]),
                .executable(name: "AmplifierPackageInstaller", targets: ["PackageInstaller"])],
     dependencies: [
@@ -16,6 +17,7 @@ let package = Package(
         .target(name: "ClientCore"),
         .target(name: "WorkspaceKit", dependencies: ["ClientCore"]),
         .target(name: "HostProcess"),
+        .executableTarget(name: "AmplifierService"),
         .target(name: "PackageInstallerKit", dependencies: ["HostSetupKit", "ClientCore", "HostProcess"]),
         .executableTarget(name: "PackageInstaller", dependencies: ["PackageInstallerKit"]),
         .target(name: "HostSetupKit", dependencies: ["ClientCore", "HostProcess"]),

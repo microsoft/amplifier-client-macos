@@ -10,7 +10,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 SPEC = importlib.util.spec_from_file_location('desktop_staging', Path(__file__).with_name('stage-desktop-app.py'))
 OWNER = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(OWNER)
@@ -67,6 +67,8 @@ class DesktopStagingTests(unittest.TestCase):
             binaries = root / 'bin'; binaries.mkdir()
             (binaries / 'Amplifier').write_bytes(b'native executable')
             (binaries / 'Amplifier').chmod(0o755)
+            (binaries / 'AmplifierService').write_bytes(b'service helper')
+            (binaries / 'AmplifierService').chmod(0o755)
             resources = binaries / 'AmplifierMac_AmplifierApp.bundle'; resources.mkdir()
             (resources / 'artwork.png').write_bytes(b'artwork')
             framework = root / 'Sparkle.framework'; (framework / 'Versions/B').mkdir(parents=True)
@@ -80,6 +82,14 @@ class DesktopStagingTests(unittest.TestCase):
                 contents = destination / 'Contents'
                 self.assertEqual((contents / 'MacOS/Amplifier').read_bytes(), b'native executable')
                 self.assertEqual((contents / 'MacOS/Amplifier').stat().st_mode & 0o777, 0o755)
+                helper = contents / 'Helpers/Amplifier Service.app/Contents'
+                self.assertEqual((helper / 'MacOS/AmplifierService').read_bytes(), b'service helper')
+                self.assertEqual((helper / 'MacOS/AmplifierService').stat().st_mode & 0o777, 0o755)
+                self.assertTrue((helper / 'Resources/Amplifier.icns').is_file())
+                helper_info = plistlib.loads((helper / 'Info.plist').read_bytes())
+                self.assertEqual(helper_info['CFBundleIdentifier'], 'com.microsoft.amplifier.service')
+                self.assertEqual(helper_info['CFBundleDisplayName'], 'Amplifier')
+                self.assertTrue(helper_info['LSUIElement'])
                 self.assertEqual((contents / 'Resources/AmplifierMac_AmplifierApp.bundle/artwork.png').read_bytes(), b'artwork')
                 self.assertTrue((contents / 'Frameworks/Sparkle.framework/Versions/Current').is_symlink())
                 info = plistlib.loads((contents / 'Info.plist').read_bytes())
@@ -105,6 +115,7 @@ class DesktopStagingTests(unittest.TestCase):
             root = Path(temporary)
             binaries = root / 'bin'; binaries.mkdir()
             (binaries / 'Amplifier').write_bytes(b'native executable')
+            (binaries / 'AmplifierService').write_bytes(b'service helper')
             (binaries / 'AmplifierMac_AmplifierApp.bundle').mkdir()
             framework = root / 'Sparkle.framework'; framework.mkdir()
             for selected, actual, accepted in [
@@ -119,7 +130,10 @@ class DesktopStagingTests(unittest.TestCase):
                             metadata = OWNER.stage(destination, binaries=binaries, framework=framework,
                                 source='b' * 40, environment=self.environment, development_architecture=selected)
                             self.assertEqual(metadata['architectures'], [selected])
-                            inspect.assert_called_once_with(['lipo', '-archs', str(binaries / 'Amplifier')], text=True)
+                            self.assertEqual(inspect.call_args_list, [
+                                call(['lipo', '-archs', str(binaries / 'Amplifier')], text=True),
+                                call(['lipo', '-archs', str(binaries / 'AmplifierService')], text=True),
+                            ])
                         else:
                             with self.assertRaises(ValueError):
                                 OWNER.stage(destination, binaries=binaries, framework=framework,
@@ -205,6 +219,8 @@ class DevelopmentBuildTests(unittest.TestCase):
             app = pathlib.Path(sys.argv[sys.argv.index('--app') + 1])
             (app / 'Contents/MacOS').mkdir(parents=True)
             (app / 'Contents/MacOS/Amplifier').touch()
+            (app / 'Contents/Helpers/Amplifier Service.app/Contents/MacOS').mkdir(parents=True)
+            (app / 'Contents/Helpers/Amplifier Service.app/Contents/MacOS/AmplifierService').touch()
         '''
         (root / 'scripts/stage-desktop-app.py').write_text(textwrap.dedent(stage))
         (root / 'sign-app.sh').write_text('''#!/bin/bash
@@ -229,6 +245,7 @@ PY
         root, calls = self.build('--development')
         self.assertEqual([call for call in calls if call[0] == 'swift'], [
             ['swift', 'build', '-c', 'debug', '--arch', 'arm64', '--product', 'Amplifier'],
+            ['swift', 'build', '-c', 'debug', '--arch', 'arm64', '--product', 'AmplifierService'],
             ['swift', 'build', '-c', 'debug', '--arch', 'arm64', '--show-bin-path']])
         self.assertFalse(any(call[0] == 'swiftc' for call in calls))
         stage = next(call for call in calls if call[0] == 'stage')
