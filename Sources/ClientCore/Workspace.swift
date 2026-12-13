@@ -7,6 +7,7 @@ public enum WorkspaceSettingsSection: String, CaseIterable {
     case ai = "ai-connections"
     case computers
     case appearance
+    case companion
     case updates
     case privacy
 
@@ -17,6 +18,7 @@ public enum WorkspaceSettingsSection: String, CaseIterable {
         case "ai": self = .ai
         case "computers": self = .computers
         case "appearance": self = .appearance
+        case "companion": self = .companion
         case "updates": self = .updates
         case "privacy": self = .privacy
         default: return nil
@@ -33,6 +35,7 @@ public enum WorkspaceSettingsSection: String, CaseIterable {
         case .ai: "AI & tools"
         case .computers: "Computers & connections"
         case .appearance: "Appearance & notifications"
+        case .companion: "Desktop Companion"
         case .updates: "Updates & repair"
         case .privacy: "Privacy & data"
         }

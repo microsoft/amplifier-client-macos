@@ -118,7 +118,11 @@ enum Keychain {
     private let bubbles = TempoBubbles()
     private let noticeVisibility = TempoNoticeVisibility()
     private var noticeOptions: TempoNoticeMenu?
+    private var companionViewMenuItem: NSMenuItem?
     private var bubblesOpen = false
+    private var companionToggleTitle: String {
+        defaults.bool(forKey: "hideTempo") ? "Show Desktop Companion" : "Hide Desktop Companion"
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -279,6 +283,7 @@ enum Keychain {
         app.addItem(withTitle: "Quit Amplifier", action: #selector(quitAmplifier), keyEquivalent: "q").target = self
         let file = section("File")
         file.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "n").target = self
+        file.addItem(withTitle: "New Quick Message…", action: #selector(newQuickMessage), keyEquivalent: "").target = self
         file.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
         file.addItem(withTitle: "Switch Computer…", action: #selector(switchWorkspaceComputer), keyEquivalent: "").target = self
         file.addItem(.separator())
@@ -298,7 +303,12 @@ enum Keychain {
         view.addItem(withTitle: "Forward", action: NSSelectorFromString("goForward"), keyEquivalent: "]")
         let saved = view.addItem(withTitle: "Saved messages", action: nil, keyEquivalent: "")
         saved.submenu = savedMessagesMenu
-        view.addItem(withTitle: "Show or Hide Tempo", action: #selector(toggleTempo), keyEquivalent: "").target = self
+        view.addItem(.separator())
+        let companionToggle = view.addItem(withTitle: companionToggleTitle, action: #selector(toggleTempo), keyEquivalent: "d")
+        companionToggle.keyEquivalentModifierMask = [.option, .command]
+        companionToggle.target = self
+        companionViewMenuItem = companionToggle
+        view.addItem(withTitle: "Customize Companion…", action: #selector(showCompanionSettings), keyEquivalent: "").target = self
         let window = section("Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
@@ -783,15 +793,17 @@ enum Keychain {
         let unavailable = orderedConnections.filter { !$0.connected && !$0.registration.paused }.count
         let bubbleCount = activityRows().count
         let workspaceOnly = registry.services.filter { $0.workspaceOnly == true && !$0.paused }.count
-        let detail = connected ? "\(bubbleCount) chat\(bubbleCount == 1 ? "" : "s") · \(work) working" + (unavailable > 0 ? " · \(unavailable) unavailable" : "") : (workspaceOnly > 0 ? "\(workspaceOnly) computers · Tempo not enabled" : "No services connected")
+        let detail = connected ? "\(bubbleCount) chat\(bubbleCount == 1 ? "" : "s") · \(work) working" + (unavailable > 0 ? " · \(unavailable) unavailable" : "") : (workspaceOnly > 0 ? "\(workspaceOnly) computers · Desktop Companion not enabled" : "No services connected")
         sprite.update(connected: connected, connecting: connecting, working: work, items: attention, scope: "services")
         menu.addItem(withTitle: localStatus, action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(withTitle: "Open Amplifier", action: #selector(openHost), keyEquivalent: "o").target = self
         let hasDraft = composer?.unsentInput?.text.isEmpty == false || journal.composerDraft != nil
         if panel.isVisible || hasDraft {
-            let compose = menu.addItem(withTitle: hasDraft ? "Continue draft…" : "New message…", action: #selector(newMessage), keyEquivalent: "")
+            let compose = menu.addItem(withTitle: hasDraft ? "Continue draft…" : "New Quick Message…", action: #selector(newMessage), keyEquivalent: "")
             compose.target = self; compose.isEnabled = connected || composer != nil || hasDraft
         }
+        menu.addItem(withTitle: companionToggleTitle, action: #selector(toggleTempo), keyEquivalent: "").target = self
+        companionViewMenuItem?.title = companionToggleTitle
         for command in localServiceActions {
             let row = menu.addItem(withTitle: command.capitalized + " Amplifier", action: #selector(changeLocalService(_:)), keyEquivalent: "")
             row.representedObject = command; row.target = self
@@ -836,7 +848,7 @@ enum Keychain {
         }
         let settings = menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil); settings.target = self
-        let hide = menu.addItem(withTitle: "Hide Tempo", action: #selector(toggleTempo), keyEquivalent: "")
+        let hide = menu.addItem(withTitle: "Hide Desktop Companion", action: #selector(toggleTempo), keyEquivalent: "")
         hide.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil); hide.target = self
         return menu
     }
@@ -939,6 +951,12 @@ enum Keychain {
         return text
     }
     @objc private func newMessage() { showComposer() }
+    @objc private func newQuickMessage() {
+        if defaults.bool(forKey: "hideTempo") {
+            defaults.set(false, forKey: "hideTempo"); applyAppearance(); rebuildMenu()
+        }
+        showComposer()
+    }
     @objc private func positionBubbles() {
         guard !positioning, let panel, let screen = panel.screen ?? NSScreen.main else { return }
         positioning = true
@@ -1550,6 +1568,7 @@ enum Keychain {
         defaults.set(shape, forKey: "shape")
         sprite.load(shape, palette: defaults.string(forKey: "palette") ?? "blue", finish: defaults.string(forKey: "finish") ?? "clear")
         let visible = !defaults.bool(forKey: "hideTempo")
+        companionViewMenuItem?.title = companionToggleTitle
         if visible { panel.orderFrontRegardless() } else {
             panel.orderOut(nil); composer?.window?.orderOut(nil); surface.setComposing(false)
         }
@@ -1573,6 +1592,7 @@ enum Keychain {
             catalogError: registryReady ? nil : "Saved services could not be read. Existing credentials and replies are kept. Keep your settings for recovery before trying again.") }
     }
     @objc private func showServiceSettings() { openSettings(section: .computers) }
+    @objc private func showCompanionSettings() { openSettings(section: .companion) }
     @objc private func showUpdateSettings() {
         if updater.awaitingRelaunch { performMaintenance(check: true); return }
         openSettings(section: .updates)

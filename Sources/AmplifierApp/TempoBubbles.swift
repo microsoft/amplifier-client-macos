@@ -95,7 +95,7 @@ import ClientCore
             let remove = FirstClickButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss")!, target: self, action: #selector(dismissRow(_:)))
             remove.frame = NSRect(x: 290, y: 28, width: 24, height: 24); remove.isBordered = false
             remove.contentTintColor = .secondaryLabelColor; remove.tag = index
-            remove.toolTip = row.status == .working ? "Hide on all devices until activity changes" : "Hide on all devices; keep unread"; remove.setAccessibilityLabel("Dismiss " + row.title + " from Tempo")
+            remove.toolTip = row.status == .working ? "Hide on all devices until activity changes" : "Hide on all devices; keep unread"; remove.setAccessibilityLabel("Dismiss " + row.title + " from Desktop Companion")
             material.content.addSubview(remove)
         }
         material.onClick = { [weak button] in button?.performClick(nil) }

@@ -32,7 +32,7 @@ import Foundation
         stop()
         guard !registration.paused else { return }
         guard registration.workspaceOnly != true else {
-            status = "Workspace · Tempo not enabled"; onChange?(); return
+            status = "Workspace · Desktop Companion not enabled"; onChange?(); return
         }
         connecting = true; status = "Connecting…"; onChange?()
         let ticket = generation, address = registration.address

@@ -33,12 +33,12 @@ final class WorkspaceTests: XCTestCase {
             }
         }
         XCTAssertEqual(WorkspaceSettingsSection.allCases.map(\.rawValue),
-                       ["chat-input", "ai-connections", "computers", "appearance", "updates", "privacy"])
+                       ["chat-input", "ai-connections", "computers", "appearance", "companion", "updates", "privacy"])
         var paused = try service(); paused.paused = true
         XCTAssertThrowsError(try WorkspaceDestination(service: paused))
     }
     func testPresentationGroupsDoNotRenameExistingSettingsPages() {
-        XCTAssertEqual(["general", "ai", "computers", "appearance", "updates", "privacy"]
+        XCTAssertEqual(["general", "ai", "computers", "appearance", "companion", "updates", "privacy"]
             .compactMap(WorkspaceSettingsSection.init(presentationGroup:)), WorkspaceSettingsSection.allCases)
         for invalid in ["chat-input", "ai-connections", "reset", "General", "", "service.stop"] {
             XCTAssertNil(WorkspaceSettingsSection(presentationGroup: invalid))

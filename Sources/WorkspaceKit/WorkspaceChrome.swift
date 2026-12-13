@@ -10,6 +10,8 @@ import ClientCore
     static func script(origin: URL) -> WKUserScript {
         let encoded = String(data: try! JSONSerialization.data(withJSONObject: origin.absoluteString,
                                                               options: .fragmentsAllowed), encoding: .utf8)!
+        let allowedSettings = String(data: try! JSONSerialization.data(
+            withJSONObject: [""] + WorkspaceSettingsSection.allCases.map(\.rawValue)), encoding: .utf8)!
         return WKUserScript(source: """
         (() => {
           const origin = new URL(\(encoded)).origin;
@@ -63,7 +65,7 @@ import ClientCore
               const id = url.searchParams.get('chat');
               const setting = url.searchParams.get('settings');
               const chat = keys === 'chat' && id && id.length <= 200 && !/[\\x00-\\x1f\\x7f]/.test(id);
-              const settings = keys === 'settings' && ['', 'chat-input', 'ai-connections', 'computers', 'appearance', 'updates', 'privacy'].includes(setting);
+              const settings = keys === 'settings' && \(allowedSettings).includes(setting);
               if (location.origin !== origin || url.origin !== origin || url.pathname !== '/' ||
                   url.username || url.password || url.hash || (!chat && !settings)) return Promise.resolve(false);
               latest = revision; discard();
