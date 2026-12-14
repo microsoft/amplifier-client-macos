@@ -1,3 +1,19 @@
+# Amplifier for Mac 0.1.29
+
+macOS Notification Center alerts now group into a single Amplifier stack with
+bold chat titles so multiple conversations stay clean and scannable without
+flooding Notification Center.
+
+Hardened native window header integration so traffic-light clearance and header
+controls stay reliable across document reloads, Appearance updates, and multiple
+windows.
+
+Moved diagnostic and service controls into a Troubleshooting submenu to keep
+the main menus focused on everyday work.
+
+This release includes the shared Settings assets from Amplifier 0.143.17.
+Your existing settings and connections stay in place.
+
 # Amplifier for Mac 0.1.28
 
 Checking for updates from the app menu or inside Settings now probes desktop
