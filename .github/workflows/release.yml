@@ -326,21 +326,21 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
           SOURCE_REVISION: ${{ needs.source.outputs.revision }}
         run: python3 scripts/publish-public.py release-assets RELEASE_NOTES.md
-      - name: Publish signed full-Mac channel feeds
+      - name: Note automatic Mac channel feed sync
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_CHANNELS_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           if [[ ! -f release-assets/appcast-full-darwin-aarch64.xml && ! -f release-assets/appcast-full-darwin-x86_64.xml ]]; then
             echo 'This release has no full-Mac feeds to promote.' >> "$GITHUB_STEP_SUMMARY"
-          elif [[ -z "$GH_TOKEN" ]]; then
-            echo '::warning::RELEASE_CHANNELS_TOKEN is not configured. Full Mac apps will not discover this release until its signed channel feeds are published.'
+          else
             {
-              echo '### Mac update feeds still need publication'
-              echo 'Configure RELEASE_CHANNELS_TOKEN in public-release with Contents: write on microsoft/amplifier-unified, or run from this checkout with a gh credential that can push release-channels:'
+              echo '### Mac update feed publication'
+              echo '`microsoft/amplifier-unified` runs `Sync Mac channel feeds` every 15 minutes to verify and publish signed full-Mac feeds to `experimental`, `preview`, and `recommended` without any cross-repo token.'
+              echo ''
+              echo 'To sync immediately without waiting for the schedule:'
+              printf '`gh workflow run sync-mac-channel-feeds.yml --repo microsoft/amplifier-unified -f tag=%s`\n' "$RELEASE_TAG"
+              echo ''
+              echo 'Offline/local fallback:'
               printf '`python3 scripts/publish-channel-feeds.py --tag %s`\n' "$RELEASE_TAG"
             } >> "$GITHUB_STEP_SUMMARY"
-          else
-            python3 scripts/publish-channel-feeds.py --tag "$RELEASE_TAG"
-            echo "Signed Mac feeds for $RELEASE_TAG published to experimental, preview and recommended." >> "$GITHUB_STEP_SUMMARY"
           fi
