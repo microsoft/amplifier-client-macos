@@ -213,31 +213,34 @@ class LocalPublicationTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_post_release_step_uses_dedicated_optional_token_and_visible_recovery(self):
+    def test_post_release_step_references_automatic_sync_without_pat_warning(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text()
         self.assertLess(workflow.index('run: python3 scripts/publish-public.py'),
-                        workflow.index('- name: Publish signed full-Mac channel feeds'))
-        self.assertIn('GH_TOKEN: ${{ secrets.RELEASE_CHANNELS_TOKEN }}', workflow)
-        self.assertIn('elif [[ -z "$GH_TOKEN" ]]', workflow)
-        self.assertIn('::warning::RELEASE_CHANNELS_TOKEN', workflow)
+                        workflow.index('- name: Note automatic Mac channel feed sync'))
+        self.assertNotIn('RELEASE_CHANNELS_TOKEN', workflow)
+        self.assertNotIn('::warning::', workflow)
+        self.assertIn('Sync Mac channel feeds', workflow)
+        self.assertIn('gh workflow run sync-mac-channel-feeds.yml --repo microsoft/amplifier-unified -f tag=%s', workflow)
         self.assertIn('`python3 scripts/publish-channel-feeds.py --tag %s`', workflow)
         self.assertIn('>> "$GITHUB_STEP_SUMMARY"', workflow)
-        self.assertIn('python3 scripts/publish-channel-feeds.py --tag "$RELEASE_TAG"', workflow)
 
-    def test_missing_token_succeeds_with_warning_and_exact_maintainer_command(self):
+    def test_post_release_summary_records_automatic_sync_and_manual_trigger(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text()
-        step = workflow.split('- name: Publish signed full-Mac channel feeds', 1)[1]
+        step = workflow.split('- name: Note automatic Mac channel feed sync', 1)[1]
         script = textwrap.dedent(step.split('run: |\n', 1)[1])
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'release-assets').mkdir()
             (root / 'release-assets' / publisher.FEEDS[0]).write_bytes(b'artifact-presence-only')
             summary = root / 'summary'
-            env = dict(os.environ, GH_TOKEN='', RELEASE_TAG=TAG, GITHUB_STEP_SUMMARY=str(summary))
+            env = dict(os.environ, RELEASE_TAG=TAG, GITHUB_STEP_SUMMARY=str(summary))
             result = subprocess.run(['bash', '-e', '-c', script], cwd=root, env=env, text=True,
                                     capture_output=True, check=True)
-            self.assertIn('::warning::RELEASE_CHANNELS_TOKEN', result.stdout)
-            self.assertIn(f'`python3 scripts/publish-channel-feeds.py --tag {TAG}`', summary.read_text())
+            self.assertEqual(result.stdout, '')
+            body = summary.read_text()
+            self.assertIn('Sync Mac channel feeds', body)
+            self.assertIn(f'`gh workflow run sync-mac-channel-feeds.yml --repo microsoft/amplifier-unified -f tag={TAG}`', body)
+            self.assertIn(f'`python3 scripts/publish-channel-feeds.py --tag {TAG}`', body)
 
 
 if __name__ == '__main__':

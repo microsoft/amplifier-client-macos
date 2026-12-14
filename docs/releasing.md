@@ -290,25 +290,29 @@ Uploading XML to the native GitHub Release alone does **not** update those URLs.
 Under MR4/MR6, the release publisher must copy the original signed XML bytes;
 editing or regenerating them invalidates the Sparkle feed signature.
 
-Configure optional secret `RELEASE_CHANNELS_TOKEN` in the `public-release`
-environment: a dedicated credential with **Contents: write** on
-`microsoft/amplifier-unified` and permission to push its `release-channels` branch.
-The normal native `GITHUB_TOKEN` cannot write another repository. Do not grant
-signing secrets or change main's protection. Immediately after publishing the
-qualified native release, the workflow uses `scripts/publish-channel-feeds.py`
-to fetch both published full feeds, compare each SHA-256 with GitHub Release
-asset metadata, and check their version/build, architecture-specific archive URL,
-signature-block format and signed-content byte length. It then shallow-clones
-`release-channels`, copies both feeds byte-for-byte to all three channels, commits
-`Publish signed Mac X.Y.Z update feeds`, and pushes without force. Unchanged feeds
-are a successful no-op; backward or changed same-build feeds are refused.
-Sparkle's signing owner and installed verifier retain cryptographic verification;
-these structural/digest checks do not replace signing or native qualification.
+`microsoft/amplifier-unified` publishes those feeds automatically via its
+`Sync Mac channel feeds` workflow (`.github/workflows/sync-mac-channel-feeds.yml`),
+which runs every 15 minutes using its built-in `GITHUB_TOKEN` (no cross-repo PAT
+or secret rotation required). It discovers the latest published stable full-Mac
+release on `microsoft/amplifier-client-macos`, fetches both full feeds, compares
+each SHA-256 with GitHub Release asset metadata, and checks their version/build,
+architecture-specific archive URL, signature-block format and signed-content byte
+length. It then uploads the exact bytes as base64 Git blobs to `release-channels`,
+commits `Publish signed Mac X.Y.Z update feeds` without force, and defers cleanly
+if `Deliver application release` is currently active. Unchanged feeds are a
+successful no-op; backward or changed same-build feeds are refused. Sparkle's
+signing owner and installed verifier retain cryptographic verification; these
+structural/digest checks do not replace signing or native qualification.
 
-If the secret is missing, native release publication still succeeds, but the
-workflow emits a warning and an exact recovery command in its job summary. With
-`gh` authenticated to a credential that can push the target branch (or `GH_TOKEN`
-set securely), run from the release checkout:
+To publish immediately instead of waiting for the 15-minute schedule:
+
+```sh
+gh workflow run sync-mac-channel-feeds.yml --repo microsoft/amplifier-unified -f tag=vX.Y.Z
+```
+
+For offline/local recovery (or from a local checkout with `gh` authenticated to a
+credential that can push `release-channels`), `scripts/publish-channel-feeds.py`
+remains available:
 
 ```sh
 python3 scripts/publish-channel-feeds.py --tag vX.Y.Z
