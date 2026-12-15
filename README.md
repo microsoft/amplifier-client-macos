@@ -6,17 +6,16 @@ computer keeps its own sign-in. Open another window or use your default browser.
 
 ## Get started
 
-[Download Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.5/Amplifier-Installer.pkg).
-This complete, Developer ID signed and Apple notarized package includes native
-app `0.1.21` and its matching Installer helper. It installs **Amplifier.app** in
-**Applications** and sets up, updates or repairs Amplifier on this Mac. An internet
-connection is required; existing chats and settings stay in place.
+**[Download Amplifier for Mac](https://microsoft.github.io/amplifier/)** from the
+Amplifier website (choose Apple silicon or Intel; Intel remains a preview). The
+signed, Apple-notarized `.dmg` includes the Mac app, local Amplifier service,
+and built-in tools—no Python, Git, or developer tools required. Existing chats
+and settings stay in place.
 
-1. Open the package, review its installation plan and follow the macOS approval
-   prompts.
-2. When setup finishes, choose **Open Amplifier** and sign in to the workspace.
-   Open it again from **Applications** or keep it in your Dock. If setup preserves
-   a stopped installation, **Open Amplifier** starts it; **Done** leaves it stopped.
+1. Open the downloaded `.dmg` and drag **Amplifier** into **Applications**.
+2. Open **Amplifier** from **Applications** and approve the normal macOS
+   security and local-certificate prompts when shown.
+3. Connect an AI account and start a conversation.
 
 To connect another computer, choose **File → Manage Computers…** or
 **Settings → Computers**, then **Add…**. Enter its HTTPS address, choose
@@ -28,8 +27,7 @@ Tempo and its notification connection are optional. **Enable Tempo…** uses
 separate browser approval; workspace sign-in does not require it. See
 [connection and privacy](docs/connection-and-privacy.md) for connection controls.
 
-The current app requires macOS 26 or 27. The package contains Apple silicon and
-Intel builds; Intel remains a preview. See [release readiness](docs/release-readiness.md)
+Requires macOS 26 or later. See [release readiness](docs/release-readiness.md)
 for the qualification scope. Development workflow artifacts are for testing, not
 public installers.
 
@@ -60,23 +58,17 @@ explain what stays on your Mac and how to revoke host access.
 
 ## Updates and repair
 
-Use the complete installer above to update the native app and its Installer helper
-together. For local repair, choose **File → Repair This Mac…** or select the local
-computer in **Settings → Computers → Repair Amplifier…**. Review the plan before
-continuing. Repair preserves chats, settings and a stopped service; opening
-Amplifier afterward is a separate choice.
+Open **Settings → Updates & repair** (or choose **Check for Updates…** from the
+app menu) to check for and install updates for both the Mac app and its local
+service. Updates keep your chats and settings.
 
-**Check for Updates…** in the menu bar menu uses the signed native update feed;
-automatic checks are optional. When a complete-package offer shows **Learn More…**,
-choose it to open the installer download in your browser, then open the downloaded
-package in Apple Installer. The
-[assessment](docs/contract-assessment.md#paired-installer-update-discovery-candidate)
-records source, feed publication and installed-offer evidence separately.
-The direct installer above is always available.
-
-The local Amplifier service keeps its own update channel and automatic-update
-choices. See the [interaction guide](docs/ux-contract.md#connection-approval-and-updates)
-for setup, repair and update behavior.
+If Amplifier won't open or needs repair, download the current installer from
+[microsoft.github.io/amplifier](https://microsoft.github.io/amplifier/) and
+replace **Amplifier** in **Applications**, or see
+[Repair Amplifier](https://github.com/microsoft/amplifier-unified/blob/main/docs/RESET.md).
+You can also choose **File → Repair This Mac…** when the app is running.
+See the [interaction guide](docs/ux-contract.md#connection-approval-and-updates)
+for detailed setup, repair and update behavior.
 
 ## Direction
 
