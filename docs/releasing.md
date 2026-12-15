@@ -1,11 +1,17 @@
 # Releasing Amplifier for Mac
 
 Public native source and signed native release assets live in
-`microsoft/amplifier-client-macos`. The current complete download is
-[Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.5/Amplifier-Installer.pkg),
-published with Unified. It delivers `Amplifier.app` (bundle ID
-`com.microsoft.amplifier.macos`) and its matching installed Installer helper
-together, with Unified's online setup entry.
+`microsoft/amplifier-client-macos`. End-user downloads are served through
+[microsoft.github.io/amplifier](https://microsoft.github.io/amplifier/), which
+reads the canonical manifest at
+`microsoft/amplifier-unified/docs/downloads.json`. Do not hardcode versioned
+download links into this repository's README or docs.
+
+After promoting a new signed Mac `.dmg` release (`Amplifier-macOS-full-darwin-aarch64.dmg`
+and `Amplifier-macOS-full-darwin-x86_64.dmg`), follow
+[Update consumer download links](https://github.com/microsoft/amplifier-unified/blob/main/docs/RELEASING.md#2-update-consumer-download-links-installer-releases-only)
+in `microsoft/amplifier-unified` to update `docs/downloads.json` and refresh
+`https://microsoft.github.io/amplifier/`.
 
 `Amplifier-macOS.dmg` and `Amplifier-macOS.zip` remain app-only release artifacts;
 they do not replace the complete package when the installed helper must change.
