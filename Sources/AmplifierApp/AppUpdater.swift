@@ -37,9 +37,13 @@ import WorkspaceKit
             let host = resources.appendingPathComponent("Host", isDirectory: true)
             let exists = FileManager.default.fileExists(atPath: host.path)
             let delivery = try? Data(contentsOf: host.appendingPathComponent("delivery.json"))
+            let bootstrap = resources.appendingPathComponent("Bootstrap", isDirectory: true)
+            let hasBootstrap = FileManager.default.fileExists(atPath: bootstrap.appendingPathComponent("bootstrap.json").path)
+                && FileManager.default.fileExists(atPath: bootstrap.appendingPathComponent("amplifier-unified-bootstrap.pyz").path)
             guard UpdateDistribution.permitsFeed(info: Bundle.main.infoDictionary ?? [:],
-                                                hasHostDirectory: exists, delivery: delivery) else {
-                failure = "This complete download does not have a matching update channel. Download the complete version for your Mac from the official downloads page."
+                                                hasHostDirectory: exists, delivery: delivery,
+                                                hasBootstrapDirectory: hasBootstrap) else {
+                failure = "This download does not have a matching update channel. Download Amplifier from the official downloads page."
                 return
             }
         }
@@ -48,10 +52,18 @@ import WorkspaceKit
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
               let publicKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
               Data(base64Encoded: publicKey)?.count == 32 else { return }
-        // This bundle URL is used only during Sparkle construction. Every full
-        // check first reads the managed installation's saved channel locally.
-        if Bundle.main.object(forInfoDictionaryKey: "AmplifierDistribution") as? String == "full" {
+        // This bundle URL is used only during Sparkle construction. Full and thin
+        // checks first read the managed installation's saved channel locally.
+        let distribution = Bundle.main.object(forInfoDictionaryKey: "AmplifierDistribution") as? String
+        if distribution == "full" {
             fullTarget = Bundle.main.object(forInfoDictionaryKey: "AmplifierHostTarget") as? String
+            configurationFeed = feed
+        } else if distribution == "thin" {
+            #if arch(arm64)
+            fullTarget = "darwin-aarch64"
+            #else
+            fullTarget = "darwin-x86_64"
+            #endif
             configurationFeed = feed
         }
         defer { configurationFeed = nil }

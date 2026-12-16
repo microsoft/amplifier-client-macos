@@ -68,8 +68,11 @@ def verify_feed(data, expected_digest, tag, name, repo=REPO):
         raise ValueError(f'{name}: release version/build does not match {tag}')
     target = TARGETS[FEEDS.index(name)]
     enclosure = item.findall('enclosure')
-    expected_url = f'https://github.com/{repo}/releases/download/{tag}/Amplifier-macOS-full-{target}.zip'
-    if len(enclosure) != 1 or enclosure[0].get('url') != expected_url:
+    expected_urls = {
+        f'https://github.com/{repo}/releases/download/{tag}/Amplifier-macOS-full-{target}.zip',
+        f'https://github.com/{repo}/releases/download/{tag}/Amplifier-macOS-thin.zip',
+    }
+    if len(enclosure) != 1 or enclosure[0].get('url') not in expected_urls:
         raise ValueError(f'{name}: archive must match this release and architecture')
     return int(build)
 

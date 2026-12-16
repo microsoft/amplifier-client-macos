@@ -3,7 +3,19 @@ import Foundation
 /// Sparkle remains the updater. A full download must never subscribe to the
 /// client-only archive channel and discard its bundled first-install payload.
 public enum UpdateDistribution {
-    public static func permitsFeed(info: [String: Any], hasHostDirectory: Bool, delivery: Data?) -> Bool {
+    public static func permitsFeed(info: [String: Any], hasHostDirectory: Bool, delivery: Data?,
+                                   hasBootstrapDirectory: Bool = false) -> Bool {
+        if info["AmplifierDistribution"] as? String == "thin" {
+            guard !hasHostDirectory, hasBootstrapDirectory,
+                  info["AmplifierHostTarget"] == nil,
+                  let feed = info["SUFeedURL"] as? String,
+                  let url = URLComponents(string: feed), url.scheme == "https", url.host != nil,
+                  url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+                  let leaf = url.url?.lastPathComponent,
+                  ["appcast-full-darwin-aarch64.xml", "appcast-full-darwin-x86_64.xml", "appcast-thin.xml"].contains(leaf)
+            else { return false }
+            return true
+        }
         if !hasHostDirectory {
             return info["AmplifierDistribution"] == nil && info["AmplifierHostTarget"] == nil
         }

@@ -103,6 +103,24 @@ public struct RepairWitness: Codable, Equatable, Sendable {
 
 public enum OnlineBootstrap {
     public static let installedInstaller = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Amplifier Installer.app")
+    /// Thin universal Amplifier.app bundles carry only bootstrap.json + amplifier-unified-bootstrap.pyz
+    /// inside Contents/Resources/Bootstrap/ instead of an embedded ~600 MB host archive.
+    public static var bundledResources: URL? {
+        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("Bootstrap", isDirectory: true) else { return nil }
+        let configURL = dir.appendingPathComponent("bootstrap.json")
+        let archiveURL = dir.appendingPathComponent("amplifier-unified-bootstrap.pyz")
+        guard let configData = try? Data(contentsOf: configURL),
+              let config = try? JSONDecoder().decode(BootstrapConfiguration.self, from: configData),
+              (try? config.selectedPython(target: target)) != nil,
+              let archiveData = try? Data(contentsOf: archiveURL),
+              MachineTrust.digest(archiveData) == config.bootstrapSHA256 else { return nil }
+        return dir
+    }
+    /// Run canonical online host setup or repair using bundled thin bootstrap resources.
+    public static func installThin(resources: URL, existing: RepairWitness? = nil) throws -> UserInstallReport {
+        let account = try PackageAccount.current()
+        return try install(resources: resources, channel: nil, account: account, existing: existing) { _ in .confirm }
+    }
     public static var repairUnavailable: PackageFailure {
         .refused("This Mac’s installation or existing secure connection could not be confirmed. Open the signed Amplifier package with Apple Installer to check it. Setup will not run again automatically.")
     }
