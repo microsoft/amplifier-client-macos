@@ -1,6 +1,7 @@
 #!/bin/bash
 # Sign nested executable code inside-out; never use --deep to sign.
 set -euo pipefail
+script_dir=$(cd "$(dirname "$0")" && pwd)
 tempo_app=$1
 tempo_kind=${2:-desktop}
 [[ "$tempo_kind" == desktop || "$tempo_kind" == host-setup ]] || { echo 'Choose desktop or host-setup.' >&2; exit 1; }
@@ -35,8 +36,14 @@ else
                   "$tempo_app/Contents/Helpers/Amplifier Service.app" \
                   "$tempo_app")
 fi
+tempo_entitlements="$script_dir/Entitlements/Amplifier.entitlements"
 for tempo_part in "${tempo_parts[@]}"; do
   [[ -e "$tempo_part" ]] || { echo "Missing required code: $tempo_part" >&2; exit 1; }
-  codesign --force "${tempo_options[@]}" --sign "$tempo_identity" "$tempo_part"
+  tempo_part_options=("${tempo_options[@]}")
+  if [[ "$tempo_kind" == desktop && "$tempo_identity" != - && "$tempo_part" == "$tempo_app" ]]; then
+    [[ -f "$tempo_entitlements" ]] || { echo "Missing required entitlements: $tempo_entitlements" >&2; exit 1; }
+    tempo_part_options+=(--entitlements "$tempo_entitlements")
+  fi
+  codesign --force "${tempo_part_options[@]}" --sign "$tempo_identity" "$tempo_part"
 done
 codesign --verify --deep --strict "$tempo_app"
