@@ -19,7 +19,10 @@ elif [[ "$tempo_kind" == host-setup ]]; then
   tempo_volume='Amplifier Host Setup'
 else
   ln -s /Applications "$tempo_stage/Applications"
-  if [[ -f "$tempo_app/Contents/Resources/Host/delivery.json" || -f "$tempo_app/Contents/Resources/Bootstrap/bootstrap.json" ]]; then
+  tempo_distribution=$(/usr/libexec/PlistBuddy -c 'Print :AmplifierDistribution' "$tempo_app/Contents/Info.plist" 2>/dev/null || true)
+  if [[ "$tempo_distribution" == thin ]]; then
+    cp Install-Thin.txt "$tempo_stage/Install.txt"
+  elif [[ -f "$tempo_app/Contents/Resources/Host/delivery.json" ]]; then
     cp Install-Complete.txt "$tempo_stage/Install.txt"
   else
     cp Install.txt "$tempo_stage/Install.txt"

@@ -124,6 +124,52 @@ final class MachineTrustTests: XCTestCase {
         _ = try MachineTrust.validate(request(origin: "https://127.0.0.1:8941"), now: date)
         _ = try MachineTrust.validate(request(origin: "https://[::1]:8941"), now: date)
     }
+    func testThinTrustValidatesBeforeInspectionAndSkipsAlreadyTrustedConnection() throws {
+        var events: [String] = []
+        try OnlineBootstrap.allowUserBrowserTrust(request(), validate: {
+            _ = try MachineTrust.validate($0, now: self.date); events.append("validate")
+        }, verify: { _ in events.append("verify"); return true }, approve: { _, _ in
+            XCTFail("An already trusted connection must not ask for approval"); return 1
+        })
+        XCTAssertEqual(events, ["validate", "verify"])
+        XCTAssertThrowsError(try OnlineBootstrap.allowUserBrowserTrust(request(hash: "bad"),
+            validate: { _ = try MachineTrust.validate($0, now: self.date) },
+            verify: { _ in XCTFail("Invalid certificate must fail before trust inspection"); return false },
+            approve: { _, _ in XCTFail("Invalid certificate must never be imported"); return 1 }))
+    }
+    func testThinTrustUsesPrivateStagingReverifiesAndRemovesTemporaryCertificate() throws {
+        let trust = try request()
+        var verifications = 0
+        var staged: URL?
+        try OnlineBootstrap.allowUserBrowserTrust(trust,
+            validate: { _ = try MachineTrust.validate($0, now: self.date) },
+            verify: { value in
+                XCTAssertEqual(value.caSHA256, trust.caSHA256)
+                verifications += 1; return verifications == 2
+            }, approve: { certificate, log in
+                staged = certificate.deletingLastPathComponent()
+                XCTAssertEqual(try Data(contentsOf: certificate), Data(trust.caPEM.utf8))
+                let permissions = try FileManager.default.attributesOfItem(atPath: staged!.path)[.posixPermissions] as? NSNumber
+                XCTAssertEqual(permissions?.intValue, 0o700)
+                XCTAssertEqual(log.deletingLastPathComponent(), staged)
+                return 0
+            })
+        XCTAssertEqual(verifications, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(staged).path))
+    }
+    func testThinTrustRefusesDeniedOrUnconfirmedApprovalAndCleansUp() throws {
+        for status: Int32 in [0, 1] {
+            var staged: URL?
+            XCTAssertThrowsError(try OnlineBootstrap.allowUserBrowserTrust(request(),
+                validate: { _ = try MachineTrust.validate($0, now: self.date) },
+                verify: { _ in false }, approve: { certificate, _ in
+                    staged = certificate.deletingLastPathComponent(); return status
+                })) { error in
+                    XCTAssertTrue(error.localizedDescription.contains("macOS certificate approval"))
+                }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(staged).path))
+        }
+    }
     private func rootWithNames(_ names: [String], oneSet: Bool = false) throws -> Data {
         func encoded(_ tag: UInt8, _ bytes: [UInt8]) -> [UInt8] {
             let length = bytes.count

@@ -61,6 +61,26 @@ final class UpdateDistributionTests: XCTestCase {
             }
         }
     }
+    func testThinDefaultUsesRecommendedFeedWithoutInventingLocalInstallation() throws {
+        for target in ["darwin-aarch64", "darwin-x86_64"] {
+            let value = try SavedUpdateChannel.defaultChannel(target: target)
+            XCTAssertNil(value.installation)
+            XCTAssertEqual(value.channel, "recommended")
+            XCTAssertEqual(value.target, target)
+            XCTAssertEqual(value.feed.absoluteString,
+                "https://raw.githubusercontent.com/microsoft/amplifier-unified/release-channels/macos/recommended/appcast-full-\(target).xml")
+            var gate = DesktopUpdateAdmission()
+            let id = try XCTUnwrap(gate.begin(.manual, waitingForSession: false))
+            XCTAssertTrue(gate.receive(id, channel: value))
+            XCTAssertEqual(gate.continuation(sessionInProgress: false), .manual)
+            XCTAssertEqual(gate.admit(.manual), value)
+        }
+    }
+    func testThinDefaultRejectsUnsupportedOrMalformedTargets() {
+        for target in ["", "darwin-arm64", "windows-x86_64", "../darwin-aarch64", "darwin-aarch64?other=1"] {
+            XCTAssertThrowsError(try SavedUpdateChannel.defaultChannel(target: target))
+        }
+    }
     func testInvalidOrUnavailableSavedChannelHasNoGlobalFallback() throws {
         for channel in ["", "latest", "Preview", " preview", "../recommended", "preview?other=1"] {
             XCTAssertThrowsError(try SavedUpdateChannel(data: observed(channel), installation: installation(), target: "darwin-aarch64"))

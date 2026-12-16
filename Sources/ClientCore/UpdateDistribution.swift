@@ -36,7 +36,7 @@ public enum UpdateDistribution {
 /// channel feed needs no catalog or recipe lookup before Sparkle admission.
 /// Sparkle owns feed/archive verification, candidate choice and cached updates.
 public struct SavedUpdateChannel: Equatable, Sendable {
-    public let installation: ManagedLocalInstallation
+    public let installation: ManagedLocalInstallation?
     public let channel: String
     public let target: String
     public let feed: URL
@@ -47,11 +47,19 @@ public struct SavedUpdateChannel: Equatable, Sendable {
     }
     public init(data: Data, installation: ManagedLocalInstallation, target: String) throws {
         let result = try JSONDecoder().decode(Observation.self, from: data)
-        guard result.ok, result.status == "observed",
-              ["recommended", "preview", "experimental"].contains(result.channel),
+        guard result.ok, result.status == "observed" else { throw CompanionError.invalidEndpoint }
+        try self.init(installation: installation, channel: result.channel, target: target)
+    }
+    /// A thin app can update before local setup, or when used only with another
+    /// computer. Never invent an installation or mask a failed saved-channel read.
+    public static func defaultChannel(target: String) throws -> SavedUpdateChannel {
+        try Self(installation: nil, channel: "recommended", target: target)
+    }
+    private init(installation: ManagedLocalInstallation?, channel: String, target: String) throws {
+        guard ["recommended", "preview", "experimental"].contains(channel),
               ["darwin-aarch64", "darwin-x86_64"].contains(target)
         else { throw CompanionError.invalidEndpoint }
-        self.installation = installation; channel = result.channel; self.target = target
+        self.installation = installation; self.channel = channel; self.target = target
         feed = URL(string: "https://raw.githubusercontent.com/microsoft/amplifier-unified/release-channels/macos/\(channel)/appcast-full-\(target).xml")!
     }
 }

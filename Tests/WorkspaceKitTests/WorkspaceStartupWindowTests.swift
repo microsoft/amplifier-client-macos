@@ -48,5 +48,20 @@ import XCTest
             XCTAssertFalse(window.isVisible, "Updating progress must not reopen a closed window")
         }
     }
+    func testThinSetupShowsDownloadAndTrustStatusWithoutReopeningClosedProgress() throws {
+        _ = NSApplication.shared
+        let status = "Setting up Amplifier… Downloading the latest version."
+        let progress = WorkspaceStartupWindow(status: status); defer { progress.close() }
+        let window = try XCTUnwrap(progress.window)
+        let content = try XCTUnwrap(window.contentView?.subviews.first as? NSStackView)
+        let label = try XCTUnwrap(content.views.compactMap { $0 as? NSTextField }.first)
+        XCTAssertEqual(label.stringValue, status)
+        XCTAssertEqual(label.maximumNumberOfLines, 0)
+        progress.close()
+        let trust = "Enabling secure local connection… macOS may ask for Touch ID or your password."
+        progress.setStatus(trust)
+        XCTAssertEqual(label.stringValue, trust)
+        XCTAssertFalse(window.isVisible)
+    }
 }
 #endif
