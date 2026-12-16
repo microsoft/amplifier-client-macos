@@ -19,7 +19,7 @@ elif [[ "$tempo_kind" == host-setup ]]; then
   tempo_volume='Amplifier Host Setup'
 else
   ln -s /Applications "$tempo_stage/Applications"
-  if [[ -f "$tempo_app/Contents/Resources/Host/delivery.json" ]]; then
+  if [[ -f "$tempo_app/Contents/Resources/Host/delivery.json" || -f "$tempo_app/Contents/Resources/Bootstrap/bootstrap.json" ]]; then
     cp Install-Complete.txt "$tempo_stage/Install.txt"
   else
     cp Install.txt "$tempo_stage/Install.txt"

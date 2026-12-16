@@ -2,7 +2,13 @@ name: macOS checks
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   workflow_dispatch:
     inputs:
       machine_trust_roundtrip:
@@ -21,6 +27,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build/artifacts
+          key: sparkle-artifacts-${{ hashFiles('Package.resolved') }}
       - name: Check release tooling
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Select the macOS 26 SDK

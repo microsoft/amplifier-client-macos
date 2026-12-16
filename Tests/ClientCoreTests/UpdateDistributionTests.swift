@@ -14,6 +14,20 @@ final class UpdateDistributionTests: XCTestCase {
         XCTAssertTrue(UpdateDistribution.permitsFeed(info: ["SUFeedURL": "https://example.invalid/qualification.xml"], hasHostDirectory: false, delivery: nil))
         XCTAssertFalse(UpdateDistribution.permitsFeed(info: ["AmplifierDistribution": "full"], hasHostDirectory: false, delivery: nil))
     }
+    func testThinPackageConfigurationRequiresBootstrapAndValidFeed() throws {
+        var info: [String: Any] = ["AmplifierDistribution": "thin",
+            "SUFeedURL": "https://example.invalid/releases/v1/appcast-full-darwin-aarch64.xml"]
+        XCTAssertTrue(UpdateDistribution.permitsFeed(info: info, hasHostDirectory: false, delivery: nil, hasBootstrapDirectory: true))
+        XCTAssertFalse(UpdateDistribution.permitsFeed(info: info, hasHostDirectory: false, delivery: nil, hasBootstrapDirectory: false))
+        XCTAssertFalse(UpdateDistribution.permitsFeed(info: info, hasHostDirectory: true, delivery: try delivery(), hasBootstrapDirectory: true))
+        info["SUFeedURL"] = "https://example.invalid/releases/v1/appcast-thin.xml"
+        XCTAssertTrue(UpdateDistribution.permitsFeed(info: info, hasHostDirectory: false, delivery: nil, hasBootstrapDirectory: true))
+        info["SUFeedURL"] = "https://example.invalid/releases/v1/appcast.xml"
+        XCTAssertFalse(UpdateDistribution.permitsFeed(info: info, hasHostDirectory: false, delivery: nil, hasBootstrapDirectory: true))
+        info["SUFeedURL"] = "https://example.invalid/releases/v1/appcast-full-darwin-x86_64.xml"
+        info["AmplifierHostTarget"] = "darwin-x86_64"
+        XCTAssertFalse(UpdateDistribution.permitsFeed(info: info, hasHostDirectory: false, delivery: nil, hasBootstrapDirectory: true))
+    }
     func testFullPackageConfigurationPreservesPayloadAndTarget() throws {
         var info: [String: Any] = ["AmplifierDistribution": "full", "AmplifierHostTarget": "darwin-aarch64",
             "SUFeedURL": "https://example.invalid/releases/v1/appcast-full-darwin-aarch64.xml"]

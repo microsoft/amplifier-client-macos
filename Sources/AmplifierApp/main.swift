@@ -256,6 +256,8 @@ enum Keychain {
                     else { self.settings?.showConnection() }
                 }
                 hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
+            } else if let bundled = OnlineBootstrap.bundledResources {
+                promptThinSetup(resources: bundled)
             } else { showLocalComputer() }
         } else if opensWorkspace { openHost() }
     }
@@ -1407,6 +1409,18 @@ enum Keychain {
                     hostSetup?.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
                     return
                 }
+                if let bundled = OnlineBootstrap.bundledResources {
+                    let witness = try await Task.detached { try OnlineBootstrap.repairWitness(for: local) }.value
+                    guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
+                        throw CompanionError.changedService
+                    }
+                    let progress = WorkspaceStartupWindow(); startupWindow = progress; progress.show()
+                    defer { startupWindow = nil; progress.close() }
+                    let report = try await Task.detached { try OnlineBootstrap.installThin(resources: bundled, existing: witness) }.value
+                    guard report.ok else { throw HostSetupError.incomplete(report.message) }
+                    refreshLocalService(force: true)
+                    return
+                }
                 try requireAvailableInstaller()
                 let entry = try await Task.detached { try OnlineBootstrap.repairEntry(for: local) }.value
                 guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
@@ -1420,6 +1434,45 @@ enum Keychain {
         guard NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.amplifier.online-installer")
             .allSatisfy({ $0.isTerminated }) else {
             throw PackageFailure.refused("Amplifier Installer is already open. Finish that operation before starting another.")
+        }
+    }
+    private func promptThinSetup(resources: URL) {
+        let root = HostSetupRunner.defaultInstallation
+        if HostSetupRunner.installationExists(at: root) {
+            showLocalComputer()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Welcome to Amplifier"
+        alert.informativeText = "Set up Amplifier on this Mac to download the latest local service, or connect to another computer. Your existing chats and settings stay in place."
+        alert.addButton(withTitle: "Set Up on This Mac")
+        alert.addButton(withTitle: "Connect to Another Computer…")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: runThinSetup(resources: resources)
+        case .alertSecondButtonReturn: showServiceSettings(); settings?.enterAddress()
+        default: break
+        }
+    }
+    private func runThinSetup(resources: URL) {
+        guard !workspaces.restarting, !maintenanceBusy, !localOperation, !quitting else {
+            startupWindow?.show(); return
+        }
+        localOperation = true
+        let progress = WorkspaceStartupWindow(); startupWindow = progress; progress.show()
+        Task {
+            defer { localOperation = false; startupWindow = nil; progress.close(); refreshLocalService(force: true) }
+            do {
+                let report = try await Task.detached { try OnlineBootstrap.installThin(resources: resources) }.value
+                guard report.ok else { throw HostSetupError.incomplete(report.message) }
+                if let installed = report.installation {
+                    showSettings()
+                    settings?.connectLocalHost(installed.origin)
+                }
+            } catch {
+                if progress.finish() { showLocalError(error) }
+            }
         }
     }
     @objc private func showLocalComputer() {
@@ -1436,9 +1489,13 @@ enum Keychain {
             alert.addButton(withTitle: "Set Up This Mac"); alert.addButton(withTitle: "Another Computer"); alert.addButton(withTitle: "Cancel")
             switch alert.runModal() {
             case .alertFirstButtonReturn:
-                let installer = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Amplifier Installer.app")
-                if FileManager.default.fileExists(atPath: installer.path) { NSWorkspace.shared.open(installer) }
-                else { NSWorkspace.shared.open(URL(string: "https://microsoft.github.io/amplifier/")!) }
+                if let bundled = OnlineBootstrap.bundledResources {
+                    runThinSetup(resources: bundled)
+                } else {
+                    let installer = URL(fileURLWithPath: "/Library/Application Support/Amplifier Installer/Amplifier Installer.app")
+                    if FileManager.default.fileExists(atPath: installer.path) { NSWorkspace.shared.open(installer) }
+                    else { NSWorkspace.shared.open(URL(string: "https://microsoft.github.io/amplifier/")!) }
+                }
             case .alertSecondButtonReturn: showServiceSettings(); settings?.enterAddress()
             default: break
             }

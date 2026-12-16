@@ -113,27 +113,39 @@ else
     echo 'Cold WebKit check failed; owned check files and original seed evidence retained.' >&2
     exit "$tempo_check_status"
 fi
-# Test keyboard routing without reading or changing the system clipboard.
-swiftc Sources/AmplifierApp/LoginItemController.swift Sources/AmplifierApp/LaunchIntent.swift Checks/Login/main.swift -o "$tempo_check_dir/login-check"
-"$tempo_check_dir/login-check"
-# Test the actual pending Sparkle continuation without starting an updater,
-# opening a workspace or touching a service. Reuse the selected framework.
+# Run independent native checks in parallel to keep local and CI build loops tight.
 tempo_sparkle_framework="$PWD/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64"
-swiftc -target "$tempo_check_arch-apple-macosx26.0" \
-  -I "$tempo_debug_bin/Modules" \
-  -Xcc "-fmodule-map-file=$tempo_debug_bin/HostProcess.build/module.modulemap" \
-  -Xcc -I -Xcc "$PWD/Sources/HostProcess/include" \
-  -F "$tempo_sparkle_framework" -framework Sparkle \
-  -Xlinker -rpath -Xlinker "$tempo_sparkle_framework" \
-  Sources/AmplifierApp/AppUpdater.swift Checks/AppUpdater/main.swift \
-  "${tempo_check_objects[@]}" -o "$tempo_check_dir/app-updater-check"
-"$tempo_check_dir/app-updater-check"
-swiftc Sources/AmplifierApp/EditingWindow.swift Checks/main.swift -o "$tempo_check_dir/editing-check"
-"$tempo_check_dir/editing-check"
-swiftc -D NATIVE_CHECK Sources/ClientCore/Workspace.swift Sources/ClientCore/Services.swift Sources/ClientCore/NoticePresentation.swift Sources/ClientCore/Models.swift Sources/ClientCore/AvatarAnimation.swift Sources/AmplifierApp/SpriteView.swift Sources/AmplifierApp/LoginItemController.swift Sources/AmplifierApp/AvatarAppearance.swift Sources/AmplifierApp/TempoInteraction.swift Sources/WorkspaceKit/WorkspaceSettings.swift Sources/AmplifierApp/SettingsWindow.swift Sources/AmplifierApp/TempoSurface.swift Sources/AmplifierApp/TempoBubbles.swift Sources/AmplifierApp/TempoComposer.swift Sources/AmplifierApp/EditingWindow.swift Checks/Surface/main.swift -o "$tempo_check_dir/surface-check"
-"$tempo_check_dir/surface-check"
-swiftc -D NATIVE_CHECK Sources/ClientCore/Models.swift Sources/ClientCore/AvatarAnimation.swift Sources/AmplifierApp/AvatarAppearance.swift Sources/AmplifierApp/SpriteView.swift Checks/Avatar/main.swift -o "$tempo_check_dir/avatar-check"
-"$tempo_check_dir/avatar-check"
+tempo_check_pids=()
+(
+    swiftc Sources/AmplifierApp/LoginItemController.swift Sources/AmplifierApp/LaunchIntent.swift Checks/Login/main.swift -o "$tempo_check_dir/login-check"
+    "$tempo_check_dir/login-check"
+) & tempo_check_pids+=($!)
+(
+    swiftc -target "$tempo_check_arch-apple-macosx26.0" \
+      -I "$tempo_debug_bin/Modules" \
+      -Xcc "-fmodule-map-file=$tempo_debug_bin/HostProcess.build/module.modulemap" \
+      -Xcc -I -Xcc "$PWD/Sources/HostProcess/include" \
+      -F "$tempo_sparkle_framework" -framework Sparkle \
+      -Xlinker -rpath -Xlinker "$tempo_sparkle_framework" \
+      Sources/AmplifierApp/AppUpdater.swift Checks/AppUpdater/main.swift \
+      "${tempo_check_objects[@]}" -o "$tempo_check_dir/app-updater-check"
+    "$tempo_check_dir/app-updater-check"
+) & tempo_check_pids+=($!)
+(
+    swiftc Sources/AmplifierApp/EditingWindow.swift Checks/main.swift -o "$tempo_check_dir/editing-check"
+    "$tempo_check_dir/editing-check"
+) & tempo_check_pids+=($!)
+(
+    swiftc -D NATIVE_CHECK Sources/ClientCore/Workspace.swift Sources/ClientCore/Services.swift Sources/ClientCore/NoticePresentation.swift Sources/ClientCore/Models.swift Sources/ClientCore/AvatarAnimation.swift Sources/AmplifierApp/SpriteView.swift Sources/AmplifierApp/LoginItemController.swift Sources/AmplifierApp/AvatarAppearance.swift Sources/AmplifierApp/TempoInteraction.swift Sources/WorkspaceKit/WorkspaceSettings.swift Sources/AmplifierApp/SettingsWindow.swift Sources/AmplifierApp/TempoSurface.swift Sources/AmplifierApp/TempoBubbles.swift Sources/AmplifierApp/TempoComposer.swift Sources/AmplifierApp/EditingWindow.swift Checks/Surface/main.swift -o "$tempo_check_dir/surface-check"
+    "$tempo_check_dir/surface-check"
+) & tempo_check_pids+=($!)
+(
+    swiftc -D NATIVE_CHECK Sources/ClientCore/Models.swift Sources/ClientCore/AvatarAnimation.swift Sources/AmplifierApp/AvatarAppearance.swift Sources/AmplifierApp/SpriteView.swift Checks/Avatar/main.swift -o "$tempo_check_dir/avatar-check"
+    "$tempo_check_dir/avatar-check"
+) & tempo_check_pids+=($!)
+for tempo_pid in "${tempo_check_pids[@]}"; do
+    wait "$tempo_pid"
+done
 swift build -c release --arch arm64 --arch x86_64
 companion_bin_dir=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
 companion_app="$PWD/dist/Amplifier.app"

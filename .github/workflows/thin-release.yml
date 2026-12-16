@@ -1,0 +1,114 @@
+name: Signed thin Mac shell
+
+on:
+  workflow_dispatch:
+    inputs:
+      unified_ref:
+        description: Exact microsoft/amplifier-unified commit SHA or branch for bootstrap.pyz (default main)
+        type: string
+        required: false
+        default: main
+      download_prefix:
+        description: Optional immutable GitHub release URL prefix for signed Sparkle feeds (e.g. https://github.com/microsoft/amplifier/releases/download/v1.0.0/)
+        type: string
+        required: false
+        default: ''
+      skip_tests:
+        description: Skip swift test (only for rapid packaging verification on an already-tested commit)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-thin-shell-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-thin:
+    if: github.repository == 'microsoft/amplifier-client-macos'
+    runs-on: macos-26
+    environment: signing
+    timeout-minutes: 25
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/amplifier-unified
+          ref: ${{ inputs.unified_ref }}
+          path: .ci/amplifier-unified
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build/artifacts
+          key: sparkle-artifacts-${{ hashFiles('Package.resolved') }}
+      - name: Check release tooling
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Select the macOS 26 SDK
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
+      - name: Reuse the selected published Settings assets
+        run: |
+          python3 scripts/prepare-settings-input.py --output "$RUNNER_TEMP/shared-settings"
+          echo "AMPLIFIER_SETTINGS_DIRECTORY=$RUNNER_TEMP/shared-settings" >> "$GITHUB_ENV"
+      - name: Prepare Developer ID signing and notary profile
+        env:
+          AMPLIFIER_CERTIFICATE_P12: ${{ secrets.AMPLIFIER_CERTIFICATE_P12 }}
+          AMPLIFIER_CERTIFICATE_PASSWORD: ${{ secrets.AMPLIFIER_CERTIFICATE_PASSWORD }}
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_NOTARY_KEY_P8: ${{ secrets.AMPLIFIER_NOTARY_KEY_P8 }}
+          AMPLIFIER_NOTARY_KEY_ID: ${{ secrets.AMPLIFIER_NOTARY_KEY_ID }}
+          AMPLIFIER_NOTARY_ISSUER_ID: ${{ secrets.AMPLIFIER_NOTARY_ISSUER_ID }}
+        run: python3 scripts/ci-signing.py
+      - name: Build universal Amplifier.app
+        env:
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
+          AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
+          SKIP_TESTS: ${{ inputs.skip_tests }}
+        run: |
+          if [[ "$SKIP_TESTS" == "true" ]]; then
+            swift build -c release --arch arm64 --arch x86_64
+            bin_dir=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
+            rm -rf dist/Amplifier.app
+            python3 scripts/stage-desktop-app.py --app "$PWD/dist/Amplifier.app" --binaries "$bin_dir" \
+              --framework .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework \
+              --metadata-directory "$PWD/dist"
+          else
+            bash build-app.sh --for-composition
+          fi
+      - name: Package, sign, and notarize universal thin Mac .zip and .dmg
+        env:
+          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
+          AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
+          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
+          DOWNLOAD_PREFIX: ${{ inputs.download_prefix }}
+        run: |
+          unified_sha=$(git -C .ci/amplifier-unified rev-parse HEAD)
+          args=(
+            --source-app "$PWD/dist/Amplifier.app"
+            --base-info "$PWD/dist/BUILD-INFO.json"
+            --output-dir "$PWD/dist/thin"
+            --unified-checkout "$PWD/.ci/amplifier-unified"
+            --unified-source "$unified_sha"
+            --notarize
+          )
+          if [[ -n "$DOWNLOAD_PREFIX" ]]; then
+            args+=(--download-prefix "$DOWNLOAD_PREFIX" --generate-appcasts)
+          fi
+          python3 scripts/package-thin-release.py "${args[@]}"
+      - name: Remove temporary signing credentials
+        if: always()
+        run: python3 scripts/ci-signing.py cleanup
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Amplifier-macOS-thin-signed
+          path: dist/thin
+          if-no-files-found: error
+          retention-days: 14
