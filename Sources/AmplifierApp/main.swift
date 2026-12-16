@@ -157,8 +157,11 @@ enum Keychain {
             self.allSettings.forEach { $0.refreshDesktopUpdates() }
         }
         updater.readChannel = { [weak self] target in
-            guard let self, !self.quitting, !self.explicitQuit,
-                  let local = try self.registry.managedWorkspace()?.managedLocal else { throw CompanionError.changedService }
+            guard let self, self.registryReady, !self.quitting, !self.explicitQuit else { throw CompanionError.changedService }
+            guard let local = try self.registry.managedWorkspace()?.managedLocal else {
+                guard OnlineBootstrap.bundledResources != nil else { throw CompanionError.changedService }
+                return try SavedUpdateChannel.defaultChannel(target: target)
+            }
             let data = try await Task.detached { try HostSetupRunner.channel(installation: local) }.value
             guard !self.quitting, !self.explicitQuit,
                   try self.registry.managedWorkspace()?.managedLocal == local else { throw CompanionError.changedService }
@@ -1479,7 +1482,9 @@ enum Keychain {
         localOperation = true
         Task {
             var presentedEmbeddedRepair = false
-            defer { if !presentedEmbeddedRepair { localOperation = false } }
+            defer {
+                if !presentedEmbeddedRepair { localOperation = false; refreshLocalService(force: true) }
+            }
             do {
                 if HostSetupRunner.available {
                     guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
@@ -1497,15 +1502,17 @@ enum Keychain {
                     return
                 }
                 if let bundled = OnlineBootstrap.bundledResources {
-                    let witness = try await Task.detached { try OnlineBootstrap.repairWitness(for: local) }.value
+                    let witness = try? await Task.detached { try OnlineBootstrap.repairWitness(for: local) }.value
                     guard registryReady, !quitting, registry.services.first(where: { $0.id == id })?.managedLocal == local else {
                         throw CompanionError.changedService
                     }
-                    let progress = WorkspaceStartupWindow(); startupWindow = progress; progress.show()
-                    defer { startupWindow = nil; progress.close() }
-                    let report = try await Task.detached { try OnlineBootstrap.installThin(resources: bundled, existing: witness) }.value
-                    guard report.ok else { throw HostSetupError.incomplete(report.message) }
-                    refreshLocalService(force: true)
+                    if witness == nil {
+                        let alert = NSAlert(); alert.messageText = "Repair Amplifier on this Mac?"
+                        alert.informativeText = "Amplifier could not check the existing installation. Repair will redownload and set up Amplifier while keeping your existing chats and settings."
+                        alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Repair Amplifier")
+                        guard alert.runModal() == .alertSecondButtonReturn else { return }
+                    }
+                    await performThinSetup(resources: bundled, repair: true, existing: witness)
                     return
                 }
                 try requireAvailableInstaller()
@@ -1531,7 +1538,7 @@ enum Keychain {
         }
         let alert = NSAlert()
         alert.messageText = "Welcome to Amplifier"
-        alert.informativeText = "Set up Amplifier on this Mac to download the latest local service, or connect to another computer. Your existing chats and settings stay in place."
+        alert.informativeText = "Download and set up Amplifier on this Mac, or connect to another computer. Your existing chats and settings stay in place."
         alert.addButton(withTitle: "Set Up on This Mac")
         alert.addButton(withTitle: "Connect to Another Computer…")
         alert.addButton(withTitle: "Cancel")
@@ -1542,24 +1549,66 @@ enum Keychain {
         default: break
         }
     }
-    private func runThinSetup(resources: URL) {
-        guard !workspaces.restarting, !maintenanceBusy, !localOperation, !quitting else {
+    private func runThinSetup(resources: URL, repair: Bool = false) {
+        guard registryReady, !workspaces.restarting, !maintenanceBusy, !localOperation, !quitting else {
             startupWindow?.show(); return
         }
         localOperation = true
-        let progress = WorkspaceStartupWindow(); startupWindow = progress; progress.show()
         Task {
-            defer { localOperation = false; startupWindow = nil; progress.close(); refreshLocalService(force: true) }
-            do {
-                let report = try await Task.detached { try OnlineBootstrap.installThin(resources: resources) }.value
-                guard report.ok else { throw HostSetupError.incomplete(report.message) }
-                if let installed = report.installation {
-                    showSettings()
-                    settings?.connectLocalHost(installed.origin)
+            defer { localOperation = false; refreshLocalService(force: true) }
+            await performThinSetup(resources: resources, repair: repair)
+        }
+    }
+    private func performThinSetup(resources: URL, repair: Bool, existing: RepairWitness? = nil) async {
+        let progress = WorkspaceStartupWindow(status: repair
+            ? "Repairing Amplifier… Downloading the latest version."
+            : "Setting up Amplifier… Downloading the latest version.")
+        startupWindow = progress; progress.show()
+        defer { startupWindow = nil; progress.close() }
+        do {
+            let report = try await Task.detached {
+                try OnlineBootstrap.installThin(resources: resources, existing: existing) { plan in
+                    guard plan.requiresPrivateFolder else { return .confirm }
+                    return DispatchQueue.main.sync {
+                        MainActor.assumeIsolated {
+                            let alert = NSAlert(); alert.messageText = "Make Amplifier’s folder private?"
+                            alert.informativeText = "To protect your chats and settings, Amplifier needs to make its existing folder accessible only to your account before continuing."
+                            alert.addButton(withTitle: "Make Private and Continue"); alert.addButton(withTitle: "Cancel")
+                            NSApp.activate(ignoringOtherApps: true)
+                            return alert.runModal() == .alertFirstButtonReturn ? .confirmPrivateFolder : .cancel
+                        }
+                    }
                 }
-            } catch {
-                if progress.finish() { showLocalError(error) }
+            }.value
+            if report.cancelled == true { return }
+            guard report.ok else { throw HostSetupError.incomplete(report.message) }
+            if let trust = report.trust {
+                progress.setStatus("Enabling secure local connection… macOS may ask for Touch ID or your password.")
+                try await Task.detached { try OnlineBootstrap.allowUserBrowserTrust(trust) }.value
             }
+            guard registryReady, !quitting else { throw CompanionError.changedService }
+            if report.stopped {
+                if let installed = report.installation {
+                    var next = registry; try next.adoptInstalled(installed); try saveRegistry(next)
+                }
+                progress.close()
+                let alert = NSAlert(); alert.messageText = repair ? "Amplifier is repaired" : "Amplifier is installed"
+                alert.informativeText = "Amplifier stayed stopped as configured. Start it from Settings when you are ready."
+                alert.addButton(withTitle: "OK"); alert.runModal()
+                return
+            }
+            guard report.ready else { throw HostSetupError.incomplete(report.message) }
+            if let installed = report.installation {
+                var next = registry
+                let saved = try next.adoptInstalled(installed)
+                try saveRegistry(next)
+                let shouldOpen = progress.finish()
+                connect()
+                if shouldOpen { workspaces.open(saved) }
+            }
+        } catch {
+            progress.close()
+            showLocalError(error)
         }
     }
     @objc private func showLocalComputer() {

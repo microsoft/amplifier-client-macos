@@ -10,6 +10,7 @@ import plistlib
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -99,6 +100,92 @@ class ThinMacReleaseTests(unittest.TestCase):
             for ref in uses_refs:
                 self.assertRegex(ref, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
             self.assertIn("persist-credentials: false", text)
+
+    def test_all_three_feeds_use_the_same_thin_archive_and_signing_key(self) -> None:
+        thin = _load("pkg_thin_feeds", "package-thin-release.py")
+        archive = Path("/fixtures/Amplifier-macOS-thin.zip")
+        with patch.object(thin.subprocess, "run") as run:
+            feeds = thin.generate_thin_appcasts(archive, public_key="key",
+                download_prefix="https://example.invalid/releases/v0.1.30/", env={"kept": "yes"})
+        self.assertEqual(feeds, ["appcast.xml", "appcast-full-darwin-aarch64.xml", "appcast-full-darwin-x86_64.xml"])
+        self.assertEqual(run.call_count, 3)
+        for call, name in zip(run.call_args_list, feeds):
+            self.assertEqual(call.args[0][-2:], [str(archive), str(archive.parent / name)])
+            self.assertEqual(call.kwargs["env"]["AMPLIFIER_UPDATE_PUBLIC_KEY"], "key")
+            self.assertEqual(call.kwargs["env"]["AMPLIFIER_UPDATE_DOWNLOAD_PREFIX"],
+                             "https://example.invalid/releases/v0.1.30/")
+            self.assertTrue(call.kwargs["check"])
+        with patch.object(thin.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "download_prefix"):
+                thin.generate_thin_appcasts(archive, public_key="key", download_prefix="", env={})
+            run.assert_not_called()
+
+    def test_packaging_receipt_and_checksums_include_all_three_feeds(self) -> None:
+        thin = _load("pkg_thin_receipt", "package-thin-release.py")
+        base = {"version": "0.1.30", "build": "31", "sourceRevision": "a" * 40}
+        bootstrap = {"bootstrapConfigSha256": "b" * 64, "bootstrapSha256": "c" * 64}
+        feeds = ["appcast.xml", "appcast-full-darwin-aarch64.xml", "appcast-full-darwin-x86_64.xml"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "Amplifier.app"
+            (app / "Contents/Resources").mkdir(parents=True)
+            info = root / "BUILD-INFO.json"; info.write_text(json.dumps(base))
+            output = root / "out"
+
+            def fake_run(args, **kwargs):
+                if args[0] == "ditto":
+                    Path(args[-1]).write_bytes(b"synthetic thin archive")
+                elif str(args[1]).endswith("package-dmg.sh"):
+                    Path(args[-1]).write_bytes(b"synthetic thin disk image")
+                elif str(args[1]).endswith("generate-appcast.sh"):
+                    Path(args[-1]).write_text("synthetic signed " + Path(args[-1]).name)
+                else:
+                    self.fail(f"Unexpected command {args}")
+
+            with patch.object(thin, "stage_bootstrap", return_value=bootstrap), \
+                 patch.object(thin, "configure_thin", return_value=dict(base, bootstrap=bootstrap)), \
+                 patch.object(thin.subprocess, "run", side_effect=fake_run):
+                receipt = thin.package_thin(source_app=app, base_info_path=info, output_dir=output,
+                    unified_checkout=root, unified_source="d" * 40, public_key="key", sign=False,
+                    download_prefix="https://example.invalid/releases/v0.1.30/", generate_appcasts=True)
+            self.assertEqual(receipt["version"], "0.1.30")
+            self.assertEqual(receipt["build"], "31")
+            self.assertEqual(receipt["source"], "a" * 40)
+            self.assertEqual(receipt["manifestSha256"], bootstrap["bootstrapConfigSha256"])
+            self.assertEqual(receipt["feeds"], feeds)
+            self.assertEqual(receipt["targets"], ["darwin-aarch64", "darwin-x86_64"])
+            self.assertEqual(json.loads((output / "shell-build-receipt.json").read_text()), receipt)
+            for key in ("installer", "sparkleArchive"):
+                asset = receipt[key]; path = output / asset["filename"]
+                self.assertEqual(asset["sha256"], thin.sha256_file(path))
+                self.assertEqual(asset["size"], path.stat().st_size)
+            sums = dict(line.split("  ", 1)[::-1] for line in (output / "SHA256SUMS").read_text().splitlines())
+            self.assertEqual(set(sums), {*feeds, "Amplifier-macOS-thin.zip", "Amplifier-macOS-thin.dmg"})
+            for filename, digest in sums.items():
+                self.assertEqual(digest, thin.sha256_file(output / filename))
+
+    def test_thin_dmg_instructions_and_workflow_qualification(self) -> None:
+        text = (ROOT / "Install-Thin.txt").read_text()
+        for required in ("Applications", "internet connection", "secure local connection", "chats and settings stay"):
+            self.assertIn(required, text)
+        self.assertNotIn("complete download", text.lower())
+        packager = (SCRIPTS / "package-dmg.sh").read_text()
+        self.assertIn('if [[ "$tempo_distribution" == thin ]]', packager)
+        self.assertIn('cp Install-Thin.txt "$tempo_stage/Install.txt"', packager)
+        self.assertIn('cp Install-Complete.txt "$tempo_stage/Install.txt"', packager)
+        self.assertIn('cp Install.txt "$tempo_stage/Install.txt"', packager)
+        workflow = (ROOT / ".github/workflows/thin-release.yml").read_text()
+        for required in ('[[ "$UNIFIED_REF" =~ ^[0-9a-f]{40}$ ]]',
+                         "hdiutil attach", "codesign --verify --deep --strict", "spctl --assess",
+                         "lipo -verify_arch x86_64 arm64", "CFBundleShortVersionString CFBundleVersion",
+                         "for feed in appcast.xml appcast-full-darwin-aarch64.xml appcast-full-darwin-x86_64.xml",
+                         "--verify --ed-key-file"):
+            self.assertIn(required, workflow)
+
+    def test_fat_composition_requires_explicit_host_tag(self) -> None:
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertIn('if [[ -n "$FULL_HOST_TAG" ]]; then', workflow)
+        self.assertIn("echo 'full_hosts=[]'", workflow)
 
 
 if __name__ == "__main__":

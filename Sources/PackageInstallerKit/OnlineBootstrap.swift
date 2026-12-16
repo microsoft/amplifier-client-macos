@@ -117,9 +117,39 @@ public enum OnlineBootstrap {
         return dir
     }
     /// Run canonical online host setup or repair using bundled thin bootstrap resources.
-    public static func installThin(resources: URL, existing: RepairWitness? = nil) throws -> UserInstallReport {
+    public static func installThin(resources: URL, existing: RepairWitness? = nil,
+        decide: @escaping @Sendable (BootstrapPlan) throws -> BootstrapDecision = { _ in .confirm }) throws -> UserInstallReport {
         let account = try PackageAccount.current()
-        return try install(resources: resources, channel: nil, account: account, existing: existing) { _ in .confirm }
+        return try install(resources: resources, channel: nil, account: account, existing: existing, decide: decide)
+    }
+    /// Thin apps request only this account's SSL trust, through macOS approval.
+    /// Existing trusted connections need no additional prompt or trust change.
+    public static func allowUserBrowserTrust(_ trust: PublicTrustRequest) throws {
+        try allowUserBrowserTrust(trust, validate: { _ = try MachineTrust.validate($0) },
+            verify: MachineTrust.verifyInstalled, approve: { certificate, log in
+                let keychain = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Keychains/login.keychain-db")
+                return try PackageProcess.run("/usr/bin/security",
+                    ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain.path, certificate.path],
+                    log: log, timeout: 180)
+            })
+    }
+    static func allowUserBrowserTrust(_ trust: PublicTrustRequest,
+        validate: (PublicTrustRequest) throws -> Void,
+        verify: (PublicTrustRequest) throws -> Bool,
+        approve: (URL, URL) throws -> Int32) throws {
+        try validate(trust)
+        if try verify(trust) { return }
+        let stage = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Amplifier-Trust-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: stage) }
+        let certificate = stage.appendingPathComponent("ca.pem")
+        try Data(trust.caPEM.utf8).write(to: certificate)
+        _ = try approve(certificate, stage.appendingPathComponent("trust.log"))
+        guard try verify(trust) else {
+            throw PackageFailure.refused("Amplifier is installed, but macOS certificate approval is needed to open Amplifier securely. Allow the secure local connection when macOS asks, then try again.")
+        }
     }
     public static var repairUnavailable: PackageFailure {
         .refused("This Mac’s installation or existing secure connection could not be confirmed. Open the signed Amplifier package with Apple Installer to check it. Setup will not run again automatically.")
@@ -252,7 +282,7 @@ public enum OnlineBootstrap {
         let resultFile = stage.appendingPathComponent("result.json")
         let (frame, status) = try PackageProcess.exchange(interpreter.path,
             bootstrapArguments(bootstrap: bootstrap, result: resultFile, channel: channel, existing: existing),
-            log: stage.appendingPathComponent("setup.log"), timeout: 1800) { input, output, deadline, running in
+            log: stage.appendingPathComponent("setup.log"), timeout: 10800) { input, output, deadline, running in
                 try exchange(input: input, output: output, deadline: deadline, running: running,
                     channel: channel, checkAccount: {
                         guard try PackageAccount.current() == account else {

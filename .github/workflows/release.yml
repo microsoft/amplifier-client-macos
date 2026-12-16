@@ -15,7 +15,7 @@ on:
         default: false
         type: boolean
       full_host_tag:
-        description: Optional published Unified host tag for both complete Mac downloads; blank preserves existing complete-download selections
+        description: Explicit opt-in to legacy bundled-host composition; published Unified host tag for both architectures (normally use thin-release.yml instead)
         default: ''
         type: string
       paired_installer_run:
@@ -79,12 +79,19 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('revision=' + revision + '\n')
           PY
-      - name: Keep complete-download update channels on exact published host inputs
+      # select-full-hosts.py otherwise silently reuses the last fat release.
+      # Never rebuild/publish fat update feeds unless a host tag was requested.
+      - name: Select legacy complete downloads only by explicit request
         id: full
         env:
           GH_TOKEN: ${{ github.token }}
           FULL_HOST_TAG: ${{ inputs.full_host_tag }}
-        run: python3 scripts/select-full-hosts.py --host-tag "$FULL_HOST_TAG" --output full-hosts.json
+        run: |
+          if [[ -n "$FULL_HOST_TAG" ]]; then
+            python3 scripts/select-full-hosts.py --host-tag "$FULL_HOST_TAG" --output full-hosts.json
+          else
+            echo 'full_hosts=[]' >> "$GITHUB_OUTPUT"
+          fi
   build:
     if: inputs.paired_installer_run == ''
     needs: source

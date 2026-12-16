@@ -1,0 +1,8 @@
+Install Amplifier for Mac
+
+1. Drag Amplifier.app to Applications.
+2. Open Amplifier from Applications. On first run, it automatically downloads
+   and sets up the latest Amplifier. An internet connection is required.
+3. Allow the secure local connection when macOS asks.
+
+Your existing chats and settings stay in place.

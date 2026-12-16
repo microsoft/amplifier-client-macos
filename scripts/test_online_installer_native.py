@@ -1195,6 +1195,7 @@ class JourneyBoundaryTests(unittest.TestCase):
                     return {'pid': 123}
                 patches = (patch.object(Path, 'home', return_value=home), patch.object(Path, 'stat', stat),
                       patch.object(fixture, 'CHROME', chrome), patch.object(fixture, 'INSTALLED', base / 'installer'),
+                      patch.object(fixture, 'INSTALLED_DESKTOP', base / 'desktop'),
                       patch.object(fixture.platform, 'machine', return_value='x86_64'),
                       patch.object(fixture, 'intel_host'),
                       patch.object(fixture.common, 'hosted_guard'), patch.object(fixture.common, 'preflight_state_owner'),

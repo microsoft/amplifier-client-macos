@@ -1,3 +1,12 @@
+# Amplifier for Mac 0.1.30
+
+One smaller, universal download now works on Apple silicon and Intel Macs.
+Amplifier automatically downloads and sets up the latest version on first run,
+with clear progress and macOS approval for its secure local connection.
+
+Repair can download a fresh copy even when the existing installation is damaged.
+Your existing chats, settings and saved connections stay in place.
+
 # Amplifier for Mac 0.1.29
 
 macOS Notification Center alerts now group into a single Amplifier stack with

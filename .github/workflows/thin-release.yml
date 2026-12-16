@@ -4,15 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       unified_ref:
-        description: Exact microsoft/amplifier-unified commit SHA or branch for bootstrap.pyz (default main)
+        description: Exact accepted 40-character microsoft/amplifier-unified commit SHA for bootstrap.pyz
         type: string
-        required: false
-        default: main
+        required: true
       download_prefix:
-        description: Optional immutable GitHub release URL prefix for signed Sparkle feeds (e.g. https://github.com/microsoft/amplifier/releases/download/v1.0.0/)
+        description: Immutable versioned GitHub release URL prefix for all three signed Sparkle feeds
         type: string
-        required: false
-        default: ''
+        required: true
       skip_tests:
         description: Skip swift test (only for rapid packaging verification on an already-tested commit)
         type: boolean
@@ -39,6 +37,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Require an exact bootstrap source and release destination
+        env:
+          UNIFIED_REF: ${{ inputs.unified_ref }}
+          DOWNLOAD_PREFIX: ${{ inputs.download_prefix }}
+        run: |
+          [[ "$UNIFIED_REF" =~ ^[0-9a-f]{40}$ ]] || { echo 'Select an exact accepted Unified commit SHA.' >&2; exit 1; }
+          [[ -n "$DOWNLOAD_PREFIX" ]] || { echo 'Select the versioned release URL before building.' >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/amplifier-unified
@@ -98,11 +103,35 @@ jobs:
             --unified-checkout "$PWD/.ci/amplifier-unified"
             --unified-source "$unified_sha"
             --notarize
+            --download-prefix "$DOWNLOAD_PREFIX"
+            --generate-appcasts
           )
-          if [[ -n "$DOWNLOAD_PREFIX" ]]; then
-            args+=(--download-prefix "$DOWNLOAD_PREFIX" --generate-appcasts)
-          fi
           python3 scripts/package-thin-release.py "${args[@]}"
+      - name: Verify final thin disk image and signed feeds
+        env:
+          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
+        run: |
+          mountpoint="$RUNNER_TEMP/thin-verification"
+          mkdir -p "$mountpoint"
+          hdiutil attach dist/thin/Amplifier-macOS-thin.dmg -readonly -nobrowse -mountpoint "$mountpoint"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          app="$mountpoint/Amplifier.app"
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          lipo -info "$app/Contents/MacOS/Amplifier"
+          lipo -verify_arch x86_64 arm64 "$app/Contents/MacOS/Amplifier"
+          # Match the versioned source (0.1.30 / build 31 for this release).
+          for key in CFBundleShortVersionString CFBundleVersion; do
+            test "$(/usr/libexec/PlistBuddy -c "Print :$key" "$app/Contents/Info.plist")" = \
+              "$(/usr/libexec/PlistBuddy -c "Print :$key" Info.plist)"
+          done
+          test "$(/usr/libexec/PlistBuddy -c 'Print :AmplifierDistribution' "$app/Contents/Info.plist")" = thin
+          test ! -e "$app/Contents/Resources/Host"
+          cmp Install-Thin.txt "$mountpoint/Install.txt"
+          for feed in appcast.xml appcast-full-darwin-aarch64.xml appcast-full-darwin-x86_64.xml; do
+            printf '%s' "$AMPLIFIER_SPARKLE_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update \
+              --verify --ed-key-file - "dist/thin/$feed"
+          done
       - name: Remove temporary signing credentials
         if: always()
         run: python3 scripts/ci-signing.py cleanup

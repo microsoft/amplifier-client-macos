@@ -6,7 +6,7 @@ carries only `Contents/Resources/Bootstrap/` (~36 KB: `amplifier-unified-bootstr
 `bootstrap.json`, and Python notices). On first launch it pulls the latest host
 from `release-channels/channels.json`, while preserving signed per-architecture
 Sparkle feeds (`appcast-full-darwin-{aarch64,x86_64}.xml`) so existing full-DMG
-users upgrade seamlessly to the ~15-20 MB universal shell.
+users keep their existing update path to the smaller universal shell.
 """
 from __future__ import annotations
 
@@ -143,6 +143,45 @@ def configure_thin(
     return metadata
 
 
+def generate_thin_appcasts(zip_path: Path, *, public_key: str, download_prefix: str, env: dict) -> list[str]:
+    """Keep the legacy Latest feed and both architecture feeds signed and usable."""
+    if not download_prefix:
+        raise ValueError("download_prefix is required when generating signed Sparkle appcasts.")
+    feeds = [
+        ("appcast.xml", "https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml"),
+        *((f"appcast-full-{target}.xml", feed_url(target)) for target in TARGETS),
+    ]
+    for filename, url in feeds:
+        feed_env = dict(env, AMPLIFIER_UPDATE_FEED_URL=url, AMPLIFIER_UPDATE_PUBLIC_KEY=public_key,
+                        AMPLIFIER_UPDATE_DOWNLOAD_PREFIX=download_prefix)
+        subprocess.run(
+            ["bash", str(SCRIPTS / "generate-appcast.sh"), str(zip_path), str(zip_path.parent / filename)],
+            check=True, cwd=ROOT, env=feed_env,
+        )
+    return [filename for filename, _ in feeds]
+
+
+def thin_receipt(metadata: dict, zip_path: Path, dmg_path: Path, feeds: list[str], *, notarize: bool) -> dict:
+    def asset(path: Path) -> dict:
+        return {"filename": path.name, "sha256": sha256_file(path), "size": path.stat().st_size}
+    return {
+        "schemaVersion": 1,
+        "kind": "thin-shell-build",
+        "packageKind": "macos-universal-thin-dmg",
+        "product": "amplifier-client-macos",
+        "targets": list(TARGETS),
+        "version": str(metadata["version"]),
+        "build": str(metadata["build"]),
+        "source": str(metadata["sourceRevision"]),
+        "manifestSha256": metadata["bootstrap"]["bootstrapConfigSha256"],
+        "bootstrap": metadata["bootstrap"],
+        "notarized": notarize,
+        "installer": asset(dmg_path),
+        "sparkleArchive": asset(zip_path),
+        "feeds": feeds,
+    }
+
+
 def package_thin(
     *,
     source_app: Path,
@@ -157,12 +196,13 @@ def package_thin(
     generate_appcasts: bool = False,
 ) -> dict:
     """Compose, sign, optionally notarize, and package the universal thin Mac .zip and .dmg."""
+    if generate_appcasts and not download_prefix:
+        raise ValueError("download_prefix is required when generating signed Sparkle appcasts.")
     source_app = Path(source_app).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     base_info = json.loads(Path(base_info_path).read_bytes())
     version = str(base_info["version"])
-    mac_source = str(base_info["sourceRevision"])
 
     with tempfile.TemporaryDirectory(prefix="amplifier-thin-mac-") as temp_root:
         staged_app = Path(temp_root).resolve() / "Amplifier.app"
@@ -209,25 +249,8 @@ def package_thin(
             env=env,
         )
 
-        feeds = []
-        if generate_appcasts:
-            if not download_prefix:
-                raise ValueError("download_prefix is required when generating signed Sparkle appcasts.")
-            for target in TARGETS:
-                feed_file = output_dir / f"appcast-full-{target}.xml"
-                feed_env = dict(
-                    env,
-                    AMPLIFIER_UPDATE_FEED_URL=feed_url(target),
-                    AMPLIFIER_UPDATE_PUBLIC_KEY=public_key,
-                    AMPLIFIER_UPDATE_DOWNLOAD_PREFIX=download_prefix,
-                )
-                subprocess.run(
-                    ["bash", str(SCRIPTS / "generate-appcast.sh"), str(zip_path), str(feed_file)],
-                    check=True,
-                    cwd=ROOT,
-                    env=feed_env,
-                )
-                feeds.append(feed_file.name)
+        feeds = generate_thin_appcasts(zip_path, public_key=public_key, download_prefix=download_prefix,
+                                       env=env) if generate_appcasts else []
 
     (output_dir / "BUILD-INFO-thin.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -236,30 +259,7 @@ def package_thin(
     sums = [f"{sha256_file(output_dir / name)}  {name}" for name in assets]
     (output_dir / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
-    receipt = {
-        "schemaVersion": 1,
-        "kind": "thin-shell-build",
-        "packageKind": "macos-universal-thin-dmg",
-        "product": "amplifier-client-macos",
-        "targets": list(TARGETS),
-        "version": version,
-        "build": str(base_info["build"]),
-        "source": mac_source,
-        "manifestSha256": bootstrap_meta["bootstrapConfigSha256"],
-        "bootstrap": bootstrap_meta,
-        "notarized": notarize,
-        "installer": {
-            "filename": dmg_path.name,
-            "sha256": sha256_file(dmg_path),
-            "size": dmg_path.stat().st_size,
-        },
-        "sparkleArchive": {
-            "filename": zip_path.name,
-            "sha256": sha256_file(zip_path),
-            "size": zip_path.stat().st_size,
-        },
-        "feeds": feeds,
-    }
+    receipt = thin_receipt(metadata, zip_path, dmg_path, feeds, notarize=notarize)
     (output_dir / "shell-build-receipt.json").write_text(
         json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
