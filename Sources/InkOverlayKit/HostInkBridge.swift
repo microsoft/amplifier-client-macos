@@ -40,12 +40,16 @@ public final class HostInkBridge {
     private var continuation: AsyncStream<LiveStreamEvent>.Continuation?
     private var refreshTask: Task<Void, Never>?
     private var registrationTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var registrationGeneration: UInt64 = 0
     private var started = false
-    private var registrationRequested = false
-    private var refreshRequested = false
-    private var lastAttemptedIDs: [Int]?
+    private var hostOwnedItemIDs: Set<String> = []
+    private(set) var lastConfirmedWindowIDs: [Int]?
+    private var inFlightRegistration: [Int]?
+    private var pendingWindowIDs: [Int]?
+    private var registrationStopped = false
+    private var retryCount = 0
 
     /// Inject a session (including URLProtocol fixtures) for both SSE and POSTs.
     /// A supplied session must retain the same trusted-host/no-redirect policy.
@@ -68,6 +72,7 @@ public final class HostInkBridge {
         eventsTask?.cancel()
         refreshTask?.cancel()
         registrationTask?.cancel()
+        retryTask?.cancel()
         if ownsSession { session.invalidateAndCancel() }
     }
 
@@ -98,7 +103,7 @@ public final class HostInkBridge {
         eventsTask = nil
         isConnected = false
         cancelRegistration()
-        lastAttemptedIDs = nil
+        lastConfirmedWindowIDs = nil
         // Only an explicit retirement of this host releases a stale lease.
         // A network interruption must remain fail-closed and click-through.
         controller.setControlLeaseActive(false)
@@ -108,6 +113,7 @@ public final class HostInkBridge {
         switch event {
         case .connected:
             cancelRegistration()
+            registrationStopped = false
             isConnected = true
             synchronizeWindows(force: true)
             let interval = configuration.windowRegistrationRefreshInterval
@@ -124,9 +130,20 @@ public final class HostInkBridge {
             isConnected = false
             cancelRegistration()
         case .ink(let inkEvent, _):
-            if case .lease(let active) = inkEvent {
+            switch inkEvent {
+            case .upsert(let item):
+                hostOwnedItemIDs.insert(item.id)
+                controller.apply(event: .upsert(item))
+            case .remove(let id):
+                hostOwnedItemIDs.remove(id)
+                controller.apply(event: .remove(id: id))
+            case .clear:
+                // Reconciliation replaces host ink, never the user's local strokes.
+                for id in hostOwnedItemIDs { controller.store.remove(id: id) }
+                hostOwnedItemIDs.removeAll()
+            case .lease(let active):
                 controller.setControlLeaseActive(active)
-            } else {
+            default:
                 controller.apply(event: inkEvent)
             }
             synchronizeWindows()
@@ -141,15 +158,32 @@ public final class HostInkBridge {
         refreshTask = nil
         registrationTask?.cancel()
         registrationTask = nil
-        registrationRequested = false
-        refreshRequested = false
+        retryTask?.cancel()
+        retryTask = nil
+        inFlightRegistration = nil
+        pendingWindowIDs = nil
+        retryCount = 0
     }
 
     private func synchronizeWindows(force: Bool = false) {
-        guard isConnected else { return }
-        registrationRequested = true
-        refreshRequested = refreshRequested || force
-        guard registrationTask == nil else { return }
+        guard isConnected, !registrationStopped else { return }
+        let ids = controller.overlayWindowIDs
+        if registrationTask != nil {
+            pendingWindowIDs = ids == inFlightRegistration ? nil : ids
+            return
+        }
+        guard force || ids != lastConfirmedWindowIDs || pendingWindowIDs != nil else { return }
+        // A failed list stays pending during retry backoff (or until the refresh
+        // after exhaustion). Ink frames must not reset the bounded retry budget.
+        guard force || ids != pendingWindowIDs else { return }
+        pendingWindowIDs = ids
+        retryTask?.cancel()
+        retryTask = nil
+        retryCount = 0
+        startRegistration()
+    }
+
+    private func startRegistration() {
         let expected = registrationGeneration
         registrationTask = Task { [weak self] in
             // Coalesce a replay burst and use the latest IDs after panel ordering.
@@ -162,32 +196,65 @@ public final class HostInkBridge {
         defer {
             if registrationGeneration == expected { registrationTask = nil }
         }
-        while registrationRequested && isConnected && registrationGeneration == expected && !Task.isCancelled {
-            registrationRequested = false
-            let force = refreshRequested
-            refreshRequested = false
-            let ids = controller.overlayWindowIDs
-            guard force || ids != lastAttemptedIDs else { continue }
-            // A refused/missing registration route must not retry on every ink
-            // frame. Only a changed list, reconnect or periodic refresh retries.
-            lastAttemptedIDs = ids
+        while let ids = pendingWindowIDs, isConnected, registrationGeneration == expected, !Task.isCancelled {
+            pendingWindowIDs = nil
+            inFlightRegistration = ids
             var request = URLRequest(url: configuration.baseURL.appendingPathComponent("api/ink/windows"))
             request.httpMethod = "POST"
             request.timeoutInterval = 20
             for (key, value) in configuration.headers { request.setValue(value, forHTTPHeaderField: key) }
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let status: Int?
             do {
                 request.httpBody = try JSONSerialization.data(withJSONObject: [
                     "windowIds": ids, "deviceId": configuration.deviceID
                 ])
                 let (_, response) = try await session.data(for: request)
-                guard !Task.isCancelled, registrationGeneration == expected, isConnected else { return }
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return }
-                if controller.overlayWindowIDs != ids { registrationRequested = true }
+                status = (response as? HTTPURLResponse)?.statusCode
             } catch {
-                // Optional capability: no alerts/logs or immediate HTTP retry loop.
+                status = nil
+            }
+            guard !Task.isCancelled, registrationGeneration == expected, isConnected else { return }
+            inFlightRegistration = nil
+            if let status, LiveStateStreamClient.isTerminalHTTPStatus(status) {
+                // Optional/unauthorized route: stay quiet, including refreshes,
+                // until a new stream connection explicitly probes it again.
+                registrationStopped = true
+                pendingWindowIDs = nil
                 return
             }
+            let confirmed = status.map { (200...299).contains($0) } ?? false
+            if confirmed {
+                lastConfirmedWindowIDs = ids
+                retryCount = 0
+            }
+            // Sample again even on failure. A newer panel list must not be lost
+            // behind an unsuccessful in-flight request or delayed retry.
+            let latestIDs = controller.overlayWindowIDs
+            pendingWindowIDs = latestIDs == ids ? nil : latestIDs
+            if pendingWindowIDs != nil {
+                retryCount = 0
+                continue
+            }
+            if !confirmed {
+                pendingWindowIDs = ids
+                if status == nil || status.map({ (500...599).contains($0) }) == true {
+                    scheduleRetry(generation: expected)
+                }
+                return
+            }
+        }
+    }
+
+    private func scheduleRetry(generation expected: UInt64) {
+        guard retryCount < 3 else { return }
+        retryCount += 1
+        retryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) }
+            catch { return }
+            guard let self, self.isConnected, self.registrationGeneration == expected else { return }
+            self.retryTask = nil
+            self.startRegistration()
         }
     }
 }
