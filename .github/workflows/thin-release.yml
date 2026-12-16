@@ -119,7 +119,7 @@ jobs:
           codesign --verify --deep --strict "$app"
           spctl --assess --type execute --verbose=2 "$app"
           lipo -info "$app/Contents/MacOS/Amplifier"
-          lipo -verify_arch x86_64 arm64 "$app/Contents/MacOS/Amplifier"
+          lipo "$app/Contents/MacOS/Amplifier" -verify_arch x86_64 arm64
           # Match the versioned source (0.1.30 / build 31 for this release).
           for key in CFBundleShortVersionString CFBundleVersion; do
             test "$(/usr/libexec/PlistBuddy -c "Print :$key" "$app/Contents/Info.plist")" = \
