@@ -58,6 +58,7 @@ public enum HotkeyRegistrationError: Error, Equatable, Sendable {
 public final class GlobalHotkeyManager {
     private nonisolated static let signature: OSType = 0x414D5049 // 'AMPI'
     public static let inkPreferenceKey = "InkGlobalHotkeysEnabled"
+    public static let pushToTalkPreferenceKey = "VoicePushToTalkHotkeyEnabled"
 
     public var onTrigger: (@MainActor (InkHotkeyAction) -> Void)?
     public var onRelease: (@MainActor (InkHotkeyAction) -> Void)?
@@ -66,6 +67,10 @@ public final class GlobalHotkeyManager {
     /// An absent preference is deliberately false; launch must not claim other apps' shortcuts.
     public static func inkShortcutsEnabled(in defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: inkPreferenceKey)
+    }
+
+    public static func pushToTalkShortcutEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: pushToTalkPreferenceKey)
     }
 
     private struct Registration {
@@ -113,14 +118,15 @@ public final class GlobalHotkeyManager {
     /// Existing callers never register PTT; it needs a separate opt-in and all three callbacks.
     public func configureInkShortcuts(enabled: Bool, quickInvoke: @escaping @MainActor () -> Void,
                                       toggleEditInk: @escaping @MainActor () -> Void,
+                                      registerInkShortcuts: Bool = true,
                                       registerPushToTalk: Bool = false) -> [String: HotkeyRegistrationError] {
         unregisterAll()
         guard enabled else { return [:] }
         var failures: [String: HotkeyRegistrationError] = [:]
-        var shortcuts: [(InkHotkeyAction, @MainActor () -> Void)] = [
+        var shortcuts: [(InkHotkeyAction, @MainActor () -> Void)] = registerInkShortcuts ? [
             (.quickInvoke, quickInvoke),
             (.toggleEditInk, toggleEditInk)
-        ]
+        ] : []
         if registerPushToTalk, onTrigger != nil, onRelease != nil, onCancel != nil {
             shortcuts.append((.pushToTalk, {}))
         }
@@ -134,6 +140,14 @@ public final class GlobalHotkeyManager {
         }
         if !failures.isEmpty { unregisterAll() }
         return failures
+    }
+
+    /// Action-only consumers can opt into PTT without claiming either ink shortcut.
+    @discardableResult
+    public func configure(enabled: Bool, registerInkShortcuts: Bool = true,
+                          registerPushToTalk: Bool = false) -> [String: HotkeyRegistrationError] {
+        configureInkShortcuts(enabled: enabled, quickInvoke: {}, toggleEditInk: {},
+                              registerInkShortcuts: registerInkShortcuts, registerPushToTalk: registerPushToTalk)
     }
 
     @discardableResult
