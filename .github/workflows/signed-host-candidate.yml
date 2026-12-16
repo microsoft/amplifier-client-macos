@@ -19,11 +19,11 @@ on:
         type: string
         default: '1'
       retained_runtime_source:
-        description: Optional exact original native producer source; reuse its runtime without rebuilding dependencies
+        description: Exact producer SHA of the prebuilt runtime ZIP from original_run (both fresh consumer-host-candidates builds and prior runtimes); signs without rebuilding sandbox engines or dependencies
         type: string
         required: false
       retained_runtime_sha256:
-        description: Exact original reusable runtime ZIP digest; required with retained_runtime_source
+        description: Exact 64-hex SHA256 of amplifier-runtime-<version>-<target>.zip from original_run (see consumer-runtime-metadata-<target>); required with retained_runtime_source
         type: string
         required: false
       application_run:
