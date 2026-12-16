@@ -3,6 +3,8 @@ import XCTest
 @testable import InkOverlayKit
 #if os(macOS)
 import AppKit
+import Carbon
+import Network
 #endif
 
 @MainActor
@@ -1177,6 +1179,489 @@ final class InkOverlayKitTests: XCTestCase {
         XCTAssertNil(InkCanvasView.rasterSize(for: CGSize(width: 50, height: 50), scale: .nan))
     }
 
+    // MARK: - Optional Push-to-Talk
+
+    func testVoicePTTCommitPostsExactCallAndHeadersOnce() async throws {
+        let fixture = makeHostInkFixture()
+        defer { fixture.close() }
+        let bridge = VoicePTTBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                    session: fixture.session)
+        var talking: [Bool] = []
+        bridge.onTalkingChanged = { talking.append($0) }
+        bridge.setActiveCall(id: "call-1")
+        bridge.beginTalking()
+        bridge.beginTalking() // Auto-repeat is not another transition.
+        XCTAssertTrue(bridge.isTalking)
+        XCTAssertEqual(talking, [true])
+        bridge.commitTurn()
+        bridge.commitTurn() // Duplicate key-up cannot submit twice.
+        XCTAssertFalse(bridge.isTalking)
+        XCTAssertEqual(talking, [true, false])
+        try await waitForInk { fixture.posts.count == 2 }
+        XCTAssertEqual(try pttBodies(fixture).map { $0["action"] }, ["begin", "commit"])
+        XCTAssertEqual(try pttBodies(fixture).first, ["id": "call-1", "action": "begin"])
+        let request = try XCTUnwrap(fixture.posts.last)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url, fixture.url.appendingPathComponent("api/voice/ptt"))
+        XCTAssertEqual(request.timeoutInterval, 5)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        for (key, value) in fixture.headers { XCTAssertEqual(request.value(forHTTPHeaderField: key), value) }
+        let body = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
+        XCTAssertEqual(body, ["id": "call-1", "action": "commit"])
+        XCTAssertEqual(bridge.activeCallID, "call-1")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.posts.count, 2)
+    }
+
+    func testVoicePTTCancelPostsCancelAndReleaseDoesNotCommit() async throws {
+        let fixture = makeHostInkFixture()
+        defer { fixture.close() }
+        let bridge = VoicePTTBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                    session: fixture.session)
+        bridge.setActiveCall(id: "call-1")
+        bridge.beginTalking()
+        bridge.cancelTurn() // Consumer's Escape handler.
+        bridge.commitTurn() // A later physical key-up must not commit a canceled turn.
+        XCTAssertFalse(bridge.isTalking)
+        try await waitForInk { fixture.posts.count == 2 }
+        XCTAssertEqual(try pttBodies(fixture).map { $0["action"] }, ["begin", "cancel"])
+        let request = try XCTUnwrap(fixture.posts.last)
+        XCTAssertEqual(request.url?.path, "/api/voice/ptt")
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody)),
+                       ["id": "call-1", "action": "cancel"])
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.posts.count, 2)
+    }
+
+    func testVoicePTTIdleAndMissingCallNeverSendRequests() async throws {
+        let fixture = makeHostInkFixture()
+        defer { fixture.close() }
+        let bridge = VoicePTTBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                    session: fixture.session)
+        bridge.commitTurn()
+        bridge.cancelTurn()
+        bridge.beginTalking()
+        XCTAssertFalse(bridge.isTalking)
+        bridge.commitTurn()
+        bridge.setActiveCall(id: "call-1")
+        bridge.commitTurn()
+        bridge.cancelTurn()
+        bridge.setActiveCall(id: "")
+        XCTAssertNil(bridge.activeCallID)
+        bridge.beginTalking()
+        bridge.cancelTurn()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(fixture.posts.isEmpty)
+    }
+
+    func testVoicePTTClearingOrSwitchingCallDropsHeldTurnWithoutStaleCommit() async throws {
+        let fixture = makeHostInkFixture()
+        defer { fixture.close() }
+        let bridge = VoicePTTBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                    session: fixture.session)
+        var talking: [Bool] = []
+        bridge.onTalkingChanged = { talking.append($0) }
+        bridge.setActiveCall(id: "call-1")
+        bridge.beginTalking()
+        bridge.setActiveCall(id: "call-1") // An unchanged observation preserves a held turn.
+        XCTAssertTrue(bridge.isTalking)
+        bridge.setActiveCall(id: nil)
+        XCTAssertFalse(bridge.isTalking)
+        XCTAssertNil(bridge.activeCallID)
+        bridge.commitTurn()
+        bridge.setActiveCall(id: "call-1")
+        bridge.beginTalking()
+        bridge.setActiveCall(id: "call-2")
+        XCTAssertFalse(bridge.isTalking)
+        XCTAssertEqual(bridge.activeCallID, "call-2")
+        bridge.commitTurn()
+        XCTAssertEqual(talking, [true, false, true, false])
+        try await waitForInk { fixture.posts.count == 4 }
+        XCTAssertEqual(try pttBodies(fixture), [
+            ["id": "call-1", "action": "begin"], ["id": "call-1", "action": "cancel"],
+            ["id": "call-1", "action": "begin"], ["id": "call-1", "action": "cancel"]
+        ])
+    }
+
+    func testVoicePTTOlderHostsConflictsAndNetworkErrorsDoNotRetryOrResumeTalking() async throws {
+        for (status, error) in [(200, nil), (404, nil), (405, nil), (409, nil), (503, nil),
+                                (200, URLError.Code.notConnectedToInternet)] {
+            let fixture = makeHostInkFixture(registrationStatus: status)
+            defer { fixture.close() }
+            fixture.setRegistration(status: status, error: error)
+            let bridge = VoicePTTBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                        session: fixture.session)
+            var talking: [Bool] = []
+            var results: [VoicePTTDeliveryResult] = []
+            bridge.onTalkingChanged = { talking.append($0) }
+            bridge.onDeliveryResult = { results.append($0) }
+            bridge.setActiveCall(id: "call-1")
+            bridge.beginTalking()
+            bridge.commitTurn()
+            try await waitForInk { results.count == 2 }
+            if let error {
+                XCTAssertEqual(results, Array(repeating: .unconfirmed(reason: "Transport error (\(error.rawValue))"), count: 2))
+            } else {
+                switch status {
+                case 200: XCTAssertEqual(results, [.accepted(action: "begin"), .accepted(action: "commit")])
+                case 404, 405: XCTAssertEqual(results, Array(repeating: .unsupported(statusCode: status), count: 2))
+                case 409: XCTAssertEqual(results, Array(repeating: .staleCall(statusCode: status), count: 2))
+                default: XCTAssertEqual(results, Array(repeating: .unconfirmed(reason: "HTTP \(status)"), count: 2))
+                }
+            }
+            try await Task.sleep(for: .milliseconds(550))
+            XCTAssertEqual(fixture.posts.count, 2, "No retry for HTTP \(status) / \(String(describing: error))")
+            XCTAssertEqual(results.count, 2)
+            XCTAssertFalse(bridge.isTalking)
+            XCTAssertEqual(talking, [true, false])
+        }
+    }
+
+    func testVoicePTTBusyConflictsDecodeCodeAndErrorWithoutBecomingStaleCalls() async throws {
+        for key in ["code", "error"] {
+            for code in ["response_in_progress", "task_unavailable", "stale_call"] {
+                let body = try JSONEncoder().encode([key: code])
+                let received = StreamCounter()
+                var response = Data(("HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\n" +
+                    "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n").utf8)
+                response.append(body)
+                let listener = try makePTTHTTPListener(response: response, received: received)
+                defer { listener.cancel() }
+                let ready = expectation(description: "PTT conflict origin ready")
+                listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+                listener.start(queue: DispatchQueue(label: "InkOverlayKitTests.ptt-conflict"))
+                await fulfillment(of: [ready], timeout: 5)
+                let port = try XCTUnwrap(listener.port).rawValue
+                let bridge = VoicePTTBridge(configuration: .init(
+                    baseURL: URL(string: "http://127.0.0.1:\(port)")!, headers: [:]))
+                var results: [VoicePTTDeliveryResult] = []
+                bridge.onDeliveryResult = { results.append($0) }
+                bridge.setActiveCall(id: "call-1")
+                bridge.beginTalking()
+                bridge.commitTurn()
+                try await waitForInk { results.count == 2 }
+                let expected: VoicePTTDeliveryResult = code == "stale_call"
+                    ? .staleCall(statusCode: 409) : .busy(code: code)
+                XCTAssertEqual(results, [expected, expected], "\(key): \(code)")
+                XCTAssertEqual(received.value, 2)
+                XCTAssertFalse(bridge.isTalking)
+            }
+        }
+    }
+
+    func testVoicePTTRequestsStayFIFOWhileBeginIsDelayedAndBridgeIsReleased() async throws {
+        let fixture = makeHostInkFixture(holdsRegistration: true)
+        defer { fixture.close() }
+        var bridge: VoicePTTBridge? = VoicePTTBridge(
+            configuration: .init(baseURL: fixture.url, headers: fixture.headers), session: fixture.session)
+        let isReleased = { [weak bridge] in bridge == nil }
+        var results: [VoicePTTDeliveryResult] = []
+        bridge?.onDeliveryResult = { results.append($0) }
+        bridge?.setActiveCall(id: "call-1")
+        bridge?.beginTalking()
+        try await waitForInk { fixture.posts.count == 1 }
+        bridge?.commitTurn()
+        bridge?.beginTalking()
+        bridge?.cancelTurn()
+        bridge = nil
+        XCTAssertFalse(isReleased(), "Queued terminal requests must survive owner teardown")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(try pttBodies(fixture), [["id": "call-1", "action": "begin"]])
+        fixture.setRegistration(status: 200) // Future requests complete immediately.
+        try fixture.completeRegistration(status: 200) // Release the held begin.
+        try await waitForInk { results.count == 4 && isReleased() }
+        XCTAssertEqual(try pttBodies(fixture), ["begin", "commit", "begin", "cancel"].map {
+            ["id": "call-1", "action": $0]
+        })
+        XCTAssertEqual(results, ["begin", "commit", "begin", "cancel"].map { .accepted(action: $0) })
+    }
+
+    func testVoicePTTMaxHoldIsFiniteClampedAndAutoCancelsWithoutCommit() async throws {
+        let fixture = makeHostInkFixture()
+        defer { fixture.close() }
+        var configuration = VoicePTTConfiguration(baseURL: fixture.url, headers: fixture.headers)
+        XCTAssertEqual(configuration.maxHoldDuration, 60)
+        for value in [Double.nan, .infinity, -.infinity] {
+            configuration.maxHoldDuration = value
+            XCTAssertEqual(configuration.maxHoldDuration, 60)
+        }
+        configuration.maxHoldDuration = 0.08
+        XCTAssertEqual(configuration.maxHoldDuration, 1)
+        XCTAssertEqual(VoicePTTConfiguration(baseURL: fixture.url, headers: [:],
+                                           maxHoldDuration: -1).maxHoldDuration, 1)
+        let bridge = VoicePTTBridge(configuration: configuration, session: fixture.session)
+        var talking: [Bool] = []
+        var results: [VoicePTTDeliveryResult] = []
+        bridge.onTalkingChanged = { talking.append($0) }
+        bridge.onDeliveryResult = { results.append($0) }
+        bridge.setActiveCall(id: "call-1")
+        bridge.beginTalking()
+        XCTAssertTrue(bridge.isTalking)
+        try await waitForInk { results.count == 2 }
+        XCTAssertFalse(bridge.isTalking)
+        XCTAssertEqual(talking, [true, false])
+        XCTAssertEqual(try pttBodies(fixture).map { $0["action"] }, ["begin", "cancel"])
+        XCTAssertEqual(results, [.accepted(action: "begin"), .accepted(action: "cancel")])
+        bridge.commitTurn() // Lost key-up arriving after timeout cannot commit.
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.posts.count, 2)
+    }
+
+    func testVoicePTTCompletedTurnCancelsItsTimerBeforeNextHeldTurn() async throws {
+        let fixture = makeHostInkFixture()
+        defer { fixture.close() }
+        let bridge = VoicePTTBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers,
+                                                        maxHoldDuration: 1), session: fixture.session)
+        bridge.setActiveCall(id: "call-1")
+        bridge.beginTalking()
+        try await Task.sleep(for: .milliseconds(600))
+        bridge.commitTurn()
+        bridge.beginTalking()
+        try await Task.sleep(for: .milliseconds(600)) // First timer's original deadline passed.
+        XCTAssertTrue(bridge.isTalking, "Canceled timer must not cancel the next turn")
+        bridge.cancelTurn()
+        try await waitForInk { fixture.posts.count == 4 }
+        XCTAssertEqual(try pttBodies(fixture).map { $0["action"] }, ["begin", "commit", "begin", "cancel"])
+    }
+
+    private func pttBodies(_ fixture: HostInkFixture) throws -> [[String: String]] {
+        try fixture.posts.map { try JSONDecoder().decode([String: String].self, from: XCTUnwrap($0.httpBody)) }
+    }
+
+    func testVoicePTTRefusesCredentialRedirectsWithOwnedAndInjectedSessions() async throws {
+        // Two owned loopback origins: no external network, user host or OS permission.
+        let redirectedRequests = StreamCounter()
+        let target = try makePTTHTTPListener(response: Data(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8),
+            received: redirectedRequests)
+        defer { target.cancel() }
+        let targetReady = expectation(description: "Redirect destination ready")
+        target.stateUpdateHandler = { if case .ready = $0 { targetReady.fulfill() } }
+        target.start(queue: DispatchQueue(label: "InkOverlayKitTests.ptt-target"))
+        await fulfillment(of: [targetReady], timeout: 5)
+        let targetPort = try XCTUnwrap(target.port).rawValue
+        let initialRequests = StreamCounter()
+        let origin = try makePTTHTTPListener(response: Data(
+            ("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:\(targetPort)/must-not-arrive\r\n" +
+             "Content-Length: 0\r\nConnection: close\r\n\r\n").utf8), received: initialRequests)
+        defer { origin.cancel() }
+        let originReady = expectation(description: "PTT origin ready")
+        origin.stateUpdateHandler = { if case .ready = $0 { originReady.fulfill() } }
+        origin.start(queue: DispatchQueue(label: "InkOverlayKitTests.ptt-origin"))
+        await fulfillment(of: [originReady], timeout: 5)
+        let originPort = try XCTUnwrap(origin.port).rawValue
+        let configuration = VoicePTTConfiguration(baseURL: URL(string: "http://127.0.0.1:\(originPort)")!,
+            headers: ["Authorization": "Bearer synthetic-test-token", "X-Amplifier-Client": "native-test-client"])
+        let injectedSession = URLSession(configuration: .ephemeral) // No session-level redirect policy.
+        defer { injectedSession.invalidateAndCancel() }
+        for (index, session) in [nil, injectedSession].enumerated() {
+            let bridge = VoicePTTBridge(configuration: configuration, session: session)
+            bridge.setActiveCall(id: "call-1")
+            bridge.beginTalking()
+            bridge.commitTurn()
+            try await waitForInk { initialRequests.value == (index + 1) * 2 }
+            try await Task.sleep(for: .milliseconds(250))
+            XCTAssertEqual(redirectedRequests.value, 0, "Credentials must stay at the original host")
+            XCTAssertEqual(initialRequests.value, (index + 1) * 2, "No replay of redirected begin/commit")
+            XCTAssertFalse(bridge.isTalking)
+        }
+    }
+
+    func testPushToTalkComboIsDistinctAndDefaultOffEvenWithHandlersAndPTTFlag() {
+        XCTAssertEqual(InkHotkeyAction.pushToTalk.combo, .pushToTalk)
+        XCTAssertNotEqual(InkHotkeyAction.pushToTalk.combo, InkHotkeyAction.quickInvoke.combo)
+        XCTAssertNotEqual(InkHotkeyAction.pushToTalk.combo, InkHotkeyAction.toggleEditInk.combo)
+        XCTAssertEqual(Set(InkHotkeyAction.allCases.map(\.combo)).count, 3)
+        XCTAssertEqual(HotkeyCombo.pushToTalk.keyCode, UInt32(kVK_Space))
+        XCTAssertEqual(HotkeyCombo.pushToTalk.modifiers, UInt32(optionKey | shiftKey))
+        let suite = "PTTShortcutTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = InkGlobalHotkeyManager()
+        manager.onTrigger = { _ in XCTFail("Disabled key-down") }
+        manager.onRelease = { _ in XCTFail("Disabled key-up") }
+        manager.onCancel = { _ in XCTFail("Disabled cancellation") }
+        XCTAssertFalse(GlobalHotkeyManager.inkShortcutsEnabled(in: defaults))
+        XCTAssertTrue(manager.registeredIDs.isEmpty)
+        XCTAssertTrue(manager.configureInkShortcuts(
+            enabled: GlobalHotkeyManager.inkShortcutsEnabled(in: defaults),
+            quickInvoke: {}, toggleEditInk: {}, registerPushToTalk: true).isEmpty)
+        XCTAssertTrue(manager.registeredIDs.isEmpty)
+    }
+
+    func testPushToTalkRegistrationRequiresCancellationCallback() {
+        let manager = InkGlobalHotkeyManager()
+        defer { manager.unregisterAll() }
+        manager.onTrigger = { _ in }
+        manager.onRelease = { _ in }
+        XCTAssertTrue(manager.configureInkShortcuts(
+            enabled: true, quickInvoke: {}, toggleEditInk: {}, registerPushToTalk: true).isEmpty)
+        XCTAssertEqual(manager.registeredIDs, [
+            InkHotkeyAction.quickInvoke.rawValue, InkHotkeyAction.toggleEditInk.rawValue
+        ])
+
+        manager.onCancel = { _ in }
+        XCTAssertTrue(manager.configureInkShortcuts(
+            enabled: true, quickInvoke: {}, toggleEditInk: {}, registerPushToTalk: true).isEmpty)
+        XCTAssertEqual(manager.registeredIDs, Set(InkHotkeyAction.allCases.map(\.rawValue)))
+    }
+
+    func testCarbonKeyDownAndKeyUpDispatchSeparatelyAndUnregisterCleansUp() throws {
+        var manager: GlobalHotkeyManager? = GlobalHotkeyManager()
+        weak var weakManager = manager
+        var transitions: [String] = []
+        let combo = HotkeyCombo(keyCode: 105, modifiers: UInt32(controlKey | optionKey | cmdKey))
+        guard case .success = manager!.register(
+            id: "synthetic-ptt", combo: combo,
+            onRelease: { transitions.append("up") }, handler: { transitions.append("down") }
+        ) else { throw XCTSkip("Carbon global hotkeys unavailable in this session") }
+        defer { manager?.unregisterAll() }
+        let numericID = try XCTUnwrap(manager?.numericID(for: "synthetic-ptt"))
+        func send(_ kind: Int) throws -> OSStatus {
+            var event: EventRef?
+            XCTAssertEqual(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kind), 0,
+                                       EventAttributes(0), &event), noErr)
+            let eventRef = try XCTUnwrap(event)
+            defer { ReleaseEvent(eventRef) }
+            var id = EventHotKeyID(signature: 0x414D5049 /* AMPI */, id: numericID)
+            XCTAssertEqual(SetEventParameter(eventRef, EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &id), noErr)
+            return SendEventToEventTarget(eventRef, GetApplicationEventTarget())
+        }
+        XCTAssertEqual(try send(kEventHotKeyPressed), noErr)
+        XCTAssertEqual(transitions, ["down"])
+        XCTAssertEqual(try send(kEventHotKeyReleased), noErr)
+        XCTAssertEqual(transitions, ["down", "up"])
+        manager?.unregisterAll()
+        _ = try send(kEventHotKeyPressed)
+        _ = try send(kEventHotKeyReleased)
+        XCTAssertEqual(transitions, ["down", "up"])
+        manager = nil
+        XCTAssertNil(weakManager)
+        let replacement = GlobalHotkeyManager()
+        defer { replacement.unregisterAll() }
+        guard case .success = replacement.register(id: "reused", combo: combo, handler: {}) else {
+            return XCTFail("Cleanup must release the registered combo")
+        }
+    }
+
+    func testCarbonManagersUseDistinctIDsAndDoNotStealUnownedEvents() throws {
+        let first = InkGlobalHotkeyManager()
+        let second = InkGlobalHotkeyManager() // Newest Carbon handler sees events first.
+        defer { first.unregisterAll(); second.unregisterAll() }
+        var transitions: [String] = []
+        for (manager, key, label) in [(first, 105, "first"), (second, 107, "second")] {
+            guard case .success = manager.register(
+                id: label, combo: .init(keyCode: UInt32(key), modifiers: UInt32(controlKey | optionKey | cmdKey)),
+                onRelease: { transitions.append("\(label)-up") },
+                handler: { transitions.append("\(label)-down") }
+            ) else { throw XCTSkip("Carbon global hotkeys unavailable in this session") }
+        }
+        let firstID = try XCTUnwrap(first.numericID(for: "first"))
+        let secondID = try XCTUnwrap(second.numericID(for: "second"))
+        XCTAssertNotEqual(firstID, secondID)
+        XCTAssertEqual(second.dispatch(numericID: firstID, released: false), OSStatus(eventNotHandledErr))
+        XCTAssertEqual(first.dispatch(numericID: secondID, released: false), OSStatus(eventNotHandledErr))
+        XCTAssertTrue(transitions.isEmpty)
+        for (id, label) in [(firstID, "first"), (secondID, "second")] {
+            XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+            XCTAssertEqual(transitions.last, "\(label)-down")
+            XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyReleased), noErr)
+            XCTAssertEqual(transitions.last, "\(label)-up")
+        }
+        XCTAssertEqual(transitions, ["first-down", "first-up", "second-down", "second-up"])
+        XCTAssertEqual(try sendCarbonHotkey(id: UInt32.max, kind: kEventHotKeyPressed),
+                       OSStatus(eventNotHandledErr))
+    }
+
+    func testHeldHotkeyUnregisterAndDisableCancelExactlyOnceWithoutRelease() throws {
+        for cleanup in ["all", "disable", "single"] {
+            let manager = InkGlobalHotkeyManager()
+            defer { manager.unregisterAll() }
+            var pressed: [InkHotkeyAction] = []
+            var released: [InkHotkeyAction] = []
+            var canceled: [InkHotkeyAction] = []
+            manager.onTrigger = { pressed.append($0) }
+            manager.onRelease = { released.append($0) }
+            manager.onCancel = { canceled.append($0) }
+            guard case .success = manager.register(
+                id: InkHotkeyAction.pushToTalk.rawValue,
+                combo: .init(keyCode: 105, modifiers: UInt32(controlKey | optionKey | cmdKey)), handler: {}
+            ) else { throw XCTSkip("Carbon global hotkeys unavailable in this session") }
+            let id = try XCTUnwrap(manager.numericID(for: InkHotkeyAction.pushToTalk.rawValue))
+            XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+            XCTAssertEqual(pressed, [.pushToTalk])
+            switch cleanup {
+            case "disable":
+                _ = manager.configureInkShortcuts(enabled: false, quickInvoke: {}, toggleEditInk: {})
+            case "single": manager.unregister(id: InkHotkeyAction.pushToTalk.rawValue)
+            default: manager.unregisterAll()
+            }
+            XCTAssertEqual(canceled, [.pushToTalk], cleanup)
+            XCTAssertTrue(released.isEmpty)
+            XCTAssertTrue(manager.registeredIDs.isEmpty)
+            XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyReleased),
+                           OSStatus(eventNotHandledErr))
+            manager.unregisterAll()
+            XCTAssertEqual(canceled, [.pushToTalk], "Pressed state must already be empty")
+            XCTAssertTrue(released.isEmpty)
+        }
+    }
+
+    func testUnregisterAllCancelsEveryHeldActionButNotAlreadyReleasedActions() throws {
+        let manager = InkGlobalHotkeyManager()
+        defer { manager.unregisterAll() }
+        var canceled: [InkHotkeyAction] = []
+        var released: [InkHotkeyAction] = []
+        manager.onCancel = { canceled.append($0) }
+        manager.onRelease = { released.append($0) }
+        for (index, action) in InkHotkeyAction.allCases.enumerated() {
+            guard case .success = manager.register(
+                id: action.rawValue, combo: .init(keyCode: UInt32([105, 107, 113][index]),
+                                                modifiers: UInt32(controlKey | optionKey | cmdKey)), handler: {}
+            ) else { throw XCTSkip("Carbon global hotkeys unavailable in this session") }
+            let id = try XCTUnwrap(manager.numericID(for: action.rawValue))
+            XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+            if action == .quickInvoke {
+                XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyReleased), noErr)
+            }
+        }
+        manager.unregisterAll()
+        XCTAssertEqual(Set(canceled), [.toggleEditInk, .pushToTalk])
+        XCTAssertEqual(canceled.count, 2)
+        XCTAssertEqual(released, [.quickInvoke])
+        manager.unregisterAll()
+        XCTAssertEqual(canceled.count, 2)
+    }
+
+    private func sendCarbonHotkey(id numericID: UInt32, kind: Int) throws -> OSStatus {
+        var event: EventRef?
+        XCTAssertEqual(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kind), 0,
+                                   EventAttributes(0), &event), noErr)
+        let eventRef = try XCTUnwrap(event)
+        defer { ReleaseEvent(eventRef) }
+        var id = EventHotKeyID(signature: 0x414D5049 /* AMPI */, id: numericID)
+        XCTAssertEqual(SetEventParameter(eventRef, EventParamName(kEventParamDirectObject),
+            EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &id), noErr)
+        return SendEventToEventTarget(eventRef, GetApplicationEventTarget())
+    }
+
+    func testCarbonDeinitUnregistersWithoutExplicitCleanup() throws {
+        var manager: GlobalHotkeyManager? = GlobalHotkeyManager()
+        weak var weakManager = manager
+        let combo = HotkeyCombo(keyCode: 105, modifiers: UInt32(controlKey | optionKey | shiftKey | cmdKey))
+        guard case .success = manager!.register(id: "lifetime", combo: combo, handler: {}) else {
+            throw XCTSkip("Carbon global hotkeys unavailable in this session")
+        }
+        manager = nil
+        XCTAssertNil(weakManager)
+        let replacement = GlobalHotkeyManager()
+        defer { replacement.unregisterAll() }
+        guard case .success = replacement.register(id: "reused", combo: combo, handler: {}) else {
+            return XCTFail("Deinit must release the registered combo")
+        }
+    }
+
     func testGlobalInkShortcutsDefaultOffAndDisableUnregisters() {
         let suite = "InkShortcutTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -1231,6 +1716,20 @@ private final class StreamCounter: @unchecked Sendable {
 }
 
 #if os(macOS)
+private func makePTTHTTPListener(response: Data, received: StreamCounter) throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    let listener = try NWListener(using: parameters)
+    listener.newConnectionHandler = { connection in
+        connection.start(queue: DispatchQueue(label: "InkOverlayKitTests.ptt-http"))
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, _, _ in
+            received.increment()
+            connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+    return listener
+}
+
 private struct HostInkFixture {
     let url: URL
     let session: URLSession
