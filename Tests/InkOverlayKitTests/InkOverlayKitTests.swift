@@ -288,6 +288,22 @@ final class InkOverlayKitTests: XCTestCase {
         }
     }
 
+    func testLeaseGenerationDecodesAndEncodesWithAndWithoutOptionalGeneration() throws {
+        for (json, expected) in [
+            (#"{"type":"ink.lease","active":true,"generation":7}"#, InkEvent.lease(active: true, generation: 7)),
+            (#"{"type":"ink.lease","active":true}"#, InkEvent.lease(active: true))
+        ] {
+            XCTAssertEqual(try InkCodec.makeDecoder().decode(InkEvent.self, from: Data(json.utf8)), expected)
+            let encoded = try InkCodec.makeEncoder().encode(expected)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            if case .lease(_, let generation) = expected {
+                XCTAssertEqual(body["generation"] as? Int, generation)
+                XCTAssertEqual(body.keys.contains("generation"), generation != nil)
+            }
+            XCTAssertEqual(try InkCodec.makeDecoder().decode(InkEvent.self, from: encoded), expected)
+        }
+    }
+
     // MARK: - LiveStateStream SSE Parser & Backoff
 
     func testFractionalAndWholeSecondWireDates() throws {
@@ -603,6 +619,73 @@ final class InkOverlayKitTests: XCTestCase {
         try fixture.send(.status(nil))
         try await waitForInk { controller.store.transientStatus == nil }
         XCTAssertTrue(controller.store.items.isEmpty)
+    }
+
+    func testHostInkBridgeAppliesClickThroughBeforeAuthenticatedLeaseAcknowledgment() async throws {
+        let fixture = makeHostInkFixture()
+        let controller = InkOverlayController(presentsPanels: false)
+        let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                   controller: controller, session: fixture.session)
+        defer { bridge.stop(); controller.shutdown(); fixture.close() }
+        bridge.start()
+        try await waitForInk { bridge.lastConfirmedWindowIDs != nil }
+        XCTAssertTrue(controller.setMode(.editInk))
+        XCTAssertFalse(controller.overlayPanels.isEmpty)
+        XCTAssertTrue(controller.overlayPanels.values.allSatisfy { !$0.ignoresMouseEvents })
+
+        let applied = StreamCounter()
+        controller.onMenuStateChanged = {
+            guard controller.store.controlLeaseActive else { return }
+            XCTAssertEqual(controller.store.mode, .clickThrough)
+            XCTAssertTrue(controller.overlayPanels.values.allSatisfy(\.ignoresMouseEvents))
+            XCTAssertFalse(controller.toolbarPanel?.isVisible ?? true)
+            XCTAssertTrue(fixture.leaseAcks.isEmpty, "Presentation must finish before the ACK request")
+            applied.increment()
+        }
+        let acknowledged = expectation(description: "ACK observes already-applied click-through")
+        fixture.onLeaseAck {
+            XCTAssertEqual(applied.value, 1, "Every panel must be click-through before sending the ACK")
+            acknowledged.fulfill()
+        }
+        try fixture.send(.lease(active: true, generation: 7))
+        await fulfillment(of: [acknowledged], timeout: 3)
+        let request = try XCTUnwrap(fixture.leaseAcks.first)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.path, "/api/ink/lease-ack")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        for (key, value) in fixture.headers {
+            XCTAssertEqual(request.value(forHTTPHeaderField: key), value)
+        }
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Int])
+        XCTAssertEqual(body, ["generation": 7])
+        controller.onMenuStateChanged = nil
+
+        // Older hosts omit generation: apply the lease but send no ACK.
+        try fixture.send(.lease(active: false))
+        try await waitForInk { !controller.store.controlLeaseActive }
+        XCTAssertEqual(fixture.leaseAcks.count, 1)
+    }
+
+    func testHostInkBridgeLeaseAcknowledgmentFailuresLeaveStreamAndClickThroughIntact() async throws {
+        for (status, error) in [(404, nil), (405, nil), (200, URLError.Code.networkConnectionLost)] {
+            let fixture = makeHostInkFixture()
+            let controller = InkOverlayController(presentsPanels: false)
+            let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                       controller: controller, session: fixture.session)
+            defer { bridge.stop(); controller.shutdown(); fixture.close() }
+            bridge.start()
+            try await waitForInk { bridge.lastConfirmedWindowIDs != nil }
+            fixture.setRegistration(status: status, error: error)
+            try fixture.send(.lease(active: true, generation: 7))
+            try await waitForInk { fixture.leaseAcks.count == 1 }
+            try fixture.send(.status(TransientStatus(id: "after-ack", text: "Connected")))
+            try await waitForInk { controller.store.transientStatus?.id == "after-ack" }
+            XCTAssertTrue(bridge.isConnected)
+            XCTAssertTrue(controller.store.controlLeaseActive)
+            XCTAssertTrue(controller.overlayPanels.values.allSatisfy(\.ignoresMouseEvents))
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(fixture.leaseAcks.count, 1, "Optional ACK must not retry")
+        }
     }
 
     func testHostInkBridgeReconciliationPreservesLocalInkAcrossReconnectAndSessionResync() async throws {
@@ -1154,6 +1237,10 @@ private struct HostInkFixture {
     let headers = ["Authorization": "Bearer synthetic-test-token", "X-Amplifier-Client": "native-test-client"]
     var gets: [URLRequest] { HostInkProtocol.state.requests(url).filter { $0.httpMethod == "GET" } }
     var posts: [URLRequest] { HostInkProtocol.state.requests(url).filter { $0.httpMethod == "POST" } }
+    var leaseAcks: [URLRequest] { posts.filter { $0.url?.path == "/api/ink/lease-ack" } }
+    func onLeaseAck(_ observer: @escaping @Sendable () -> Void) {
+        HostInkProtocol.state.setLeaseAckObserver(url, observer: observer)
+    }
     var cancelledPaths: [String] { HostInkProtocol.state.cancelledPaths(url) }
     func send(_ event: InkEvent) throws {
         let data = try InkCodec.makeEncoder().encode(event)
@@ -1183,12 +1270,19 @@ private final class HostInkProtocol: URLProtocol, @unchecked Sendable {
             var stream: HostInkProtocol?
             var registration: HostInkProtocol?
             var cancelledPaths: [String] = []
+            var leaseAckObserver: (@Sendable () -> Void)?
         }
         private let lock = NSLock()
         private var fixtures: [String: Fixture] = [:]
         func configure(_ url: URL, streamStatus: Int, registrationStatus: Int, holdsRegistration: Bool) {
             lock.withLock { fixtures[url.host!] = Fixture(streamStatus: streamStatus,
                 registrationStatus: registrationStatus, holdsRegistration: holdsRegistration) }
+        }
+        func setLeaseAckObserver(_ url: URL, observer: @escaping @Sendable () -> Void) {
+            lock.withLock { fixtures[url.host!]?.leaseAckObserver = observer }
+        }
+        func leaseAckObserver(_ url: URL) -> (@Sendable () -> Void)? {
+            lock.withLock { fixtures[url.host!]?.leaseAckObserver }
         }
         func setRegistration(_ url: URL, status: Int, error: URLError.Code?) {
             lock.withLock {
@@ -1244,6 +1338,9 @@ private final class HostInkProtocol: URLProtocol, @unchecked Sendable {
         queue.async {
             guard !self.stopped else { return }
             let result = Self.state.record(self.request, stream: self)
+            if self.request.url?.path == "/api/ink/lease-ack" {
+                Self.state.leaseAckObserver(self.request.url!)?()
+            }
             if self.request.httpMethod == "POST", result.hold { return }
             if let error = result.error {
                 self.client?.urlProtocol(self, didFailWithError: URLError(error))

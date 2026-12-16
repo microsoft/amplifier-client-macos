@@ -141,8 +141,11 @@ public final class HostInkBridge {
                 // Reconciliation replaces host ink, never the user's local strokes.
                 for id in hostOwnedItemIDs { controller.store.remove(id: id) }
                 hostOwnedItemIDs.removeAll()
-            case .lease(let active):
+            case .lease(let active, let generation):
+                // MainActor presentation is synchronous: all panels are already
+                // click-through before the host can receive this acknowledgment.
                 controller.setControlLeaseActive(active)
+                if let generation { acknowledgeLease(generation: generation) }
             default:
                 controller.apply(event: inkEvent)
             }
@@ -150,6 +153,17 @@ public final class HostInkBridge {
         case .stateUpdate:
             break
         }
+    }
+
+    private func acknowledgeLease(generation: Int) {
+        var request = URLRequest(url: configuration.baseURL.appendingPathComponent("api/ink/lease-ack"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5
+        for (key, value) in configuration.headers { request.setValue(value, forHTTPHeaderField: key) }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(["generation": generation])
+        // Optional on older hosts. No retry or user-facing error on any failure.
+        session.dataTask(with: request) { _, _, _ in }.resume()
     }
 
     private func cancelRegistration() {
