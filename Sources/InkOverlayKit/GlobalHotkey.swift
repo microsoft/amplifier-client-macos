@@ -110,7 +110,7 @@ public final class GlobalHotkeyManager {
 
     /// Called only for the saved, explicit user preference. Roll back a partial set
     /// on conflict so the menu can accurately report that the shortcuts are unavailable.
-    /// Existing callers never register PTT; it needs a separate opt-in and both callbacks.
+    /// Existing callers never register PTT; it needs a separate opt-in and all three callbacks.
     public func configureInkShortcuts(enabled: Bool, quickInvoke: @escaping @MainActor () -> Void,
                                       toggleEditInk: @escaping @MainActor () -> Void,
                                       registerPushToTalk: Bool = false) -> [String: HotkeyRegistrationError] {
@@ -121,7 +121,7 @@ public final class GlobalHotkeyManager {
             (.quickInvoke, quickInvoke),
             (.toggleEditInk, toggleEditInk)
         ]
-        if registerPushToTalk, onTrigger != nil, onRelease != nil {
+        if registerPushToTalk, onTrigger != nil, onRelease != nil, onCancel != nil {
             shortcuts.append((.pushToTalk, {}))
         }
         for (action, handler) in shortcuts {

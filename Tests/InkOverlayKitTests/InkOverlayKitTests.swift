@@ -1317,6 +1317,38 @@ final class InkOverlayKitTests: XCTestCase {
         }
     }
 
+    func testVoicePTTBusyConflictsDecodeCodeAndErrorWithoutBecomingStaleCalls() async throws {
+        for key in ["code", "error"] {
+            for code in ["response_in_progress", "task_unavailable", "stale_call"] {
+                let body = try JSONEncoder().encode([key: code])
+                let received = StreamCounter()
+                var response = Data(("HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\n" +
+                    "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n").utf8)
+                response.append(body)
+                let listener = try makePTTHTTPListener(response: response, received: received)
+                defer { listener.cancel() }
+                let ready = expectation(description: "PTT conflict origin ready")
+                listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+                listener.start(queue: DispatchQueue(label: "InkOverlayKitTests.ptt-conflict"))
+                await fulfillment(of: [ready], timeout: 5)
+                let port = try XCTUnwrap(listener.port).rawValue
+                let bridge = VoicePTTBridge(configuration: .init(
+                    baseURL: URL(string: "http://127.0.0.1:\(port)")!, headers: [:]))
+                var results: [VoicePTTDeliveryResult] = []
+                bridge.onDeliveryResult = { results.append($0) }
+                bridge.setActiveCall(id: "call-1")
+                bridge.beginTalking()
+                bridge.commitTurn()
+                try await waitForInk { results.count == 2 }
+                let expected: VoicePTTDeliveryResult = code == "stale_call"
+                    ? .staleCall(statusCode: 409) : .busy(code: code)
+                XCTAssertEqual(results, [expected, expected], "\(key): \(code)")
+                XCTAssertEqual(received.value, 2)
+                XCTAssertFalse(bridge.isTalking)
+            }
+        }
+    }
+
     func testVoicePTTRequestsStayFIFOWhileBeginIsDelayedAndBridgeIsReleased() async throws {
         let fixture = makeHostInkFixture(holdsRegistration: true)
         defer { fixture.close() }
@@ -1455,6 +1487,23 @@ final class InkOverlayKitTests: XCTestCase {
             enabled: GlobalHotkeyManager.inkShortcutsEnabled(in: defaults),
             quickInvoke: {}, toggleEditInk: {}, registerPushToTalk: true).isEmpty)
         XCTAssertTrue(manager.registeredIDs.isEmpty)
+    }
+
+    func testPushToTalkRegistrationRequiresCancellationCallback() {
+        let manager = InkGlobalHotkeyManager()
+        defer { manager.unregisterAll() }
+        manager.onTrigger = { _ in }
+        manager.onRelease = { _ in }
+        XCTAssertTrue(manager.configureInkShortcuts(
+            enabled: true, quickInvoke: {}, toggleEditInk: {}, registerPushToTalk: true).isEmpty)
+        XCTAssertEqual(manager.registeredIDs, [
+            InkHotkeyAction.quickInvoke.rawValue, InkHotkeyAction.toggleEditInk.rawValue
+        ])
+
+        manager.onCancel = { _ in }
+        XCTAssertTrue(manager.configureInkShortcuts(
+            enabled: true, quickInvoke: {}, toggleEditInk: {}, registerPushToTalk: true).isEmpty)
+        XCTAssertEqual(manager.registeredIDs, Set(InkHotkeyAction.allCases.map(\.rawValue)))
     }
 
     func testCarbonKeyDownAndKeyUpDispatchSeparatelyAndUnregisterCleansUp() throws {

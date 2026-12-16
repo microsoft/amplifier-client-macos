@@ -23,6 +23,7 @@ public enum VoicePTTDeliveryResult: Equatable, Sendable {
     case accepted(action: String)
     case unsupported(statusCode: Int)
     case staleCall(statusCode: Int)
+    case busy(code: String)
     case unconfirmed(reason: String)
 }
 
@@ -80,6 +81,7 @@ public final class VoicePTTBridge {
         holdTimer = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(duration)) }
             catch { return }
+            guard !Task.isCancelled else { return }
             self?.cancelTurn()
         }
         setTalking(true)
@@ -118,12 +120,19 @@ public final class VoicePTTBridge {
             await previousTask?.value
             let result: VoicePTTDeliveryResult
             do {
-                let (_, response) = try await session.data(for: request, delegate: VoicePTTNoRedirects())
+                let (data, response) = try await session.data(for: request, delegate: VoicePTTNoRedirects())
                 if let response = response as? HTTPURLResponse {
                     switch response.statusCode {
                     case 200..<300: result = .accepted(action: action)
                     case 404, 405: result = .unsupported(statusCode: response.statusCode)
-                    case 409: result = .staleCall(statusCode: response.statusCode)
+                    case 409:
+                        let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                        let code = body?["code"] as? String ?? body?["error"] as? String
+                        if let code, ["response_in_progress", "task_unavailable"].contains(code) {
+                            result = .busy(code: code)
+                        } else {
+                            result = .staleCall(statusCode: response.statusCode)
+                        }
                     default: result = .unconfirmed(reason: "HTTP \(response.statusCode)")
                     }
                 } else {
