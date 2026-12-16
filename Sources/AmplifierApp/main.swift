@@ -1821,7 +1821,7 @@ enum Keychain {
         let detail = conflict
             ? "Push-to-talk shortcut unavailable: " + pushToTalkShortcutFailures.sorted { $0.key < $1.key }
                 .map { "\($0.key): \($0.value)" }.joined(separator: "; ")
-            : "Hold Option-Shift-Space during a push-to-talk voice call in an open workspace. Release to send."
+            : "Hold Option-Shift-Space during a push-to-talk voice call in an open local workspace on this Mac. Release to send."
         for toggle in pushToTalkShortcutMenuItems.allObjects {
             toggle.title = "Enable Push-to-Talk Shortcut (⌥⇧Space)" + (conflict ? " — Unavailable (Conflict)" : "")
             toggle.state = enabled ? .on : .off

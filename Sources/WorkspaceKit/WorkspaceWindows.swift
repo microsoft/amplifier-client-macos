@@ -26,6 +26,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
 /// Presentation over the existing app-owned registry, never another catalog.
 @MainActor public final class WorkspaceWindows {
     private var windows: [WorkspaceWindow] = []
+    private var activeVoicePTTOwners: [WorkspaceWindow] = []
     private var services: [RegisteredService] = []
     private var removingSoftware = false
     private var clearingProfiles = false
@@ -170,23 +171,42 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
         case .cancel: return "window.__amplifierVoicePTT?.cancel?.()"
         }
     }
-    /// Queues evaluation in an existing local workspace view, not proof of an active voice call.
-    /// An app in the foreground never needs to yield focus for the global shortcut.
+    private static func isLocalService(_ service: RegisteredService) -> Bool {
+        service.managedLocal != nil
+            || ["localhost", "127.0.0.1", "::1", "[::1]"].contains(service.endpoint.url.host?.lowercased() ?? "")
+    }
+    static func isLocalVoicePTTEligible(_ controller: WorkspaceWindow, services: [RegisteredService]) -> Bool {
+        !controller.closed && controller.purpose == .work && !controller.retired
+            && services.contains { isLocalService($0) && controller.destination.matches($0) }
+            && controller.webView.url.map(controller.destination.contains) == true
+    }
+    private func cancelVoicePTT(for controller: WorkspaceWindow) {
+        guard activeVoicePTTOwners.contains(where: { $0 === controller }) else { return }
+        activeVoicePTTOwners.removeAll { $0 === controller }
+        if !controller.closed {
+            controller.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: .cancel), completionHandler: nil)
+        }
+    }
+    /// Broadcast begins only to registered local work pages. Terminal actions belong
+    /// to those exact owners, even after focus/Settings/lifecycle admission changes.
+    /// Evaluation is queued, not proof of an active voice call; no focus is taken.
     @discardableResult
     public func dispatchVoicePTT(_ action: WorkspaceVoicePTTAction) -> Bool {
-        guard !removingSoftware, !clearingProfiles, !restarting else { return false }
-        let accepts = { (candidate: WorkspaceWindow) in
-            !candidate.closed && candidate.purpose == .work && !candidate.retired
-                && !candidate.nativeSettingsVisible && !candidate.webView.isHidden
-                && self.services.contains { candidate.destination.matches($0) }
-                && candidate.webView.url.map(candidate.destination.contains) == true
+        let targets: [WorkspaceWindow]
+        switch action {
+        case .begin:
+            guard !removingSoftware, !clearingProfiles, !restarting else { return false }
+            if !activeVoicePTTOwners.isEmpty { dispatchVoicePTT(.cancel) }
+            targets = windows.filter { Self.isLocalVoicePTTEligible($0, services: services) }
+            activeVoicePTTOwners = targets
+        case .commit, .cancel:
+            targets = activeVoicePTTOwners.filter { !$0.closed }
+            activeVoicePTTOwners.removeAll()
         }
-        let ordered = NSApp?.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow } ?? []
-        guard let target = ordered.first(where: { candidate in
-            windows.contains { $0 === candidate } && accepts(candidate)
-        }) ?? windows.first(where: accepts) else { return false }
-        target.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: action), completionHandler: nil)
-        return true
+        for target in targets {
+            target.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: action), completionHandler: nil)
+        }
+        return !targets.isEmpty
     }
     public func openBrowser() { front?.openBrowser(nil) }
     public func showComputers() {
@@ -380,6 +400,9 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
                                          window: reusable, makeLocalSettings: makeLocalSettings, viewID: viewID)
         controller.localMaintenance = { [weak self] service in self?.localMaintenance?(service) == true }
         controller.canClose = { [weak self] in self?.restarting != true || self?.restartCommitted == true }
+        controller.onVoicePTTInvalidation = { [weak self, weak controller] in
+            if let controller { self?.cancelVoicePTT(for: controller) }
+        }
         controller.onClose = { [weak self, weak controller] in
             guard let controller, !controller.hasActiveDownloads else { return }
             self?.windows.removeAll { $0 === controller }
@@ -428,6 +451,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
     private var localSection: WorkspaceSettingsSection?
     private var lastSettingsLayout: String?
     var onClose: (() -> Void)?
+    var onVoicePTTInvalidation: (() -> Void)?
     var onDownloadsChanged: (() -> Void)?
     var onManage: (() -> Void)?
     var onPopup: ((WorkspaceDestination, WKWebViewConfiguration, URL) -> WKWebView?)?
@@ -459,6 +483,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
             reset: purpose == .reset, settings: nativeSettingsVisible ? localSection?.rawValue : nil)
     }
     func restoreRestart(_ state: WorkspaceWindowState, services: [RegisteredService]) {
+        onVoicePTTInvalidation?()
         purpose = state.reset ? .reset : .work
         for saved in state.views where !pages.values.contains(where: { $0.restart.id == saved.id }) {
             guard let destination = saved.destination(in: services) else { continue }
@@ -518,6 +543,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
         onDownloadsChanged?()
     }
     func closeForSoftwareRemoval() {
+        onVoicePTTInvalidation?()
         onClose = nil; onDownloadsChanged = nil; onManage = nil; onPopup = nil
         pages.values.forEach { $0.closeForSoftwareRemoval() }
         retiredDownloadPages.forEach { $0.closeForSoftwareRemoval() }
@@ -661,6 +687,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
             refresh(); return
         }
         let previous = active
+        onVoicePTTInvalidation?()
         previous.cancelChatLaunch()
         settingsRequested = false; clearSettingsPresentation()
         previous.chrome.deactivate(); fallbackChrome()
@@ -688,6 +715,9 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
         content.layoutSubtreeIfNeeded()
     }
     func accepts(_ page: WorkspacePage) -> Bool { !closed && page === active && !page.retired }
+    func invalidateVoicePTT(for page: WorkspacePage) {
+        if page === active { onVoicePTTInvalidation?() }
+    }
     func refresh() {
         window?.title = "Amplifier — " + displayTitle
         for item in computerMenu.items { item.state = item.representedObject as? String == destination.serviceID ? .on : .off }
@@ -788,7 +818,9 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
     }
     @objc func goBack() { if !active.retired { webView.goBack() } }
     @objc func goForward() { if !active.retired { webView.goForward() } }
-    @objc func reloadPage(_ sender: Any?) { if !active.retired { webView.reload() } }
+    @objc func reloadPage(_ sender: Any?) {
+        if !active.retired { onVoicePTTInvalidation?(); webView.reload() }
+    }
     @objc func zoomIn(_ sender: Any?) { webView.pageZoom = min(3, webView.pageZoom + 0.1); active.chrome.updateGeometry() }
     @objc func zoomOut(_ sender: Any?) { webView.pageZoom = max(0.5, webView.pageZoom - 0.1); active.chrome.updateGeometry() }
     @objc func actualSize(_ sender: Any?) { webView.pageZoom = 1; active.chrome.updateGeometry() }
@@ -796,6 +828,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
     func windowDidEnterFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowWillClose(_ notification: Notification) {
+        onVoicePTTInvalidation?()
         closed = true; clearSettingsPresentation(); active.cancelChatLaunch(); active.chrome.deactivate(); onClose?()
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { canClose?() ?? true }
@@ -857,6 +890,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
     func closeForSoftwareRemoval() {
         // The owner checks every page before closing any of them. Do not cancel
         // downloads here: an admitted transition without its callback is busy.
+        owner?.invalidateVoicePTT(for: self)
         cancelChatLaunch(); retired = true; owner = nil; chrome.page = nil
         webView.stopLoading(); webView.navigationDelegate = nil; webView.uiDelegate = nil
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
@@ -896,6 +930,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
     }
     func validate(_ service: RegisteredService?) {
         guard !retired, !destination.matches(service) else { return }
+        owner?.invalidateVoicePTT(for: self)
         cancelChatLaunch(); restart.invalidate()
         chrome.invalidate(); retired = true; webView.stopLoading()
         message("This connection changed. Open Computers in Settings to reconnect. Your other pages are unchanged.")
@@ -970,7 +1005,9 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
         }
         switch WorkspaceNavigation.decide(url, destination: destination, userInitiated: action.navigationType == .linkActivated,
                                           download: action.shouldPerformDownload, source: action.sourceFrame.request.url) {
-        case .workspace: decisionHandler(.allow)
+        case .workspace:
+            owner?.invalidateVoicePTT(for: self)
+            decisionHandler(.allow)
         case .download: expectDownload(); decisionHandler(.download)
         case .browser:
             if activeWindow != nil { NSWorkspace.shared.open(url) }
@@ -988,6 +1025,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
         expectDownload(); decisionHandler(.download)
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        owner?.invalidateVoicePTT(for: self)
         restart.invalidate()
         // A first load may have received a newer native link while starting.
         // A replacement document cancels old offers rather than replaying them.
@@ -1020,6 +1058,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
         chrome.invalidate(); message("Couldn't open this computer. Check its connection, or open it in your browser.")
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        owner?.invalidateVoicePTT(for: self)
         cancelChatLaunch(); documentRevision += 1; chatDocument = nil
         chrome.invalidate()
         message("This window stopped responding. Reload when you're ready; check your chat before sending again.")
