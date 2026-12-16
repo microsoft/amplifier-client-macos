@@ -10,6 +10,7 @@ import ClientCore
         XCTAssertEqual(WorkspaceWindows.voicePTTJavaScript(for: .begin), "window.__amplifierVoicePTT?.begin?.()")
         XCTAssertEqual(WorkspaceWindows.voicePTTJavaScript(for: .commit), "window.__amplifierVoicePTT?.commit?.()")
         XCTAssertEqual(WorkspaceWindows.voicePTTJavaScript(for: .cancel), "window.__amplifierVoicePTT?.cancel?.()")
+        XCTAssertEqual(WorkspaceWindows.voicePTTStateJavaScript, "window.__amplifierVoicePTT?.state?.()")
     }
 
     func testVoicePTTWithoutWorkspaceIsSilentAndNeverOpensAWindow() {
@@ -24,22 +25,27 @@ import ClientCore
         XCTAssertFalse(manager.hasVisibleWindow)
     }
 
-    func testVoicePTTTerminalActionsStayWithAllBeginOwnersAcrossFocusAndSettingsChanges() async throws {
+    func testVoicePTTSelectsOnlyFrontmostActiveCallAndKeepsOwnerAcrossFocusAndSettingsChanges() async throws {
         _ = NSApplication.shared
         for terminal in [WorkspaceVoicePTTAction.commit, .cancel] {
-            let service = try RegisteredService(address: "http://127.0.0.1:8941")
-            let manager = WorkspaceWindows(); manager.update([service])
+            let service = try await voicePTTService()
+            let otherService = try await voicePTTService()
+            let manager = WorkspaceWindows(); manager.update([service, otherService])
             manager.makeLocalSettings = { _ in WorkspaceLocalSettings(view: NSView(), present: { _, _, _ in }) }
             let first = try await openVoicePTTWindow(manager, service: service)
-            let second = try await openVoicePTTWindow(manager, service: service)
+            let second = try await openVoicePTTWindow(manager, service: otherService)
             defer { first.close(); second.close() }
-            first.window?.orderOut(nil); second.window?.makeKeyAndOrderFront(nil)
+            first.window?.makeKeyAndOrderFront(nil)
+            XCTAssertTrue(NSApp.orderedWindows.first === first.window)
             let beforeKeyWindow = NSApp.keyWindow
-            XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+            try await beginVoicePTT(manager, owner: first)
             XCTAssertTrue(NSApp.keyWindow === beforeKeyWindow)
-            XCTAssertFalse(first.window?.isVisible == true, "Broadcast must not raise background windows")
+            let backgroundEvents = try await voicePTTEvents(in: second.webView)
+            XCTAssertEqual(backgroundEvents, [], "A second connected PTT call must never receive begin")
 
             // Neither a new frontmost window nor native Settings can take ownership.
+            second.window?.makeKeyAndOrderFront(nil)
+            XCTAssertTrue(NSApp.orderedWindows.first === second.window)
             let third = try await openVoicePTTWindow(manager, service: service)
             defer { third.close() }
             third.window?.makeKeyAndOrderFront(nil)
@@ -51,21 +57,47 @@ import ClientCore
             let secondEvents = try await voicePTTEvents(in: second.webView)
             let thirdEvents = try await voicePTTEvents(in: third.webView)
             XCTAssertEqual(firstEvents, ["begin", terminal.rawValue])
-            XCTAssertEqual(secondEvents, ["begin", terminal.rawValue])
+            XCTAssertEqual(secondEvents, [], "Focus changes must not redirect the owner's release")
             XCTAssertEqual(thirdEvents, [], "A window opened after begin must never receive its release")
+        }
+    }
+
+    func testVoicePTTSkipsFrontmostWithoutConnectedPTTCallAndSelectsBackgroundOwner() async throws {
+        _ = NSApplication.shared
+        for terminal in [WorkspaceVoicePTTAction.commit, .cancel] {
+            for state in [
+                "{status: 'idle', micMode: 'push_to_talk'}",
+                "{status: 'connected', micMode: 'open_mic'}"
+            ] {
+                let service = try await voicePTTService()
+                let manager = WorkspaceWindows(); manager.update([service])
+                let background = try await openVoicePTTWindow(manager, service: service)
+                let frontmost = try await openVoicePTTWindow(manager, service: service)
+                defer { background.close(); frontmost.close() }
+                _ = try await frontmost.webView.evaluateJavaScript("window.__amplifierVoicePTT.state = () => (\(state)); true;")
+                frontmost.window?.makeKeyAndOrderFront(nil)
+                XCTAssertTrue(NSApp.orderedWindows.first === frontmost.window)
+                try await beginVoicePTT(manager, owner: background)
+                XCTAssertTrue(NSApp.orderedWindows.first === frontmost.window, "Probing must not raise the selected owner")
+                XCTAssertTrue(manager.dispatchVoicePTT(terminal))
+                let backgroundEvents = try await voicePTTEvents(in: background.webView)
+                let frontmostEvents = try await voicePTTEvents(in: frontmost.webView)
+                XCTAssertEqual(backgroundEvents, ["begin", terminal.rawValue])
+                XCTAssertEqual(frontmostEvents, [])
+            }
         }
     }
 
     func testVoicePTTBeginsOnRetainedLocalDocumentBehindNativeSettings() async throws {
         _ = NSApplication.shared
-        let service = try RegisteredService(address: "http://localhost:8941")
+        let service = try await voicePTTService()
         let manager = WorkspaceWindows(); manager.update([service])
         manager.makeLocalSettings = { _ in WorkspaceLocalSettings(view: NSView(), present: { _, _, _ in }) }
         let controller = try await openVoicePTTWindow(manager, service: service)
         defer { controller.close() }
         controller.showNativeSettings(.privacy)
         XCTAssertTrue(controller.nativeSettingsVisible && controller.webView.isHidden)
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await beginVoicePTT(manager, owner: controller)
         XCTAssertTrue(manager.dispatchVoicePTT(.commit))
         let events = try await voicePTTEvents(in: controller.webView)
         XCTAssertEqual(events, ["begin", "commit"])
@@ -73,7 +105,7 @@ import ClientCore
 
     func testVoicePTTRegisteredRemoteHTTPSIsExcludedEvenWhenFrontmostAndSameOrigin() async throws {
         _ = NSApplication.shared
-        let local = try RegisteredService(address: "http://127.0.0.1:8941")
+        let local = try await voicePTTService()
         let remote = try RegisteredService(address: "https://remote.example.com")
         let manager = WorkspaceWindows(); manager.update([local, remote])
         let localWindow = try await openVoicePTTWindow(manager, service: local)
@@ -83,7 +115,7 @@ import ClientCore
         XCTAssertTrue(remoteWindow.webView.url.map(remoteWindow.destination.contains) == true)
         XCTAssertFalse(WorkspaceWindows.isLocalVoicePTTEligible(remoteWindow, services: [local, remote]))
         XCTAssertTrue(WorkspaceWindows.isLocalVoicePTTEligible(localWindow, services: [local, remote]))
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await beginVoicePTT(manager, owner: localWindow)
         XCTAssertTrue(manager.dispatchVoicePTT(.cancel))
         let localEvents = try await voicePTTEvents(in: localWindow.webView)
         let remoteEvents = try await voicePTTEvents(in: remoteWindow.webView)
@@ -95,8 +127,10 @@ import ClientCore
 
     func testVoicePTTEligibilityUsesExactLoopbackHostOrManagedLocalBinding() async throws {
         _ = NSApplication.shared
-        for address in ["http://127.0.0.1:8941", "http://localhost:8941", "http://[::1]:8941",
-                        "https://localhost:8941", "https://127.0.0.1:8941", "https://[::1]:8941",
+        let server = try PresentationServer(); defer { server.stop() }
+        let port = try await server.start()
+        for address in ["http://127.0.0.1:\(port)", "http://localhost:\(port)", "http://[::1]:\(port)",
+                        "https://localhost:\(port)", "https://127.0.0.1:\(port)", "https://[::1]:\(port)",
                         "https://remote.example.com", "https://localhost.example.com", "https://127.0.0.1.example.com"] {
             let service = try RegisteredService(address: address)
             let configuration = WKWebViewConfiguration(); configuration.websiteDataStore = .nonPersistent()
@@ -109,7 +143,7 @@ import ClientCore
             XCTAssertFalse(WorkspaceWindows.isLocalVoicePTTEligible(controller, services: []))
         }
         let local = try ManagedLocalInstallation(root: "/example/installed", home: "/example/data",
-                                                origin: "https://managed.example.test:8941")
+                                                origin: "https://managed.example.test:\(port)")
         var registry = ServiceRegistry()
         let service = try registry.adoptInstalled(local)
         let configuration = WKWebViewConfiguration(); configuration.websiteDataStore = .nonPersistent()
@@ -122,25 +156,95 @@ import ClientCore
 
     func testVoicePTTUnexpectedSecondBeginCancelsPreviousHoldFirst() async throws {
         _ = NSApplication.shared
-        let service = try RegisteredService(address: "http://127.0.0.1:8941")
+        let service = try await voicePTTService()
         let manager = WorkspaceWindows(); manager.update([service])
         let controller = try await openVoicePTTWindow(manager, service: service)
         defer { controller.close() }
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await beginVoicePTT(manager, owner: controller)
+        try await beginVoicePTT(manager, owner: controller)
         XCTAssertTrue(manager.dispatchVoicePTT(.commit))
         let events = try await voicePTTEvents(in: controller.webView)
         XCTAssertEqual(events, ["begin", "cancel", "begin", "commit"])
     }
 
-    func testVoicePTTCloseCancelsBeforeClosingAndLeavesOtherOwnersHeld() async throws {
+    func testVoicePTTReleaseBeforeProbeStartsNeverBegins() async throws {
         _ = NSApplication.shared
-        let service = try RegisteredService(address: "http://127.0.0.1:8941")
+        for terminal in [WorkspaceVoicePTTAction.commit, .cancel] {
+            let service = try await voicePTTService()
+            let manager = WorkspaceWindows(); manager.update([service])
+            let controller = try await openVoicePTTWindow(manager, service: service)
+            defer { controller.close() }
+            XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+            XCTAssertFalse(manager.dispatchVoicePTT(terminal), "A pending probe has no owner to release")
+            let events = try await voicePTTEvents(in: controller.webView)
+            XCTAssertEqual(events, [])
+            try await beginVoicePTT(manager, owner: controller)
+            XCTAssertTrue(manager.dispatchVoicePTT(.cancel))
+            let nextEvents = try await voicePTTEvents(in: controller.webView)
+            XCTAssertEqual(nextEvents, ["begin", "cancel"], "The fenced probe cannot join a later hold")
+        }
+    }
+
+    func testVoicePTTReleaseDuringProbeNeverBeginsOrFallsThroughToBackgroundCall() async throws {
+        _ = NSApplication.shared
+        for terminal in [WorkspaceVoicePTTAction.commit, .cancel] {
+            let service = try await voicePTTService()
+            let manager = WorkspaceWindows(); manager.update([service])
+            let background = try await openVoicePTTWindow(manager, service: service)
+            let frontmost = try await openVoicePTTWindow(manager, service: service)
+            defer { background.close(); frontmost.close() }
+            let released = expectation(description: "Release while WebKit is still evaluating the state probe")
+            let recorder = VoicePTTProbeRecorder {
+                XCTAssertFalse(manager.dispatchVoicePTT(terminal))
+                released.fulfill()
+            }
+            let content = frontmost.webView.configuration.userContentController
+            content.add(recorder, name: "pttProbe")
+            defer { content.removeScriptMessageHandler(forName: "pttProbe") }
+            try await installDelayedVoicePTTProbe(in: frontmost.webView)
+            frontmost.window?.makeKeyAndOrderFront(nil)
+            XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+            await fulfillment(of: [released], timeout: 15)
+            let frontmostEvents = try await voicePTTEvents(in: frontmost.webView)
+            let backgroundEvents = try await voicePTTEvents(in: background.webView)
+            XCTAssertEqual(frontmostEvents, [], "A late connected result must never reopen the mic after release")
+            XCTAssertEqual(backgroundEvents, [], "A canceled probe must not select another call")
+            XCTAssertFalse(manager.dispatchVoicePTT(.commit))
+        }
+    }
+
+    func testVoicePTTRetirementDuringProbeInvalidatesLateResult() async throws {
+        _ = NSApplication.shared
+        let service = try await voicePTTService()
+        let manager = WorkspaceWindows(); manager.update([service])
+        let controller = try await openVoicePTTWindow(manager, service: service)
+        defer { controller.close() }
+        let retired = expectation(description: "Probe target retired before state result")
+        let recorder = VoicePTTProbeRecorder {
+            manager.update([])
+            retired.fulfill()
+        }
+        let content = controller.webView.configuration.userContentController
+        content.add(recorder, name: "pttProbe")
+        defer { content.removeScriptMessageHandler(forName: "pttProbe") }
+        try await installDelayedVoicePTTProbe(in: controller.webView)
+        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        await fulfillment(of: [retired], timeout: 15)
+        let events = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(events, [])
+        XCTAssertTrue(controller.retired)
+        XCTAssertFalse(manager.dispatchVoicePTT(.commit))
+    }
+
+    func testVoicePTTCloseCancelsOnlyOwnerBeforeClosingAndNeverRedirectsToOtherCall() async throws {
+        _ = NSApplication.shared
+        let service = try await voicePTTService()
         let manager = WorkspaceWindows(); manager.update([service])
         let first = try await openVoicePTTWindow(manager, service: service)
         let second = try await openVoicePTTWindow(manager, service: service)
         defer { first.close(); second.close() }
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        first.window?.makeKeyAndOrderFront(nil)
+        try await beginVoicePTT(manager, owner: first)
         let invalidate = first.onVoicePTTInvalidation
         var cancelledBeforeClose = false
         first.onVoicePTTInvalidation = {
@@ -150,21 +254,21 @@ import ClientCore
         first.close()
         XCTAssertTrue(cancelledBeforeClose)
         XCTAssertTrue(first.closed)
-        XCTAssertTrue(manager.dispatchVoicePTT(.commit))
+        XCTAssertFalse(manager.dispatchVoicePTT(.commit))
         let firstEvents = try await voicePTTEvents(in: first.webView)
         let secondEvents = try await voicePTTEvents(in: second.webView)
         XCTAssertEqual(firstEvents, ["begin", "cancel"])
-        XCTAssertEqual(secondEvents, ["begin", "commit"])
+        XCTAssertEqual(secondEvents, [])
         first.onVoicePTTInvalidation = invalidate
     }
 
     func testVoicePTTRetirementCancelsBeforeRetiringAndClearsOwnership() async throws {
         _ = NSApplication.shared
-        let service = try RegisteredService(address: "http://127.0.0.1:8941")
+        let service = try await voicePTTService()
         let manager = WorkspaceWindows(); manager.update([service])
         let controller = try await openVoicePTTWindow(manager, service: service)
         defer { controller.close() }
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await beginVoicePTT(manager, owner: controller)
         let invalidate = controller.onVoicePTTInvalidation
         var cancelledBeforeRetirement = false
         controller.onVoicePTTInvalidation = {
@@ -182,13 +286,13 @@ import ClientCore
 
     func testVoicePTTSwitchCancelsOriginalDocumentNeverRedirectsToReplacement() async throws {
         _ = NSApplication.shared
-        let local = try RegisteredService(address: "http://127.0.0.1:8941")
+        let local = try await voicePTTService()
         let other = try RegisteredService(address: "https://remote.example.com")
         let manager = WorkspaceWindows(); manager.update([local, other])
         let controller = try await openVoicePTTWindow(manager, service: local)
         defer { controller.close() }
         let original = controller.webView
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await beginVoicePTT(manager, owner: controller)
         controller.select(other)
         try await loadVoicePTTDocument(controller.webView, baseURL: controller.destination.url)
         XCTAssertFalse(manager.dispatchVoicePTT(.commit))
@@ -200,11 +304,11 @@ import ClientCore
 
     func testVoicePTTReloadCancelsBeforeReloadAndClearsOwnership() async throws {
         _ = NSApplication.shared
-        let service = try RegisteredService(address: "http://127.0.0.1:8941")
+        let service = try await voicePTTService()
         let manager = WorkspaceWindows(); manager.update([service])
         let controller = try await openVoicePTTWindow(manager, service: service)
         defer { controller.close() }
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await beginVoicePTT(manager, owner: controller)
         let cancel = expectation(description: "Held document received cancel before reload")
         let recorder = VoicePTTCancelRecorder(cancel)
         let content = controller.webView.configuration.userContentController
@@ -222,12 +326,12 @@ import ClientCore
 
     func testVoicePTTSoftwareRemovalCancelsBeforeTearingDownHeldPage() async throws {
         _ = NSApplication.shared
-        let service = try RegisteredService(address: "http://127.0.0.1:8941")
+        let service = try await voicePTTService()
         let manager = WorkspaceWindows(); manager.update([service])
         let controller = try await openVoicePTTWindow(manager, service: service)
         defer { controller.close() }
         let view = controller.webView
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await beginVoicePTT(manager, owner: controller)
         let invalidate = controller.onVoicePTTInvalidation
         var cancelledBeforeTeardown = false
         controller.onVoicePTTInvalidation = {
@@ -246,12 +350,12 @@ import ClientCore
 
     func testVoicePTTTerminalDeliveryIsNotBlockedBySoftwareRemovalAdmission() async throws {
         _ = NSApplication.shared
-        let service = try RegisteredService(address: "http://127.0.0.1:8941")
+        let service = try await voicePTTService()
         for terminal in [WorkspaceVoicePTTAction.commit, .cancel] {
             let manager = WorkspaceWindows(); manager.update([service])
             let controller = try await openVoicePTTWindow(manager, service: service)
             defer { controller.close() }
-            XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+            try await beginVoicePTT(manager, owner: controller)
             XCTAssertFalse(try manager.openSoftwareRemover {
                 XCTAssertFalse(manager.dispatchVoicePTT(.begin))
                 XCTAssertTrue(manager.dispatchVoicePTT(terminal))
@@ -264,7 +368,7 @@ import ClientCore
 
     func testVoicePTTRefusesNonWorkspaceDocumentsResetAndRetiredViews() async throws {
         _ = NSApplication.shared
-        let service = try RegisteredService(address: "http://127.0.0.1:8941")
+        let service = try await voicePTTService()
         let manager = WorkspaceWindows(); manager.update([service])
         let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
         manager.open(service)
@@ -277,9 +381,39 @@ import ClientCore
         controller.purpose = .reset
         XCTAssertFalse(manager.dispatchVoicePTT(.begin))
         controller.purpose = .work
-        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await beginVoicePTT(manager, owner: controller)
         manager.update([])
         XCTAssertFalse(manager.dispatchVoicePTT(.commit))
+    }
+
+    private func voicePTTService() async throws -> RegisteredService {
+        let server = try PresentationServer()
+        addTeardownBlock { server.stop() }
+        let port = try await server.start()
+        return try RegisteredService(address: "http://127.0.0.1:\(port)")
+    }
+
+    private func installDelayedVoicePTTProbe(in view: WKWebView) async throws {
+        _ = try await view.evaluateJavaScript("""
+            window.__amplifierVoicePTT.state = () => {
+                window.webkit.messageHandlers.pttProbe.postMessage('probe');
+                // Keep the result in flight while the native message callback releases
+                // or invalidates the hold. This delay is isolated to the synthetic page.
+                const until = performance.now() + 300;
+                while (performance.now() < until) {}
+                return {status: 'connected', micMode: 'push_to_talk'};
+            };
+            true;
+            """)
+    }
+
+    private func beginVoicePTT(_ manager: WorkspaceWindows, owner: WorkspaceWindow) async throws {
+        let prior = try await voicePTTEvents(in: owner.webView) ?? []
+        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        try await launchEventually(owner.webView) {
+            let events = try await self.voicePTTEvents(in: owner.webView) ?? []
+            return events.count > prior.count && events.last == "begin"
+        }
     }
 
     private func openVoicePTTWindow(_ manager: WorkspaceWindows, service: RegisteredService) async throws -> WorkspaceWindow {
@@ -303,6 +437,7 @@ import ClientCore
             <!doctype html><script>
             window.pttEvents = [];
             window.__amplifierVoicePTT = {
+                state: () => ({status: 'connected', micMode: 'push_to_talk'}),
                 begin: () => { window.pttEvents.push('begin'); },
                 commit: () => { window.pttEvents.push('commit'); },
                 cancel: () => { window.pttEvents.push('cancel'); }
@@ -1346,6 +1481,14 @@ import ClientCore
     init(_ cancelled: XCTestExpectation) { self.cancelled = cancelled }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.body as? String == "cancel" { cancelled.fulfill() }
+    }
+}
+
+@MainActor private final class VoicePTTProbeRecorder: NSObject, WKScriptMessageHandler {
+    let onProbe: () -> Void
+    init(_ onProbe: @escaping () -> Void) { self.onProbe = onProbe }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.body as? String == "probe" { onProbe() }
     }
 }
 #endif

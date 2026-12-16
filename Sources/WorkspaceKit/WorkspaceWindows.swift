@@ -26,7 +26,10 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
 /// Presentation over the existing app-owned registry, never another catalog.
 @MainActor public final class WorkspaceWindows {
     private var windows: [WorkspaceWindow] = []
-    private var activeVoicePTTOwners: [WorkspaceWindow] = []
+    private var activeVoicePTTOwner: WorkspaceWindow?
+    private var voicePTTHoldGeneration: UInt64 = 0
+    private var voicePTTProbeTask: Task<Void, Never>?
+    private weak var voicePTTProbeWindow: WorkspaceWindow?
     private var services: [RegisteredService] = []
     private var removingSoftware = false
     private var clearingProfiles = false
@@ -164,6 +167,7 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
     private var front: WorkspaceWindow? {
         windows.first { $0.window?.isKeyWindow == true } ?? windows.last { $0.window?.isVisible == true }
     }
+    nonisolated static let voicePTTStateJavaScript = "window.__amplifierVoicePTT?.state?.()"
     public nonisolated static func voicePTTJavaScript(for action: WorkspaceVoicePTTAction) -> String {
         switch action {
         case .begin: return "window.__amplifierVoicePTT?.begin?.()"
@@ -181,32 +185,60 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
             && controller.webView.url.map(controller.destination.contains) == true
     }
     private func cancelVoicePTT(for controller: WorkspaceWindow) {
-        guard activeVoicePTTOwners.contains(where: { $0 === controller }) else { return }
-        activeVoicePTTOwners.removeAll { $0 === controller }
-        if !controller.closed {
-            controller.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: .cancel), completionHandler: nil)
-        }
+        guard activeVoicePTTOwner === controller || voicePTTProbeWindow === controller else { return }
+        dispatchVoicePTT(.cancel)
     }
-    /// Broadcast begins only to registered local work pages. Terminal actions belong
-    /// to those exact owners, even after focus/Settings/lifecycle admission changes.
-    /// Evaluation is queued, not proof of an active voice call; no focus is taken.
+    /// Probe registered local work pages frontmost-first and begin on just the first
+    /// connected PTT call. Release fences pending probes and stays with that exact
+    /// owner, even after focus/Settings/lifecycle admission changes. No focus is taken.
     @discardableResult
     public func dispatchVoicePTT(_ action: WorkspaceVoicePTTAction) -> Bool {
-        let targets: [WorkspaceWindow]
         switch action {
         case .begin:
             guard !removingSoftware, !clearingProfiles, !restarting else { return false }
-            if !activeVoicePTTOwners.isEmpty { dispatchVoicePTT(.cancel) }
-            targets = windows.filter { Self.isLocalVoicePTTEligible($0, services: services) }
-            activeVoicePTTOwners = targets
+            if activeVoicePTTOwner != nil || voicePTTProbeTask != nil { dispatchVoicePTT(.cancel) }
+            let eligible = windows.filter { Self.isLocalVoicePTTEligible($0, services: services) }
+            let ordered = NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+                .filter { candidate in eligible.contains { $0 === candidate } }
+            let targets = ordered + eligible.filter { candidate in !ordered.contains { $0 === candidate } }
+            guard !targets.isEmpty else { return false }
+            voicePTTHoldGeneration += 1
+            let gen = voicePTTHoldGeneration
+            voicePTTProbeTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.voicePTTHoldGeneration == gen {
+                        self.voicePTTProbeTask = nil; self.voicePTTProbeWindow = nil
+                    }
+                }
+                for candidate in targets {
+                    guard !Task.isCancelled, self.voicePTTHoldGeneration == gen else { return }
+                    guard Self.isLocalVoicePTTEligible(candidate, services: self.services) else { continue }
+                    let view = candidate.webView
+                    self.voicePTTProbeWindow = candidate
+                    let state = try? await view.evaluateJavaScript(Self.voicePTTStateJavaScript)
+                    guard !Task.isCancelled, self.voicePTTHoldGeneration == gen else { return }
+                    self.voicePTTProbeWindow = nil
+                    guard candidate.webView === view,
+                          Self.isLocalVoicePTTEligible(candidate, services: self.services),
+                          let state = state as? [String: Any],
+                          state["status"] as? String == "connected",
+                          state["micMode"] as? String == "push_to_talk" else { continue }
+                    self.activeVoicePTTOwner = candidate
+                    view.evaluateJavaScript(Self.voicePTTJavaScript(for: .begin), completionHandler: nil)
+                    return
+                }
+            }
+            return true
         case .commit, .cancel:
-            targets = activeVoicePTTOwners.filter { !$0.closed }
-            activeVoicePTTOwners.removeAll()
+            voicePTTHoldGeneration += 1
+            voicePTTProbeTask?.cancel(); voicePTTProbeTask = nil; voicePTTProbeWindow = nil
+            guard let owner = activeVoicePTTOwner else { return false }
+            activeVoicePTTOwner = nil
+            guard !owner.closed else { return false }
+            owner.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: action), completionHandler: nil)
+            return true
         }
-        for target in targets {
-            target.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: action), completionHandler: nil)
-        }
-        return !targets.isEmpty
     }
     public func openBrowser() { front?.openBrowser(nil) }
     public func showComputers() {
