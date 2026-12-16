@@ -1,5 +1,31 @@
 # Contract and host compatibility record
 
+## Native host ink bridge candidate
+
+Based on native `c2541c3d` (PR 118), this additive transport reuses the selected
+local companion connection's successfully attached native identity and exact
+authentication headers, including paired-client namespacing (MR1/MR3). It does
+not attach browser-only registrations, copy web credentials, enable global
+hotkeys, alter web/voice event streams or start a host. Remote registrations
+cannot present local ink.
+
+The host peer must provide authenticated `GET /api/ink/events` and native-bound
+`POST /api/ink/windows`. Window IDs register on connect/change and refresh every
+60 seconds against the host's 120-second TTL. Only this trusted stream applies
+host leases directly; normal wire events still cannot enter Edit Ink (MP1).
+Transient stream/observation failure retains the click-through lease; explicit
+connection retirement cancels the bridge and releases it. HTTP 204/401/403/404/405
+stop SSE without alerts or retries, preserving older-host behavior.
+
+Synthetic URLSession/SSE checks pass all 28 InkOverlayKit tests, including real
+AppKit panel click-through state, registration headers/bodies, reconnection,
+refresh, deduplication and cancellation. Debug build and Swift 6 strict-concurrency
+typechecking pass. The full suite passes 461/462 tests; its unchanged installer
+test `testActualUnlinkedAppleProcessKeepsKernelIdentityAndBootstrapExclusion`
+still fails to read its synthetic input on this host. These are native-candidate
+checks, not qualification against an accepted host peer, installed adoption or
+fresh screen-capture leakage evidence.
+
 ## Quiet desktop checks and cached menu status candidate
 
 Against native baseline `b64d48a405a40173511e5e14c7d4ef6700e6e85c`,

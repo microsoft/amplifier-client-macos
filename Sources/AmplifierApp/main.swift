@@ -124,6 +124,9 @@ enum Keychain {
     private var copyInkViewMenuItem: NSMenuItem?
     private var clearInkViewMenuItem: NSMenuItem?
     private lazy var inkOverlay = InkOverlayController()
+    private var hostInkBridge: HostInkBridge?
+    private weak var hostInkClient: HostClient?
+    private var synchronizingHostInk = false
     private let hotkeys = GlobalHotkeyManager()
     private let globalInkShortcutMenuItems = NSHashTable<NSMenuItem>.weakObjects()
     private var inkShortcutFailures: [String: HotkeyRegistrationError] = [:]
@@ -367,6 +370,8 @@ enum Keychain {
     }
     func applicationWillTerminate(_ notification: Notification) {
         hotkeys.unregisterAll()
+        hostInkBridge?.stop()
+        hostInkBridge = nil
         inkOverlay.shutdown()
         for connection in orderedConnections { connection.stop() }
         clientStore = nil
@@ -403,6 +408,34 @@ enum Keychain {
         state.start(clientID: journal.clientID, token: { address in
             try await Task.detached { try Keychain.read(address) }.value
         })
+    }
+    private func synchronizeHostInkBridge() {
+        guard !synchronizingHostInk else { return }
+        synchronizingHostInk = true
+        defer { synchronizingHostInk = false }
+        // Only the selected, attached local host owns ink on this Mac. Remote
+        // computers and browser-only registrations never gain native authority.
+        guard let state = selected, !state.registration.paused,
+              state.registration.managedLocal != nil ||
+                ["localhost", "127.0.0.1", "[::1]", "::1"].contains(state.registration.endpoint.url.host ?? ""),
+              let client = state.client else {
+            hostInkBridge?.stop()
+            hostInkBridge = nil
+            hostInkClient = nil
+            return
+        }
+        // Keep an established bridge through transient observation failures;
+        // stopping it here would incorrectly release an active host lease.
+        if hostInkClient === client { return }
+        hostInkBridge?.stop()
+        hostInkBridge = nil
+        hostInkClient = nil
+        guard state.connected else { return } // Includes successful native attach + identity check.
+        let bridge = HostInkBridge(configuration: .init(
+            baseURL: client.endpoint.url, headers: client.authenticatedHeaders), controller: inkOverlay)
+        hostInkClient = client
+        hostInkBridge = bridge
+        bridge.start()
     }
     private func receive(_ value: ObservationSnapshot, client: HostClient, state: ServiceConnection) {
         let receiptStates = value.items.compactMap(\.dismissal) + value.sessions.compactMap(\.dismissal)
@@ -829,6 +862,7 @@ enum Keychain {
     }
     private func rebuildMenu() {
         guard item != nil else { return }
+        synchronizeHostInkBridge()
         workspaces.update(registry.services)
         updateSettingsServices()
         updateLocalPresentation()

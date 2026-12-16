@@ -220,7 +220,7 @@ public final class LiveStateStreamClient: @unchecked Sendable {
         return config
     }
 
-    public static func isTerminalHTTPStatus(_ status: Int) -> Bool { [204, 401, 403].contains(status) }
+    public static func isTerminalHTTPStatus(_ status: Int) -> Bool { [204, 401, 403, 404, 405].contains(status) }
 
     deinit {
         stop()
