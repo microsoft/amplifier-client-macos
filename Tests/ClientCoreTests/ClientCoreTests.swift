@@ -70,9 +70,16 @@ final class ClientCoreTests: XCTestCase {
         defer { StubURLProtocol.handler = nil }
         for device in ["a", "a", "b"] {
             let token = "amc_" + String(repeating: device, count: 32) + "." + String(repeating: "s", count: 64)
-            try await HostClient(endpoint: endpoint, token: token, clientID: "mac-existing", configuration: config).attach()
+            let client = HostClient(endpoint: endpoint, token: token, clientID: "mac-existing", configuration: config)
+            try await client.attach()
+            XCTAssertEqual(client.authenticatedHeaders["X-Amplifier-Client"], identities.last)
+            XCTAssertEqual(client.authenticatedHeaders["Authorization"], "Bearer " + token)
         }
-        try await HostClient(endpoint: endpoint, token: "manual-token", clientID: "mac-existing", configuration: config).attach()
+        let manual = HostClient(endpoint: endpoint, token: "manual-token", clientID: "mac-existing", configuration: config)
+        try await manual.attach()
+        XCTAssertEqual(manual.authenticatedHeaders, [
+            "Authorization": "Bearer manual-token", "X-Amplifier-Client": "mac-existing"
+        ])
         XCTAssertEqual(identities[0], identities[1])
         XCTAssertNotEqual(identities[0], identities[2])
         XCTAssertNotEqual(identities[0], identities[3])

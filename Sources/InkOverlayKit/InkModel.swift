@@ -421,7 +421,7 @@ public enum InkEvent: Codable, Equatable, Sendable {
     case clear
     case status(TransientStatus?)
     case mode(InkControlMode)
-    case lease(active: Bool)
+    case lease(active: Bool, generation: Int? = nil)
 
     public var eventType: String {
         switch self {
@@ -435,7 +435,7 @@ public enum InkEvent: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case type, item, id, status, mode, active
+        case type, item, id, status, mode, active, generation
     }
 
     public init(from decoder: Decoder) throws {
@@ -453,7 +453,8 @@ public enum InkEvent: Codable, Equatable, Sendable {
         case "ink.mode":
             self = .mode(try c.decode(InkControlMode.self, forKey: .mode))
         case "ink.lease":
-            self = .lease(active: try c.decode(Bool.self, forKey: .active))
+            self = .lease(active: try c.decode(Bool.self, forKey: .active),
+                          generation: try c.decodeIfPresent(Int.self, forKey: .generation))
         default:
             throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "Unknown InkEvent type: \(type)")
         }
@@ -477,8 +478,9 @@ public enum InkEvent: Codable, Equatable, Sendable {
             }
         case .mode(let mode):
             try c.encode(mode, forKey: .mode)
-        case .lease(let active):
+        case .lease(let active, let generation):
             try c.encode(active, forKey: .active)
+            try c.encodeIfPresent(generation, forKey: .generation)
         }
     }
 }
@@ -805,7 +807,7 @@ public final class InkStore {
             return true
         case .mode(let mode):
             return setMode(mode)
-        case .lease(let active):
+        case .lease(let active, _):
             setControlLeaseActive(active)
             return true
         }

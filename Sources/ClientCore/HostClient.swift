@@ -36,6 +36,11 @@ public final class HostClient {
     private var supportsChatStatus = false
     private var resources: [String: String] = [:]
     private var closed = false
+    /// Reuse this exact attached identity for optional native-host transports.
+    /// In particular, paired credentials namespace clientID during initialization.
+    public var authenticatedHeaders: [String: String] {
+        ["Authorization": "Bearer " + token, "X-Amplifier-Client": clientID]
+    }
     public init(endpoint: Endpoint, token: String, clientID: String,
                 configuration: URLSessionConfiguration = .ephemeral) {
         self.endpoint = endpoint; self.token = token
@@ -92,8 +97,7 @@ public final class HostClient {
             try checkObservationBudget(deadline)
             request.timeoutInterval = min(20, deadline.timeIntervalSinceNow)
         }
-        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        request.setValue(clientID, forHTTPHeaderField: "X-Amplifier-Client")
+        for (key, value) in authenticatedHeaders { request.setValue(value, forHTTPHeaderField: key) }
         request.setValue("delta-v1", forHTTPHeaderField: "X-Amplifier-State-Transport")
         if let body {
             request.httpMethod = "POST"
