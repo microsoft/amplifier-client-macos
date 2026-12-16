@@ -7,6 +7,10 @@ public struct InkPoint: Codable, Equatable, Hashable, Sendable {
     public var x: Double
     public var y: Double
 
+    public var isValid: Bool {
+        x.isFinite && y.isFinite && abs(x) <= 32_768 && abs(y) <= 32_768
+    }
+
     public init(x: Double, y: Double) {
         self.x = x
         self.y = y
@@ -45,6 +49,11 @@ public struct InkRect: Codable, Equatable, Hashable, Sendable {
     public var maxY: Double { y + height }
     public var midX: Double { x + width / 2.0 }
     public var midY: Double { y + height / 2.0 }
+
+    public var isValid: Bool {
+        InkPoint(x: x, y: y).isValid && width.isFinite && height.isFinite
+            && width >= 0 && height >= 0 && width <= 32_768 && height <= 32_768
+    }
 
     public func contains(_ point: InkPoint) -> Bool {
         point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY
@@ -251,6 +260,18 @@ public struct InkItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var ephemeral: Bool
 
     public var isStale: Bool { anchorStatus == .stale }
+
+    /// Validate every drawable coordinate, not only the outer bounding box.
+    public var isValid: Bool {
+        guard bounds.isValid, strokeWidth.isFinite, strokeWidth > 0, strokeWidth <= 256 else { return false }
+        if case .window(_, _, let origin, _) = anchor, !origin.isValid { return false }
+        switch kind {
+        case .arrow(let from, let to, _): return from.isValid && to.isValid
+        case .freehand(let points): return points.allSatisfy(\.isValid)
+        case .diagram(_, let nodes, _): return nodes.allSatisfy { $0.frame.isValid }
+        case .box, .callout: return true
+        }
+    }
 
     public init(
         id: String,
@@ -476,13 +497,23 @@ public enum InkCodec {
 
     public static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let text = try container.decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: text) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            if let date = formatter.date(from: text) { return date }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO-8601 date")
+        }
         return decoder
     }
 }
 
 /// Pure, testable state owner for persistent ink annotations, transient status pills,
 /// window-anchor reconciliation, interactive editing, and control-lease enforcement.
+@MainActor
 public final class InkStore {
     public private(set) var items: [InkItem] = []
     public private(set) var transientStatus: TransientStatus?
@@ -500,13 +531,16 @@ public final class InkStore {
 
     /// Inserts or replaces an ink item. Persistent answer ink (`ephemeral == false`)
     /// never auto-expires across turns and remains until updated, erased, or cleared.
-    public func upsert(_ item: InkItem) {
+    @discardableResult
+    public func upsert(_ item: InkItem) -> Bool {
+        guard item.isValid else { return false }
         if let idx = items.firstIndex(where: { $0.id == item.id }) {
             items[idx] = item
         } else {
             items.append(item)
         }
         onChange?()
+        return true
     }
 
     @discardableResult
@@ -578,7 +612,8 @@ public final class InkStore {
         onChange?()
     }
 
-    /// Whenever a control lease is active, forces `.clickThrough` and blocks `.editInk` until released.
+    /// Host-owned API. Wire events cannot acquire or release the host's control lease.
+    /// Whenever active, forces `.clickThrough` and blocks `.editInk` until released.
     public func setControlLeaseActive(_ active: Bool) {
         var changed = (controlLeaseActive != active)
         controlLeaseActive = active
@@ -601,9 +636,13 @@ public final class InkStore {
     @discardableResult
     public func move(id: String, dx: Double, dy: Double, now: Date = Date()) -> Bool {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
+        guard dx.isFinite, dy.isFinite else { return false }
         guard dx != 0 || dy != 0 else { return true }
-        items[idx].translate(dx: dx, dy: dy)
-        items[idx].updatedAt = now
+        var moved = items[idx]
+        moved.translate(dx: dx, dy: dy)
+        guard moved.isValid else { return false }
+        moved.updatedAt = now
+        items[idx] = moved
         onChange?()
         return true
     }
@@ -611,8 +650,12 @@ public final class InkStore {
     @discardableResult
     public func resize(id: String, to newBounds: InkRect, now: Date = Date()) -> Bool {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
-        items[idx].rescale(to: newBounds)
-        items[idx].updatedAt = now
+        guard newBounds.isValid else { return false }
+        var resized = items[idx]
+        resized.rescale(to: newBounds)
+        guard resized.isValid else { return false }
+        resized.updatedAt = now
+        items[idx] = resized
         onChange?()
         return true
     }
@@ -651,8 +694,7 @@ public final class InkStore {
             updatedAt: now,
             ephemeral: false
         )
-        upsert(item)
-        return item
+        return upsert(item) ? item : nil
     }
 
     /// Reconciles window-anchored items against newly observed window geometry.
@@ -660,7 +702,7 @@ public final class InkStore {
     /// - Closed, off-Space, resized, or scrolled: marks `anchorStatus = .stale` without deleting.
     public func reconcileWindows(_ observedWindows: [ObservedWindowGeometry], now: Date = Date()) {
         var byID: [Int: ObservedWindowGeometry] = [:]
-        for window in observedWindows {
+        for window in observedWindows where window.bounds.isValid {
             byID[window.windowID] = window
         }
 
@@ -709,7 +751,10 @@ public final class InkStore {
             let dx = observed.bounds.x - originBounds.x
             let dy = observed.bounds.y - originBounds.y
             if abs(dx) > 0.01 || abs(dy) > 0.01 {
-                items[idx].translate(dx: dx, dy: dy)
+                var translated = items[idx]
+                translated.translate(dx: dx, dy: dy)
+                guard translated.isValid else { continue }
+                items[idx] = translated
                 changed = true
             }
             let updatedAnchor = InkAnchor.window(windowID: windowID, pid: pid, originBounds: observed.bounds, spaceVisible: true)
@@ -725,17 +770,23 @@ public final class InkStore {
     }
 
     public func exportCopyPayload(id: String? = nil) -> InkCopyPayload? {
+        let scope = id.map { id in items.filter { $0.id == id } } ?? items
+        return exportCopyPayload(items: scope, singleItem: id != nil)
+    }
+
+    /// Every clipboard representation must use this same explicit scope.
+    public func exportCopyPayload(items scope: [InkItem], singleItem: Bool = false) -> InkCopyPayload? {
         let encoder = InkCodec.makeEncoder(prettyPrinted: true)
-        if let id {
-            guard let item = item(id: id),
+        if singleItem {
+            guard let item = scope.first,
                   let data = try? encoder.encode(item),
                   let json = String(data: data, encoding: .utf8) else { return nil }
-            return InkCopyPayload(itemID: id, summaryText: Self.summarize(item), json: json)
+            return InkCopyPayload(itemID: item.id, summaryText: Self.summarize(item), json: json)
         }
-        guard !items.isEmpty,
-              let data = try? encoder.encode(items),
+        guard !scope.isEmpty,
+              let data = try? encoder.encode(scope),
               let json = String(data: data, encoding: .utf8) else { return nil }
-        let summary = items.map(Self.summarize).joined(separator: "\n")
+        let summary = scope.map(Self.summarize).joined(separator: "\n")
         return InkCopyPayload(itemID: nil, summaryText: summary, json: json)
     }
 
@@ -743,8 +794,7 @@ public final class InkStore {
     public func apply(_ event: InkEvent, now: Date = Date()) -> Bool {
         switch event {
         case .upsert(let item):
-            upsert(item)
-            return true
+            return upsert(item)
         case .remove(let id):
             return remove(id: id)
         case .clear:
@@ -758,6 +808,15 @@ public final class InkStore {
         case .lease(let active):
             setControlLeaseActive(active)
             return true
+        }
+    }
+
+    /// Untrusted SSE may downgrade interaction, never capture input or change host leases.
+    @discardableResult
+    public func applyWireEvent(_ event: InkEvent) -> Bool {
+        switch event {
+        case .mode(.editInk), .lease: return false
+        default: return apply(event)
         }
     }
 

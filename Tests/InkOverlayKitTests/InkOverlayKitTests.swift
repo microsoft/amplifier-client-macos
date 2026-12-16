@@ -5,6 +5,7 @@ import XCTest
 import AppKit
 #endif
 
+@MainActor
 final class InkOverlayKitTests: XCTestCase {
     // MARK: - Persistence & Transient Status Invariants
 
@@ -289,6 +290,201 @@ final class InkOverlayKitTests: XCTestCase {
 
     // MARK: - LiveStateStream SSE Parser & Backoff
 
+    func testFractionalAndWholeSecondWireDates() throws {
+        for stamp in ["2026-12-15T18:00:00.123Z", "2026-12-15T18:00:00Z"] {
+            let json = """
+            {"type":"ink.upsert","item":{"id":"dated","kind":{"type":"box"},
+            "bounds":{"x":1,"y":2,"width":50,"height":30},"createdAt":"\(stamp)","updatedAt":"\(stamp)"}}
+            """
+            let event = try InkCodec.makeDecoder().decode(InkEvent.self, from: Data(json.utf8))
+            guard case .upsert(let item) = event else { return XCTFail("Expected ink.upsert") }
+            let formatter = ISO8601DateFormatter()
+            let wholeSecond = try XCTUnwrap(formatter.date(from: "2026-12-15T18:00:00Z"))
+            XCTAssertEqual(item.createdAt.timeIntervalSince(wholeSecond), stamp.contains(".123") ? 0.123 : 0,
+                           accuracy: 0.00001)
+        }
+    }
+
+    func testWireCannotEnterEditModeOrChangeHostLease() throws {
+        let store = InkStore()
+        XCTAssertFalse(store.applyWireEvent(.mode(.editInk)))
+        XCTAssertEqual(store.mode, .clickThrough)
+        XCTAssertFalse(store.applyWireEvent(.lease(active: true)))
+        XCTAssertFalse(store.controlLeaseActive)
+        XCTAssertTrue(store.setMode(.editInk)) // Only the explicit local API enters edit mode.
+        XCTAssertTrue(store.applyWireEvent(.mode(.clickThrough)))
+        XCTAssertEqual(store.mode, .clickThrough)
+        store.setControlLeaseActive(true)
+        XCTAssertFalse(store.applyWireEvent(.lease(active: false)))
+        XCTAssertTrue(store.controlLeaseActive)
+        XCTAssertFalse(store.setMode(.editInk))
+        store.setControlLeaseActive(false)
+        XCTAssertTrue(store.setMode(.editInk))
+        #if os(macOS)
+        let controller = InkOverlayController(store: store, presentsPanels: false)
+        defer { controller.shutdown() }
+        controller.setControlLeaseActive(true)
+        try controller.apply(eventData: Data(#"{"type":"ink.lease","active":false}"#.utf8))
+        try controller.apply(eventData: Data(#"{"type":"ink.mode","mode":"editInk"}"#.utf8))
+        XCTAssertTrue(store.controlLeaseActive)
+        XCTAssertEqual(store.mode, .clickThrough)
+        #endif
+    }
+
+    func testSSEOneByteUTF8CursorCommitAndIncompleteEOF() {
+        var parser = SSEParser()
+        let raw = "id: committed\ndata: 😀 中文 “café”\n\nid: incomplete\ndata: partial"
+        var messages: [SSEMessage] = []
+        for byte in raw.utf8 { messages += parser.feed(Data([byte])) }
+        XCTAssertEqual(messages, [SSEMessage(id: "committed", data: "😀 中文 “café”")])
+        XCTAssertEqual(parser.lastEventID, "committed")
+        XCTAssertTrue(parser.finish().isEmpty)
+        XCTAssertEqual(parser.bufferedByteCount, 0)
+        XCTAssertEqual(parser.lastEventID, "committed")
+        XCTAssertTrue(parser.feed("id: next\ndata: ready\n").isEmpty)
+        XCTAssertEqual(parser.lastEventID, "committed")
+        XCTAssertEqual(parser.feed("\n").first?.id, "next")
+        XCTAssertEqual(parser.lastEventID, "next")
+        XCTAssertTrue(parser.feed("id: cursor-only\n").isEmpty)
+        XCTAssertEqual(parser.lastEventID, "next")
+        XCTAssertTrue(parser.feed("\n").isEmpty)
+        XCTAssertEqual(parser.lastEventID, "cursor-only")
+    }
+
+    func testSSEOversizedFramesAreDroppedBoundedAndRecover() {
+        var parser = SSEParser()
+        _ = parser.feed("id: good\ndata: ok\n\n")
+        _ = parser.feed("id: must-not-commit\n")
+        for _ in 0..<300 { XCTAssertTrue(parser.feed(Data(repeating: 120, count: 1024)).isEmpty) }
+        XCTAssertLessThanOrEqual(parser.bufferedByteCount, SSEParser.maximumEventBytes)
+        XCTAssertTrue(parser.feed("\n\n").isEmpty)
+        XCTAssertEqual(parser.lastEventID, "good")
+        _ = parser.feed("id: huge-frame\n")
+        for _ in 0..<6 {
+            _ = parser.feed("data: " + String(repeating: "x", count: 200_000) + "\n")
+            XCTAssertLessThanOrEqual(parser.bufferedByteCount, SSEParser.maximumEventBytes)
+        }
+        XCTAssertTrue(parser.feed("\n").isEmpty)
+        XCTAssertEqual(parser.lastEventID, "good")
+        XCTAssertEqual(parser.feed("id: recovered\nretry: 1\ndata: safe\n\n").first,
+                       SSEMessage(id: "recovered", data: "safe", retryMilliseconds: 500))
+        XCTAssertEqual(parser.feed("retry: 99999999\ndata: retry\n\n").first?.retryMilliseconds, 60_000)
+        let config = LiveStateStreamConfiguration(url: URL(string: "https://example.invalid/events")!)
+        XCTAssertEqual(config.reconnectDelay(attempt: 0, serverRetryMilliseconds: 1000), 1)
+        XCTAssertEqual(config.reconnectDelay(attempt: 1, serverRetryMilliseconds: 1000), 2)
+        XCTAssertEqual(config.reconnectDelay(attempt: 30, serverRetryMilliseconds: 1000), 15)
+        XCTAssertEqual(LiveStateStreamClient.sessionConfiguration().timeoutIntervalForRequest, 3600)
+        XCTAssertEqual(LiveStateStreamClient.sessionConfiguration().timeoutIntervalForResource, 604_800)
+    }
+
+    func testLiveStreamTerminalHTTPStatusesDoNotReconnect() async throws {
+        for status in [204, 401, 403] {
+            let url = URL(string: "https://example.invalid/\(status)/\(UUID().uuidString)")!
+            let sessionConfig = LiveStateStreamClient.sessionConfiguration()
+            sessionConfig.protocolClasses = [SyntheticStreamProtocol.self]
+            let session = URLSession(configuration: sessionConfig)
+            defer { session.invalidateAndCancel() }
+            let client = LiveStateStreamClient(configuration: .init(url: url), session: session)
+            let stopped = expectation(description: "HTTP \(status)")
+            client.start { event in
+                if event == .disconnected(reason: "HTTP \(status)") { stopped.fulfill() }
+            }
+            await fulfillment(of: [stopped], timeout: 5)
+            for _ in 0..<100 where client.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(client.isRunning)
+            try await Task.sleep(for: .milliseconds(550))
+            XCTAssertEqual(SyntheticStreamProtocol.state.requests(for: url).count, 1)
+        }
+    }
+
+    func testLiveStreamDisconnectReplaysOnlyCompletedCursor() async throws {
+        let url = URL(string: "https://example.invalid/cursor/\(UUID().uuidString)")!
+        let config = LiveStateStreamClient.sessionConfiguration()
+        config.protocolClasses = [SyntheticStreamProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = LiveStateStreamClient(configuration: .init(url: url), session: session)
+        let received = expectation(description: "Completed event")
+        let stopped = expectation(description: "Next request stops")
+        let counter = StreamCounter()
+        client.start { event in
+            switch event {
+            case .stateUpdate(_, let data, _):
+                counter.increment()
+                XCTAssertEqual(data, "complete")
+                received.fulfill()
+            case .disconnected(reason: "HTTP 204"): stopped.fulfill()
+            default: break
+            }
+        }
+        await fulfillment(of: [received, stopped], timeout: 5)
+        client.stop()
+        let requests = SyntheticStreamProtocol.state.requests(for: url)
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.last?.value(forHTTPHeaderField: "Last-Event-ID"), "one")
+        XCTAssertEqual(counter.value, 1) // Incomplete id:two/data never dispatched.
+    }
+
+    func testLiveStreamConcurrentStartStopAndCallbackCancellation() async throws {
+        let config = LiveStateStreamClient.sessionConfiguration()
+        config.protocolClasses = [SyntheticStreamProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = LiveStateStreamClient(configuration: .init(url: URL(string: "https://example.invalid/204/stress")!),
+                                           session: session)
+        let counter = StreamCounter()
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<100 {
+                group.addTask {
+                    client.start { _ in counter.increment() }
+                    client.stop()
+                }
+            }
+        }
+        client.stop()
+        let stoppedCount = counter.value
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(client.isRunning)
+        XCTAssertEqual(counter.value, stoppedCount, "No callbacks after stop returns")
+
+        // A callback may synchronously stop the client without deadlocking.
+        let stoppedInCallback = expectation(description: "Reentrant stop")
+        client.start { _ in
+            client.stop()
+            stoppedInCallback.fulfill()
+        }
+        await fulfillment(of: [stoppedInCallback], timeout: 5)
+        XCTAssertFalse(client.isRunning)
+    }
+
+    func testLiveStreamEmptySuccessDoesNotResetBackoff() async throws {
+        let url = URL(string: "https://example.invalid/empty/\(UUID().uuidString)")!
+        let config = LiveStateStreamClient.sessionConfiguration()
+        config.protocolClasses = [SyntheticStreamProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = LiveStateStreamClient(configuration: .init(url: url), session: session)
+        let stopped = expectation(description: "Three empty successes")
+        let disconnects = StreamCounter()
+        client.start { event in
+            if event == .disconnected(reason: "Stream ended") {
+                disconnects.increment()
+                if disconnects.value == 3 {
+                    client.stop()
+                    stopped.fulfill()
+                }
+            }
+        }
+        await fulfillment(of: [stopped], timeout: 5)
+        defer { client.stop() }
+        let times = SyntheticStreamProtocol.state.times(for: url)
+        XCTAssertEqual(times.count, 3)
+        if times.count == 3 {
+            XCTAssertGreaterThanOrEqual(times[1] - times[0], 0.45)
+            XCTAssertGreaterThanOrEqual(times[2] - times[1], 0.9)
+        }
+    }
+
     func testSSEParserHandlesMultilineCommentsEventTypesIDsAndPartialChunks() throws {
         var parser = SSEParser()
 
@@ -361,7 +557,7 @@ final class InkOverlayKitTests: XCTestCase {
     @MainActor
     func testOverlayControllerDefaultsClickThroughNoneSharingWindowIDsEditModeAndControlLease() throws {
         _ = NSApplication.shared
-        let controller = InkOverlayController()
+        let controller = InkOverlayController(presentsPanels: false)
         defer { controller.shutdown() }
 
         XCTAssertFalse(controller.overlayPanels.isEmpty)
@@ -397,6 +593,8 @@ final class InkOverlayKitTests: XCTestCase {
         // Switch to editInk -> panels accept mouse events and toolbar becomes visible.
         XCTAssertTrue(controller.setMode(.editInk))
         XCTAssertEqual(controller.store.mode, .editInk)
+        XCTAssertTrue(controller.overlayPanels.values.allSatisfy { !$0.isVisible && !$0.isKeyWindow })
+        XCTAssertFalse(controller.toolbarPanel?.isVisible ?? true)
         for panel in controller.overlayPanels.values {
             XCTAssertFalse(panel.ignoresMouseEvents)
             XCTAssertEqual(panel.sharingType, .none)
@@ -416,6 +614,175 @@ final class InkOverlayKitTests: XCTestCase {
         // Release lease -> editInk works again.
         controller.setControlLeaseActive(false)
         XCTAssertTrue(controller.setMode(.editInk))
+    }
+
+    func testMenuNotificationsAreCoalescedAndToolbarPositionSurvivesEdits() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        var changes = 0
+        controller.onMenuStateChanged = { changes += 1 }
+        controller.apply(event: .upsert(InkItem(id: "move", kind: .box(label: nil),
+                                              bounds: InkRect(x: 20, y: 20, width: 50, height: 50))))
+        XCTAssertEqual(changes, 1)
+        XCTAssertTrue(controller.setMode(.editInk))
+        XCTAssertEqual(changes, 2)
+        let toolbar = try XCTUnwrap(controller.toolbarPanel)
+        let dragged = toolbar.frame.origin.applying(CGAffineTransform(translationX: 25, y: -20))
+        toolbar.setFrameOrigin(dragged)
+        for _ in 0..<30 { XCTAssertTrue(controller.store.move(id: "move", dx: 1, dy: 1)) }
+        XCTAssertEqual(changes, 2)
+        XCTAssertEqual(toolbar.frame.origin, dragged)
+        XCTAssertFalse(toolbar.isVisible)
+    }
+
+    func testDisplayProjectionVisibilityHitTestingAndCrossDisplayMovement() throws {
+        let store = InkStore()
+        let primaryFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let leftFrame = InkCanvasView.globalFrame(
+            screenFrame: CGRect(x: -1200, y: 0, width: 1200, height: 800), primaryHeight: 900)
+        let aboveFrame = InkCanvasView.globalFrame(
+            screenFrame: CGRect(x: 0, y: 900, width: 1440, height: 900), primaryHeight: 900)
+        XCTAssertEqual(leftFrame, CGRect(x: -1200, y: 100, width: 1200, height: 800))
+        XCTAssertEqual(aboveFrame, CGRect(x: 0, y: -900, width: 1440, height: 900))
+        func canvas(_ id: UInt32, _ frame: CGRect) -> InkCanvasView {
+            InkCanvasView(frame: CGRect(origin: .zero, size: frame.size), displayID: id,
+                          isPrimaryDisplay: id == 1, displayGlobalFrame: frame, store: store)
+        }
+        let primary = canvas(1, primaryFrame), left = canvas(2, leftFrame), above = canvas(3, aboveFrame)
+        let window = InkAnchor.window(windowID: 42, pid: 1,
+                                      originBounds: InkRect(x: -500, y: 100, width: 600, height: 400), spaceVisible: true)
+        let item = InkItem(id: "left", kind: .box(label: nil),
+                           bounds: InkRect(x: -400, y: 150, width: 100, height: 60), anchor: window)
+        store.upsert(item)
+        XCTAssertTrue(primary.visibleItems.isEmpty)
+        XCTAssertEqual(left.localItem(item).bounds, InkRect(x: 800, y: 50, width: 100, height: 60))
+        XCTAssertEqual(left.hitTestItem(at: CGPoint(x: 810, y: 60))?.id, "left")
+        XCTAssertNil(left.hitTestItem(at: CGPoint(x: 410, y: 60)))
+        XCTAssertEqual(left.itemPoint(fromLocal: CGPoint(x: 810, y: 60), item: item), InkPoint(x: -390, y: 160))
+        store.reconcileWindows([ObservedWindowGeometry(windowID: 42, pid: 1,
+            bounds: InkRect(x: 0, y: -800, width: 600, height: 400))])
+        XCTAssertTrue(left.visibleItems.isEmpty)
+        XCTAssertEqual(above.visibleItems.map(\.id), ["left"])
+        XCTAssertEqual(above.hitTestItem(at: CGPoint(x: 110, y: 160))?.id, "left")
+
+        let crossing = InkItem(id: "cross", kind: .box(label: nil),
+                               bounds: InkRect(x: -50, y: 200, width: 100, height: 50), anchor: window)
+        store.upsert(crossing)
+        XCTAssertTrue(primary.visibleItems.contains { $0.id == "cross" })
+        XCTAssertTrue(left.visibleItems.contains { $0.id == "cross" })
+        XCTAssertEqual(primary.hitTestItem(at: CGPoint(x: 10, y: 220))?.id, "cross")
+        XCTAssertEqual(left.hitTestItem(at: CGPoint(x: 1190, y: 120))?.id, "cross")
+
+        store.upsert(InkItem(id: "default", kind: .box(label: nil),
+                             bounds: InkRect(x: 20, y: 30, width: 40, height: 40)))
+        store.upsert(InkItem(id: "local-left", kind: .box(label: nil),
+                             bounds: InkRect(x: 30, y: 40, width: 40, height: 40), anchor: .display(displayID: 2)))
+        XCTAssertTrue(primary.visibleItems.contains { $0.id == "default" })
+        XCTAssertFalse(left.visibleItems.contains { $0.id == "default" })
+        XCTAssertEqual(left.hitTestItem(at: CGPoint(x: 35, y: 45))?.id, "local-left")
+        XCTAssertFalse(above.visibleItems.contains { $0.id == "local-left" })
+    }
+
+    func testCopyAllUsesExactlyTheDisplayScopeAcrossPNGJSONAndText() throws {
+        let store = InkStore()
+        let canvas = InkCanvasView(frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                                   displayID: 1, store: store)
+        store.upsert(InkItem(id: "here", kind: .callout(text: "Visible"),
+                             bounds: InkRect(x: 10, y: 20, width: 100, height: 50)))
+        store.upsert(InkItem(id: "elsewhere", kind: .callout(text: "Hidden"),
+                             bounds: InkRect(x: 500, y: 500, width: 500, height: 200), anchor: .display(displayID: 2)))
+        let pb = NSPasteboard(name: NSPasteboard.Name("InkScopeTests-\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        XCTAssertEqual(canvas.copyScope().map(\.id), ["here"])
+        XCTAssertTrue(canvas.copyToPasteboard(pasteboard: pb))
+        let json = try XCTUnwrap(pb.string(forType: InkCanvasView.copyJSONPasteboardType))
+        let decoded = try InkCodec.makeDecoder().decode([InkItem].self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.map(\.id), ["here"])
+        let text = try XCTUnwrap(pb.string(forType: .string))
+        XCTAssertTrue(text.contains("Visible"))
+        XCTAssertFalse(text.contains("Hidden"))
+        let png = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(pb.data(forType: .png))))
+        XCTAssertEqual(png.pixelsWide, 312) // (100 + 2*28 padding) * 2
+        XCTAssertEqual(png.pixelsHigh, 212)
+        XCTAssertFalse(canvas.copyToPasteboard(itemID: "elsewhere", pasteboard: pb))
+        XCTAssertEqual(pb.string(forType: .string), text) // Failed copy preserves clipboard.
+    }
+
+    func testWindowDragAndResizeUseTheSameLocalProjectionAsHitTesting() throws {
+        let store = InkStore()
+        let canvas = InkCanvasView(frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+                                   displayID: 2, isPrimaryDisplay: false,
+                                   displayGlobalFrame: CGRect(x: -1200, y: -800, width: 1200, height: 800),
+                                   store: store)
+        store.upsert(InkItem(id: "drag", kind: .box(label: nil),
+            bounds: InkRect(x: -1100, y: -700, width: 100, height: 60),
+            anchor: .window(windowID: 1, pid: 1,
+                            originBounds: InkRect(x: -1200, y: -800, width: 800, height: 600), spaceVisible: true)))
+        store.setMode(.editInk)
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        canvas.mouseDown(with: try mouse(.leftMouseDown, CGPoint(x: 130, y: 125)))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, CGPoint(x: 150, y: 135)))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, CGPoint(x: 150, y: 135)))
+        XCTAssertEqual(store.item(id: "drag")?.bounds, InkRect(x: -1080, y: -690, width: 100, height: 60))
+        // Bottom-right resize handle is local (220,170), while stored bounds remain global.
+        canvas.mouseDown(with: try mouse(.leftMouseDown, CGPoint(x: 220, y: 170)))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, CGPoint(x: 250, y: 195)))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, CGPoint(x: 250, y: 195)))
+        XCTAssertEqual(store.item(id: "drag")?.bounds, InkRect(x: -1080, y: -690, width: 130, height: 85))
+        XCTAssertEqual(canvas.hitTestItem(at: CGPoint(x: 245, y: 190))?.id, "drag")
+        XCTAssertNil(canvas.window) // No visible or key window was needed to test the input path.
+    }
+
+    func testInvalidBoundsAndDrawingCoordinatesRejectedAndRasterCapped() throws {
+        let store = InkStore()
+        var item = InkItem(id: "bad", kind: .box(label: nil), bounds: InkRect(x: 0, y: 0, width: 10, height: 10))
+        for rect in [
+            InkRect(x: .nan, y: 0, width: 10, height: 10),
+            InkRect(x: 0, y: .infinity, width: 10, height: 10),
+            InkRect(x: 0, y: 0, width: 32_769, height: 10),
+            InkRect(x: 0, y: 0, width: -1, height: 10),
+            InkRect(x: 0, y: 0, width: 10, height: -.infinity)
+        ] {
+            item.bounds = rect
+            XCTAssertFalse(store.upsert(item))
+        }
+        XCTAssertTrue(store.items.isEmpty)
+        item.bounds = InkRect(x: 0, y: 0, width: 100, height: 100)
+        item.kind = .arrow(from: InkPoint(x: .nan, y: 0), to: InkPoint(x: 1, y: 1), label: nil)
+        XCTAssertFalse(store.upsert(item))
+        item.kind = .box(label: nil)
+        XCTAssertTrue(store.upsert(item))
+        XCTAssertFalse(store.move(id: "bad", dx: .infinity, dy: 0))
+        XCTAssertFalse(store.resize(id: "bad", to: InkRect(x: 0, y: 0, width: 1e30, height: 50)))
+        XCTAssertEqual(store.item(id: "bad")?.bounds, item.bounds)
+        let raster = try XCTUnwrap(InkCanvasView.rasterSize(for: CGSize(width: 65_536, height: 32_768), scale: 2))
+        XCTAssertEqual(raster.width, 8192)
+        XCTAssertEqual(raster.height, 4096)
+        XCTAssertNil(InkCanvasView.rasterSize(for: CGSize(width: CGFloat.infinity, height: 50), scale: 2))
+        XCTAssertNil(InkCanvasView.rasterSize(for: CGSize(width: 50, height: 50), scale: .nan))
+    }
+
+    func testGlobalInkShortcutsDefaultOffAndDisableUnregisters() {
+        let suite = "InkShortcutTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = GlobalHotkeyManager()
+        XCTAssertFalse(GlobalHotkeyManager.inkShortcutsEnabled(in: defaults))
+        XCTAssertTrue(manager.registeredIDs.isEmpty)
+        let failures = manager.configureInkShortcuts(enabled: GlobalHotkeyManager.inkShortcutsEnabled(in: defaults),
+                                                     quickInvoke: {}, toggleEditInk: {})
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertTrue(manager.registeredIDs.isEmpty)
+        defaults.set(true, forKey: GlobalHotkeyManager.inkPreferenceKey)
+        XCTAssertTrue(GlobalHotkeyManager.inkShortcutsEnabled(in: defaults))
+        // Never claim the real global shortcuts in tests.
+        _ = manager.register(id: "synthetic", combo: HotkeyCombo(keyCode: 105, modifiers: 0x1A00)) {}
+        XCTAssertTrue(manager.configureInkShortcuts(enabled: false, quickInvoke: {}, toggleEditInk: {}).isEmpty)
+        XCTAssertTrue(manager.registeredIDs.isEmpty)
     }
 
     @MainActor
@@ -443,4 +810,45 @@ final class InkOverlayKitTests: XCTestCase {
         }
     }
     #endif
+}
+
+private final class StreamCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
+}
+
+/// In-memory HTTP fixtures: no local server, TCC prompt, user host or network use.
+private final class SyntheticStreamProtocol: URLProtocol, @unchecked Sendable {
+    final class State: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: [URL: [URLRequest]] = [:]
+        private var observedTimes: [URL: [TimeInterval]] = [:]
+        func record(_ request: URLRequest) -> Int {
+            lock.withLock {
+                seen[request.url!, default: []].append(request)
+                observedTimes[request.url!, default: []].append(ProcessInfo.processInfo.systemUptime)
+                return seen[request.url!]!.count
+            }
+        }
+        func requests(for url: URL) -> [URLRequest] { lock.withLock { seen[url] ?? [] } }
+        func times(for url: URL) -> [TimeInterval] { lock.withLock { observedTimes[url] ?? [] } }
+    }
+    static let state = State()
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "example.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let attempt = Self.state.record(request)
+        let route = request.url!.pathComponents[1]
+        let status = route == "empty" ? 200 : (route == "cursor" ? (attempt == 1 ? 200 : 204) : Int(route)!)
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "text/event-stream"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if status == 200 && route == "cursor" {
+            client?.urlProtocol(self, didLoad: Data("id: one\ndata: complete\n\nid: two\ndata: incomplete".utf8))
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

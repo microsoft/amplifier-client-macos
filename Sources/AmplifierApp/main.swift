@@ -125,6 +125,8 @@ enum Keychain {
     private var clearInkViewMenuItem: NSMenuItem?
     private lazy var inkOverlay = InkOverlayController()
     private let hotkeys = GlobalHotkeyManager()
+    private let globalInkShortcutMenuItems = NSHashTable<NSMenuItem>.weakObjects()
+    private var inkShortcutFailures: [String: HotkeyRegistrationError] = [:]
     private var bubblesOpen = false
     private var companionToggleTitle: String {
         defaults.bool(forKey: "hideTempo") ? "Show Desktop Companion" : "Hide Desktop Companion"
@@ -244,14 +246,8 @@ enum Keychain {
         }
         NotificationCenter.default.addObserver(self, selector: #selector(positionBubbles), name: NSWindow.didMoveNotification, object: panel)
         NotificationCenter.default.addObserver(self, selector: #selector(positionBubbles), name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        inkOverlay.onModeChanged = { [weak self] _ in self?.rebuildMenu() }
-        inkOverlay.onStoreChanged = { [weak self] in self?.rebuildMenu() }
-        _ = hotkeys.register(id: "quick-invoke", combo: .quickInvoke) { [weak self] in
-            self?.newQuickMessage()
-        }
-        _ = hotkeys.register(id: "toggle-edit-ink", combo: .toggleEditInk) { [weak self] in
-            self?.toggleEditInk()
-        }
+        inkOverlay.onMenuStateChanged = { [weak self] in self?.rebuildMenu() }
+        configureGlobalInkShortcuts()
         applyAppearance(); rebuildMenu()
         refreshNotificationSettings()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake),
@@ -340,6 +336,7 @@ enum Keychain {
         let clearInk = view.addItem(withTitle: "Clear Ink Overlay", action: #selector(clearInkOverlay), keyEquivalent: "")
         clearInk.target = self
         clearInkViewMenuItem = clearInk
+        addGlobalInkShortcutItem(to: view)
         let window = section("Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
@@ -865,6 +862,7 @@ enum Keychain {
         copyInkMenuItem.target = self; copyInkMenuItem.isEnabled = hasInk
         let clearInkMenuItem = menu.addItem(withTitle: "Clear Ink Overlay", action: #selector(clearInkOverlay), keyEquivalent: "")
         clearInkMenuItem.target = self; clearInkMenuItem.isEnabled = hasInk
+        addGlobalInkShortcutItem(to: menu)
         editInkViewMenuItem?.title = editInkToggleTitle
         editInkViewMenuItem?.isEnabled = !inkOverlay.store.controlLeaseActive
         copyInkViewMenuItem?.isEnabled = hasInk
@@ -915,6 +913,7 @@ enum Keychain {
         copyInk.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil); copyInk.target = self
         let clearInk = menu.addItem(withTitle: "Clear Ink Overlay", action: #selector(clearInkOverlay), keyEquivalent: "")
         clearInk.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil); clearInk.target = self
+        addGlobalInkShortcutItem(to: menu)
         menu.addItem(.separator())
         let settings = menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil); settings.target = self
@@ -1629,13 +1628,42 @@ enum Keychain {
     }
     @objc private func toggleEditInk() {
         _ = inkOverlay.toggleEditMode()
-        rebuildMenu()
     }
     @objc private func copyInkOverlay() {
         _ = inkOverlay.copyInk()
     }
     @objc private func clearInkOverlay() {
         inkOverlay.clearAll()
+    }
+    private func addGlobalInkShortcutItem(to menu: NSMenu) {
+        let toggle = menu.addItem(withTitle: "", action: #selector(toggleGlobalInkShortcuts), keyEquivalent: "")
+        toggle.target = self
+        globalInkShortcutMenuItems.add(toggle)
+        refreshGlobalInkShortcutItems()
+    }
+    private func refreshGlobalInkShortcutItems() {
+        let enabled = GlobalHotkeyManager.inkShortcutsEnabled(in: defaults)
+        let conflict = !inkShortcutFailures.isEmpty
+        let detail = conflict
+            ? "Global shortcuts unavailable: " + inkShortcutFailures.sorted { $0.key < $1.key }
+                .map { "\($0.key): \($0.value)" }.joined(separator: "; ")
+            : "Option-Space: Quick Message; Control-Option-I: Edit Ink. App menu shortcuts always remain available."
+        for toggle in globalInkShortcutMenuItems.allObjects {
+            toggle.title = "Enable Global Ink Shortcuts" + (conflict ? " — Unavailable (Conflict)" : "")
+            toggle.state = enabled ? .on : .off
+            toggle.toolTip = detail
+        }
+    }
+    private func configureGlobalInkShortcuts() {
+        inkShortcutFailures = hotkeys.configureInkShortcuts(
+            enabled: GlobalHotkeyManager.inkShortcutsEnabled(in: defaults),
+            quickInvoke: { [weak self] in self?.newQuickMessage() },
+            toggleEditInk: { [weak self] in self?.toggleEditInk() })
+        refreshGlobalInkShortcutItems()
+    }
+    @objc private func toggleGlobalInkShortcuts() {
+        defaults.set(!GlobalHotkeyManager.inkShortcutsEnabled(in: defaults), forKey: GlobalHotkeyManager.inkPreferenceKey)
+        configureGlobalInkShortcuts() // Disabling unregisters immediately.
         rebuildMenu()
     }
     @objc private func toggleTempo() {

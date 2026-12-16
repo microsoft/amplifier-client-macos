@@ -10,6 +10,8 @@ import CoreGraphics
 public final class InkCanvasView: NSView {
     public let displayID: UInt32
     public var isPrimaryDisplay: Bool
+    /// CoreGraphics/Reach global top-left points (not AppKit's bottom-left screen frame).
+    public var displayGlobalFrame: CGRect
     public let store: InkStore
     public var defaultFreehandColorHex: String = "#F59E0B"
     public var onRequestExitEditMode: (() -> Void)?
@@ -31,9 +33,11 @@ public final class InkCanvasView: NSView {
 
     public static let copyJSONPasteboardType = NSPasteboard.PasteboardType("com.microsoft.amplifier.ink.json")
 
-    public init(frame: NSRect, displayID: UInt32, isPrimaryDisplay: Bool = true, store: InkStore) {
+    public init(frame: NSRect, displayID: UInt32, isPrimaryDisplay: Bool = true,
+                displayGlobalFrame: CGRect? = nil, store: InkStore) {
         self.displayID = displayID
         self.isPrimaryDisplay = isPrimaryDisplay
+        self.displayGlobalFrame = displayGlobalFrame ?? CGRect(origin: .zero, size: frame.size)
         self.store = store
         super.init(frame: frame)
         wantsLayer = true
@@ -58,11 +62,30 @@ public final class InkCanvasView: NSView {
         case .display(let id):
             return id == displayID || (id == 0 && isPrimaryDisplay)
         case .window:
-            if bounds.width > 0 && bounds.height > 0 {
-                return bounds.intersects(item.bounds.cgRect) || isPrimaryDisplay
-            }
-            return isPrimaryDisplay
+            return displayGlobalFrame.intersects(item.bounds.cgRect)
         }
+    }
+
+    /// Display anchors are display-local; window anchors are global top-left.
+    /// Project copies so drawing, hit testing, handles and export share one transform.
+    public func localItem(_ item: InkItem) -> InkItem {
+        var local = item
+        if case .window = item.anchor {
+            local.translate(dx: -displayGlobalFrame.minX, dy: -displayGlobalFrame.minY)
+        }
+        return local
+    }
+
+    public static func globalFrame(screenFrame: CGRect, primaryHeight: CGFloat) -> CGRect {
+        CGRect(x: screenFrame.minX, y: primaryHeight - screenFrame.maxY,
+               width: screenFrame.width, height: screenFrame.height)
+    }
+
+    func itemPoint(fromLocal point: CGPoint, item: InkItem) -> InkPoint {
+        if case .window = item.anchor {
+            return InkPoint(x: point.x + displayGlobalFrame.minX, y: point.y + displayGlobalFrame.minY)
+        }
+        return InkPoint(point)
     }
 
     override public func updateTrackingAreas() {
@@ -91,7 +114,8 @@ public final class InkCanvasView: NSView {
     }
 
     private func drawItems(_ items: [InkItem], in context: CGContext, includeEditChrome: Bool) {
-        for item in items {
+        for source in items {
+            let item = localItem(source)
             context.saveGState()
             if item.isStale {
                 context.setAlpha(0.40)
@@ -368,7 +392,8 @@ public final class InkCanvasView: NSView {
     // MARK: - Hit Testing & Interactive Editing
 
     private func hitTestHandle(at point: CGPoint, for item: InkItem) -> ResizeHandle? {
-        let rect = item.bounds.cgRect
+        guard itemBelongsToDisplay(item) else { return nil }
+        let rect = localItem(item).bounds.cgRect
         for handle in ResizeHandle.allCases {
             if handleRect(handle, for: rect).insetBy(dx: -4, dy: -4).contains(point) {
                 return handle
@@ -377,10 +402,10 @@ public final class InkCanvasView: NSView {
         return nil
     }
 
-    private func hitTestItem(at point: CGPoint) -> InkItem? {
+    public func hitTestItem(at point: CGPoint) -> InkItem? {
         let p = InkPoint(point)
         for item in visibleItems.reversed() {
-            if item.bounds.insetBy(dx: -6, dy: -6).contains(p) {
+            if localItem(item).bounds.insetBy(dx: -6, dy: -6).contains(p) {
                 return item
             }
         }
@@ -440,7 +465,7 @@ public final class InkCanvasView: NSView {
             needsDisplay = true
         case .resizing(let itemID, let handle):
             guard let item = store.item(id: itemID) else { return }
-            let resized = resizedRect(from: item.bounds, handle: handle, dragPoint: InkPoint(point))
+            let resized = resizedRect(from: item.bounds, handle: handle, dragPoint: itemPoint(fromLocal: point, item: item))
             store.resize(id: itemID, to: resized)
             needsDisplay = true
         case .drawingFreehand(var points):
@@ -524,7 +549,7 @@ public final class InkCanvasView: NSView {
     // MARK: - Crisp Retina Image Export & Clipboard Copy
 
     public func renderItemImage(id: String, scale: CGFloat = 2.0) -> NSImage? {
-        guard let item = store.item(id: id) else { return nil }
+        guard let item = visibleItems.first(where: { $0.id == id }) else { return nil }
         return renderImage(for: [item], scale: scale)
     }
 
@@ -536,24 +561,37 @@ public final class InkCanvasView: NSView {
 
     @discardableResult
     public func copyToPasteboard(itemID: String? = nil, pasteboard: NSPasteboard = .general) -> Bool {
-        guard let payload = store.exportCopyPayload(id: itemID) else { return false }
-        let image = itemID.flatMap { renderItemImage(id: $0) } ?? renderAllImage()
+        let scope = copyScope(itemID: itemID)
+        guard let payload = store.exportCopyPayload(items: scope, singleItem: itemID != nil),
+              let image = renderImage(for: scope, scale: 2),
+              let pngData = image.pngData() else { return false }
 
         pasteboard.clearContents()
         let pbItem = NSPasteboardItem()
         pbItem.setString(payload.summaryText, forType: .string)
         pbItem.setString(payload.json, forType: Self.copyJSONPasteboardType)
-        if let pngData = image?.pngData() {
-            pbItem.setData(pngData, forType: .png)
-        }
+        pbItem.setData(pngData, forType: .png)
         return pasteboard.writeObjects([pbItem])
     }
 
+    public func copyScope(itemID: String? = nil) -> [InkItem] {
+        itemID.map { id in visibleItems.filter { $0.id == id } } ?? visibleItems
+    }
+
+    /// Cap before converting to Int or allocating; downscale very large valid scopes.
+    static func rasterSize(for size: CGSize, scale: CGFloat) -> (width: Int, height: Int)? {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+              scale.isFinite, scale > 0 else { return nil }
+        let factor = min(scale, 8192 / size.width, 8192 / size.height)
+        return (max(1, Int(min(8192, ceil(size.width * factor)))),
+                max(1, Int(min(8192, ceil(size.height * factor)))))
+    }
+
     private func renderImage(for items: [InkItem], scale: CGFloat) -> NSImage? {
-        guard let first = items.first else { return nil }
+        guard items.allSatisfy(\.isValid), let first = items.first.map(localItem) else { return nil }
         var union = first.bounds
         for item in items.dropFirst() {
-            union = union.union(item.bounds)
+            union = union.union(localItem(item).bounds)
         }
         let pad = 28.0
         let captureRect = CGRect(
@@ -562,14 +600,12 @@ public final class InkCanvasView: NSView {
             width: max(32.0, union.width + pad * 2.0),
             height: max(32.0, union.height + pad * 2.0)
         )
-        let effectiveScale = max(1.0, scale)
-        let pixelsWide = max(1, Int(ceil(captureRect.width * effectiveScale)))
-        let pixelsHigh = max(1, Int(ceil(captureRect.height * effectiveScale)))
+        guard let raster = Self.rasterSize(for: captureRect.size, scale: scale) else { return nil }
 
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
-            pixelsWide: pixelsWide,
-            pixelsHigh: pixelsHigh,
+            pixelsWide: raster.width,
+            pixelsHigh: raster.height,
             bitsPerSample: 8,
             samplesPerPixel: 4,
             hasAlpha: true,

@@ -33,7 +33,13 @@ public enum HotkeyRegistrationError: Error, Equatable, Sendable {
 /// and surfaces registration conflicts without crashing.
 @MainActor
 public final class GlobalHotkeyManager {
-    private static let signature: OSType = 0x414D5049 // 'AMPI'
+    private nonisolated static let signature: OSType = 0x414D5049 // 'AMPI'
+    public static let inkPreferenceKey = "InkGlobalHotkeysEnabled"
+
+    /// An absent preference is deliberately false; launch must not claim other apps' shortcuts.
+    public static func inkShortcutsEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: inkPreferenceKey)
+    }
 
     private struct Registration {
         let numericID: UInt32
@@ -71,6 +77,25 @@ public final class GlobalHotkeyManager {
 
     public var registeredIDs: Set<String> {
         Set(registrationsByID.keys)
+    }
+
+    /// Called only for the saved, explicit user preference. Roll back a partial pair
+    /// on conflict so the menu can accurately report that the shortcuts are unavailable.
+    public func configureInkShortcuts(enabled: Bool, quickInvoke: @escaping @MainActor () -> Void,
+                                      toggleEditInk: @escaping @MainActor () -> Void) -> [String: HotkeyRegistrationError] {
+        unregisterAll()
+        guard enabled else { return [:] }
+        var failures: [String: HotkeyRegistrationError] = [:]
+        for (id, combo, handler) in [
+            ("quick-invoke", HotkeyCombo.quickInvoke, quickInvoke),
+            ("toggle-edit-ink", HotkeyCombo.toggleEditInk, toggleEditInk)
+        ] {
+            if case .failure(let error) = register(id: id, combo: combo, handler: handler) {
+                failures[id] = error
+            }
+        }
+        if !failures.isEmpty { unregisterAll() }
+        return failures
     }
 
     @discardableResult

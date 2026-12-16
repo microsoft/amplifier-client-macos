@@ -2,6 +2,16 @@
 import AppKit
 import CoreGraphics
 
+/// NotificationCenter removal is thread-safe, including final-owner destruction.
+private final class ScreenObservation: @unchecked Sendable {
+    var token: NSObjectProtocol?
+    func cancel() {
+        if let token { NotificationCenter.default.removeObserver(token) }
+        token = nil
+    }
+    deinit { cancel() }
+}
+
 @MainActor
 private final class InkOverlayPanel: NSPanel {
     var acceptsKeyInEditMode = false
@@ -70,11 +80,20 @@ public final class InkOverlayController {
 
     public var onModeChanged: ((InkControlMode) -> Void)?
     public var onStoreChanged: (() -> Void)?
+    public var onMenuStateChanged: (() -> Void)?
 
     private var statusPillView: StatusPillView?
     private var statusExpiryTimer: Timer?
-    private var screenObserver: NSObjectProtocol?
+    private let screenObservation = ScreenObservation()
+    private let presentsPanels: Bool
     private var lastMode: InkControlMode = .clickThrough
+    private struct MenuState: Equatable {
+        var mode: InkControlMode
+        var controlLeaseActive: Bool
+        var hasItems: Bool
+    }
+    private var lastMenuState: MenuState?
+    private var presentedStatus: TransientStatus?
 
     private var selectButton: NSButton?
     private var drawButton: NSButton?
@@ -82,19 +101,19 @@ public final class InkOverlayController {
     private var eraseButton: NSButton?
     private var clearButton: NSButton?
 
-    public init(store: InkStore = InkStore()) {
-        self.store = store
+    /// Set `presentsPanels: false` for offscreen logic tests: never order or key a panel.
+    public init(store: InkStore? = nil, presentsPanels: Bool = true) {
+        self.store = store ?? InkStore()
+        self.presentsPanels = presentsPanels
         self.store.onChange = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleStoreChanged()
-            }
+            self?.handleStoreChanged()
         }
         syncScreens()
         ensureToolbarPanel()
         ensureStatusPillPanel()
         syncPresentation()
 
-        screenObserver = NotificationCenter.default.addObserver(
+        screenObservation.token = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
@@ -105,6 +124,8 @@ public final class InkOverlayController {
             }
         }
     }
+
+    deinit { screenObservation.cancel() }
 
     /// Returns every active overlay, toolbar, and status pill window ID so Reach's
     /// `SCContentFilter(display:excludingWindows:)` can exclude them reliably.
@@ -129,7 +150,7 @@ public final class InkOverlayController {
         if screens.isEmpty {
             desired.append((displayID: 0, frame: NSRect(x: 0, y: 0, width: 1440, height: 900), isPrimary: true))
         } else {
-            let mainID = Self.displayID(for: NSScreen.main ?? screens[0])
+            let mainID = Self.displayID(for: screens[0])
             for screen in screens {
                 let id = Self.displayID(for: screen)
                 desired.append((displayID: id, frame: screen.frame, isPrimary: id == mainID))
@@ -143,10 +164,13 @@ public final class InkOverlayController {
         }
 
         for entry in desired {
+            let globalFrame = InkCanvasView.globalFrame(
+                screenFrame: entry.frame, primaryHeight: screens.first?.frame.height ?? entry.frame.height)
             if let panel = overlayPanels[entry.displayID], let canvas = canvasViews[entry.displayID] {
                 panel.setFrame(entry.frame, display: false)
                 canvas.frame = NSRect(origin: .zero, size: entry.frame.size)
                 canvas.isPrimaryDisplay = entry.isPrimary
+                canvas.displayGlobalFrame = globalFrame
                 canvas.needsDisplay = true
             } else {
                 let panel = makeOverlayPanel(frame: entry.frame)
@@ -154,6 +178,7 @@ public final class InkOverlayController {
                     frame: NSRect(origin: .zero, size: entry.frame.size),
                     displayID: entry.displayID,
                     isPrimaryDisplay: entry.isPrimary,
+                    displayGlobalFrame: globalFrame,
                     store: store
                 )
                 canvas.autoresizingMask = [.width, .height]
@@ -168,7 +193,10 @@ public final class InkOverlayController {
                 canvasViews[entry.displayID] = canvas
             }
         }
-        positionToolbarPanel()
+        // Keep a user-dragged toolbar unless the display change made it unreachable.
+        if let toolbarPanel, !screens.contains(where: { $0.visibleFrame.contains(toolbarPanel.frame) }) {
+            positionToolbarPanel()
+        }
         positionStatusPillPanel()
     }
 
@@ -194,7 +222,7 @@ public final class InkOverlayController {
     }
 
     public func apply(event: InkEvent) {
-        store.apply(event)
+        store.applyWireEvent(event)
         syncPresentation()
     }
 
@@ -211,17 +239,17 @@ public final class InkOverlayController {
     @discardableResult
     public func copyInk(itemID: String? = nil, pasteboard: NSPasteboard = .general) -> Bool {
         let targetID = itemID ?? store.selectedItemID
-        guard let canvas = primaryCanvas() else { return false }
+        let selectedCanvas = targetID.flatMap { id in
+            canvasViews.values.first { $0.visibleItems.contains(where: { $0.id == id }) }
+        }
+        guard let canvas = selectedCanvas ?? primaryCanvas() else { return false }
         return canvas.copyToPasteboard(itemID: targetID, pasteboard: pasteboard)
     }
 
     public func shutdown() {
         statusExpiryTimer?.invalidate()
         statusExpiryTimer = nil
-        if let screenObserver {
-            NotificationCenter.default.removeObserver(screenObserver)
-            self.screenObserver = nil
-        }
+        screenObservation.cancel()
         for panel in overlayPanels.values {
             panel.orderOut(nil)
             panel.close()
@@ -245,6 +273,7 @@ public final class InkOverlayController {
 
     private func syncPresentation() {
         let isEditing = (store.mode == .editInk) && !store.controlLeaseActive
+        let enteringEdit = isEditing && lastMode != .editInk
         let hasItems = !store.items.isEmpty
 
         for (displayID, panel) in overlayPanels {
@@ -255,7 +284,7 @@ public final class InkOverlayController {
             }
             canvasViews[displayID]?.needsDisplay = true
 
-            if isEditing || hasItems {
+            if presentsPanels && (isEditing || hasItems) {
                 if !panel.isVisible {
                     panel.orderFrontRegardless()
                 }
@@ -267,9 +296,9 @@ public final class InkOverlayController {
         if isEditing {
             ensureToolbarPanel()
             updateToolbarState()
-            positionToolbarPanel()
-            toolbarPanel?.orderFrontRegardless()
-            if let primary = primaryPanel() {
+            if enteringEdit { positionToolbarPanel() }
+            if presentsPanels { toolbarPanel?.orderFrontRegardless() }
+            if enteringEdit, presentsPanels, let primary = primaryPanel() {
                 primary.makeKey()
                 if let canvas = primary.contentView {
                     primary.makeFirstResponder(canvas)
@@ -285,13 +314,20 @@ public final class InkOverlayController {
             lastMode = store.mode
             onModeChanged?(store.mode)
         }
+        let menuState = MenuState(mode: store.mode, controlLeaseActive: store.controlLeaseActive, hasItems: hasItems)
+        if lastMenuState != menuState {
+            lastMenuState = menuState
+            onMenuStateChanged?()
+        }
     }
 
     private func syncStatusPill() {
+        _ = store.pruneExpiredStatus()
+        guard presentedStatus != store.transientStatus else { return }
+        presentedStatus = store.transientStatus
         statusExpiryTimer?.invalidate()
         statusExpiryTimer = nil
 
-        _ = store.pruneExpiredStatus()
         guard let status = store.transientStatus, let pillPanel = statusPillPanel, let pillView = statusPillView else {
             statusPillPanel?.orderOut(nil)
             return
@@ -302,7 +338,7 @@ public final class InkOverlayController {
         pillPanel.sharingType = .none
         pillPanel.ignoresMouseEvents = true
         positionStatusPillPanel()
-        pillPanel.orderFrontRegardless()
+        if presentsPanels { pillPanel.orderFrontRegardless() }
 
         if let expiresAt = status.expiresAt {
             let interval = max(0.05, expiresAt.timeIntervalSinceNow)
@@ -442,7 +478,7 @@ public final class InkOverlayController {
 
     private func positionToolbarPanel() {
         guard let toolbarPanel else { return }
-        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(
             x: visible.midX - toolbarPanel.frame.width / 2.0,
             y: visible.maxY - toolbarPanel.frame.height - 18.0
@@ -452,7 +488,7 @@ public final class InkOverlayController {
 
     private func positionStatusPillPanel() {
         guard let statusPillPanel else { return }
-        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(
             x: visible.maxX - statusPillPanel.frame.width - 18.0,
             y: visible.maxY - statusPillPanel.frame.height - 18.0
@@ -461,14 +497,14 @@ public final class InkOverlayController {
     }
 
     private func primaryPanel() -> NSPanel? {
-        if let main = NSScreen.main, let panel = overlayPanels[Self.displayID(for: main)] {
+        if let main = NSScreen.screens.first, let panel = overlayPanels[Self.displayID(for: main)] {
             return panel
         }
         return overlayPanels.values.first
     }
 
     private func primaryCanvas() -> InkCanvasView? {
-        if let main = NSScreen.main, let canvas = canvasViews[Self.displayID(for: main)] {
+        if let main = NSScreen.screens.first, let canvas = canvasViews[Self.displayID(for: main)] {
             return canvas
         }
         return canvasViews.values.first
