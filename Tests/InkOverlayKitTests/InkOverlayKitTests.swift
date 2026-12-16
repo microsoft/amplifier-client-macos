@@ -1489,6 +1489,82 @@ final class InkOverlayKitTests: XCTestCase {
         XCTAssertTrue(manager.registeredIDs.isEmpty)
     }
 
+    func testInkAndPushToTalkLaunchPreferencesAreIndependentAndDefaultOff() {
+        let suite = "IndependentShortcutTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ink = InkGlobalHotkeyManager(), ptt = InkGlobalHotkeyManager()
+        defer { ink.unregisterAll(); ptt.unregisterAll() }
+        ptt.onTrigger = { _ in XCTFail("Disabled key-down") }
+        ptt.onRelease = { _ in XCTFail("Disabled key-up") }
+        ptt.onCancel = { _ in XCTFail("Disabled cancellation") }
+        XCTAssertFalse(GlobalHotkeyManager.inkShortcutsEnabled(in: defaults))
+        XCTAssertFalse(GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults))
+        XCTAssertTrue(ink.configure(enabled: GlobalHotkeyManager.inkShortcutsEnabled(in: defaults)).isEmpty)
+        XCTAssertTrue(ptt.configure(enabled: GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults),
+                                    registerInkShortcuts: false, registerPushToTalk: true).isEmpty)
+        XCTAssertTrue(ink.registeredIDs.isEmpty)
+        XCTAssertTrue(ptt.registeredIDs.isEmpty)
+        defaults.set(true, forKey: GlobalHotkeyManager.pushToTalkPreferenceKey)
+        XCTAssertTrue(GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults))
+        XCTAssertFalse(GlobalHotkeyManager.inkShortcutsEnabled(in: defaults))
+        defaults.set(false, forKey: GlobalHotkeyManager.pushToTalkPreferenceKey)
+        defaults.set(true, forKey: GlobalHotkeyManager.inkPreferenceKey)
+        XCTAssertTrue(GlobalHotkeyManager.inkShortcutsEnabled(in: defaults))
+        XCTAssertFalse(GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults))
+    }
+
+    func testPTTOnlyConfigurationNeverClaimsInkAndCancelsHeldShortcutOnCleanup() throws {
+        for cleanup in ["disable", "reconfigure", "unregister"] {
+            let manager = InkGlobalHotkeyManager()
+            defer { manager.unregisterAll() }
+            var transitions: [String] = []
+            manager.onTrigger = { transitions.append("begin:\($0.rawValue)") }
+            manager.onRelease = { transitions.append("commit:\($0.rawValue)") }
+            manager.onCancel = { transitions.append("cancel:\($0.rawValue)") }
+            XCTAssertTrue(manager.configure(enabled: true, registerInkShortcuts: false,
+                                            registerPushToTalk: true).isEmpty)
+            XCTAssertEqual(manager.registeredIDs, [InkHotkeyAction.pushToTalk.rawValue])
+            XCTAssertNil(manager.numericID(for: InkHotkeyAction.quickInvoke.rawValue))
+            XCTAssertNil(manager.numericID(for: InkHotkeyAction.toggleEditInk.rawValue))
+            let id = try XCTUnwrap(manager.numericID(for: InkHotkeyAction.pushToTalk.rawValue))
+            XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+            switch cleanup {
+            case "disable":
+                manager.configure(enabled: false, registerInkShortcuts: false, registerPushToTalk: true)
+            case "reconfigure":
+                manager.configure(enabled: true, registerInkShortcuts: false, registerPushToTalk: true)
+            default:
+                manager.unregisterAll()
+            }
+            XCTAssertEqual(transitions, ["begin:push-to-talk", "cancel:push-to-talk"], cleanup)
+            XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyReleased),
+                           OSStatus(eventNotHandledErr))
+            manager.unregisterAll()
+            XCTAssertEqual(transitions, ["begin:push-to-talk", "cancel:push-to-talk"])
+        }
+    }
+
+    func testPTTConflictIsIndependentOfInkRegistrations() {
+        let ink = InkGlobalHotkeyManager(), ptt = InkGlobalHotkeyManager(), conflictingPTT = InkGlobalHotkeyManager()
+        defer { ink.unregisterAll(); ptt.unregisterAll(); conflictingPTT.unregisterAll() }
+        for manager in [ptt, conflictingPTT] {
+            manager.onTrigger = { _ in }
+            manager.onRelease = { _ in }
+            manager.onCancel = { _ in }
+        }
+        XCTAssertTrue(ink.configure(enabled: true).isEmpty)
+        XCTAssertEqual(ink.registeredIDs, [InkHotkeyAction.quickInvoke.rawValue, InkHotkeyAction.toggleEditInk.rawValue])
+        XCTAssertTrue(ptt.configure(enabled: true, registerInkShortcuts: false, registerPushToTalk: true).isEmpty)
+        let failures = conflictingPTT.configure(enabled: true, registerInkShortcuts: false, registerPushToTalk: true)
+        XCTAssertEqual(Set(failures.keys), [InkHotkeyAction.pushToTalk.rawValue])
+        XCTAssertTrue(conflictingPTT.registeredIDs.isEmpty)
+        XCTAssertEqual(ptt.registeredIDs, [InkHotkeyAction.pushToTalk.rawValue])
+        ptt.configure(enabled: false, registerInkShortcuts: false, registerPushToTalk: true)
+        XCTAssertEqual(ink.registeredIDs, [InkHotkeyAction.quickInvoke.rawValue, InkHotkeyAction.toggleEditInk.rawValue])
+        XCTAssertTrue(ptt.registeredIDs.isEmpty)
+    }
+
     func testPushToTalkRegistrationRequiresCancellationCallback() {
         let manager = InkGlobalHotkeyManager()
         defer { manager.unregisterAll() }

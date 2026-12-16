@@ -6,6 +6,110 @@ import ClientCore
 @testable import WorkspaceKit
 
 @MainActor final class WorkspaceWindowsTests: XCTestCase {
+    func testVoicePTTJavaScriptIsFixedForEveryTypedAction() {
+        XCTAssertEqual(WorkspaceWindows.voicePTTJavaScript(for: .begin), "window.__amplifierVoicePTT?.begin?.()")
+        XCTAssertEqual(WorkspaceWindows.voicePTTJavaScript(for: .commit), "window.__amplifierVoicePTT?.commit?.()")
+        XCTAssertEqual(WorkspaceWindows.voicePTTJavaScript(for: .cancel), "window.__amplifierVoicePTT?.cancel?.()")
+    }
+
+    func testVoicePTTWithoutWorkspaceIsSilentAndNeverOpensAWindow() {
+        _ = NSApplication.shared
+        let manager = WorkspaceWindows()
+        manager.manageConnections = { XCTFail("PTT must not prompt for a connection") }
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        XCTAssertFalse(manager.dispatchVoicePTT(.begin))
+        XCTAssertFalse(manager.dispatchVoicePTT(.commit))
+        XCTAssertFalse(manager.dispatchVoicePTT(.cancel))
+        XCTAssertEqual(Set(NSApp.windows.map(ObjectIdentifier.init)), prior)
+        XCTAssertFalse(manager.hasVisibleWindow)
+    }
+
+    func testVoicePTTDispatchesToFrontmostWorkspaceAndFallsBackWithoutTakingFocus() async throws {
+        _ = NSApplication.shared
+        let (service, _) = try destination()
+        let manager = WorkspaceWindows(); manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+        manager.open(service)
+        let first = try XCTUnwrap(owned().first)
+        manager.open(service, newWindow: true)
+        let second = try XCTUnwrap(owned().first { $0 !== first })
+        for window in [first, second] {
+            try await loadVoicePTTDocument(window.webView, baseURL: window.destination.url)
+        }
+        second.window?.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        XCTAssertTrue(manager.dispatchVoicePTT(.commit))
+        let secondEvents = try await voicePTTEvents(in: second.webView)
+        let firstEvents = try await voicePTTEvents(in: first.webView)
+        XCTAssertEqual(secondEvents, ["begin", "commit"])
+        XCTAssertEqual(firstEvents, [])
+
+        first.window?.orderOut(nil); second.window?.orderOut(nil)
+        let beforeKeyWindow = NSApp.keyWindow
+        XCTAssertTrue(manager.dispatchVoicePTT(.cancel))
+        let fallbackEvents = try await voicePTTEvents(in: first.webView)
+        XCTAssertEqual(fallbackEvents, ["cancel"])
+        XCTAssertTrue(NSApp.keyWindow === beforeKeyWindow)
+        XCTAssertFalse(first.window?.isVisible == true)
+        XCTAssertFalse(second.window?.isVisible == true)
+    }
+
+    func testVoicePTTRefusesNonWorkspaceDocumentsResetAndRetiredViews() async throws {
+        _ = NSApplication.shared
+        let (service, _) = try destination()
+        let manager = WorkspaceWindows(); manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        manager.open(service)
+        let controller = try XCTUnwrap(NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+            .compactMap { $0.windowController as? WorkspaceWindow }.first)
+        defer { controller.close() }
+        try await loadDocument(controller.webView) // about:blank is not a host workspace.
+        XCTAssertFalse(manager.dispatchVoicePTT(.begin))
+        try await loadVoicePTTDocument(controller.webView, baseURL: controller.destination.url)
+        controller.purpose = .reset
+        XCTAssertFalse(manager.dispatchVoicePTT(.begin))
+        controller.purpose = .work
+        XCTAssertTrue(manager.dispatchVoicePTT(.begin))
+        manager.update([])
+        XCTAssertFalse(manager.dispatchVoicePTT(.commit))
+    }
+
+    private func loadVoicePTTDocument(_ view: WKWebView, baseURL: URL) async throws {
+        view.stopLoading()
+        let prior = view.navigationDelegate
+        let loaded = expectation(description: "Synthetic PTT document loaded")
+        let delegate = DocumentLoad(loaded)
+        view.navigationDelegate = delegate
+        defer { view.navigationDelegate = prior }
+        delegate.onlyNavigation = view.loadHTMLString("""
+            <!doctype html><script>
+            window.pttEvents = [];
+            window.__amplifierVoicePTT = {
+                begin: () => { window.pttEvents.push('begin'); },
+                commit: () => { window.pttEvents.push('commit'); },
+                cancel: () => { window.pttEvents.push('cancel'); }
+            };
+            </script>
+            """, baseURL: baseURL)
+        await fulfillment(of: [loaded], timeout: 15)
+        if let error = delegate.error { throw error }
+    }
+
+    private func voicePTTEvents(in view: WKWebView) async throws -> [String]? {
+        // Use WebKit's completion API just as the native dispatch does.
+        try await withCheckedThrowingContinuation { reply in
+            view.evaluateJavaScript("window.pttEvents") { value, error in
+                if let error { reply.resume(throwing: error) }
+                else { reply.resume(returning: value as? [String]) }
+            }
+        }
+    }
+
     func destination(identity: String = "synthetic-host") throws -> (RegisteredService, WorkspaceDestination) {
         var service = try RegisteredService(address: "https://workspace.example.test:8941", name: "Test computer")
         service.hostIdentity = identity
@@ -1011,9 +1115,14 @@ import ClientCore
 @MainActor private final class DocumentLoad: NSObject, WKNavigationDelegate {
     let finished: XCTestExpectation
     var error: Error?
+    var onlyNavigation: WKNavigation?
     init(_ finished: XCTestExpectation) { self.finished = finished }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished.fulfill() }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard onlyNavigation == nil || onlyNavigation === navigation else { return }
+        finished.fulfill()
+    }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard onlyNavigation == nil || onlyNavigation === navigation else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }
         self.error = error; finished.fulfill()
     }

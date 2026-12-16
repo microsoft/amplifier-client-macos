@@ -130,6 +130,9 @@ enum Keychain {
     private let hotkeys = GlobalHotkeyManager()
     private let globalInkShortcutMenuItems = NSHashTable<NSMenuItem>.weakObjects()
     private var inkShortcutFailures: [String: HotkeyRegistrationError] = [:]
+    private let pttHotkeys = GlobalHotkeyManager()
+    private let pushToTalkShortcutMenuItems = NSHashTable<NSMenuItem>.weakObjects()
+    private var pushToTalkShortcutFailures: [String: HotkeyRegistrationError] = [:]
     private var bubblesOpen = false
     private var companionToggleTitle: String {
         defaults.bool(forKey: "hideTempo") ? "Show Desktop Companion" : "Hide Desktop Companion"
@@ -254,6 +257,7 @@ enum Keychain {
         NotificationCenter.default.addObserver(self, selector: #selector(positionBubbles), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         inkOverlay.onMenuStateChanged = { [weak self] in self?.rebuildMenu() }
         configureGlobalInkShortcuts()
+        configurePushToTalkShortcut()
         applyAppearance(); rebuildMenu()
         refreshNotificationSettings()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake),
@@ -372,6 +376,7 @@ enum Keychain {
         return menu
     }
     func applicationWillTerminate(_ notification: Notification) {
+        pttHotkeys.unregisterAll() // A held shortcut cancels; it must never commit on quit.
         hotkeys.unregisterAll()
         hostInkBridge?.stop()
         hostInkBridge = nil
@@ -1780,6 +1785,10 @@ enum Keychain {
         toggle.target = self
         globalInkShortcutMenuItems.add(toggle)
         refreshGlobalInkShortcutItems()
+        let ptt = menu.addItem(withTitle: "", action: #selector(togglePushToTalkShortcut), keyEquivalent: "")
+        ptt.target = self
+        pushToTalkShortcutMenuItems.add(ptt)
+        refreshPushToTalkShortcutItems()
     }
     private func refreshGlobalInkShortcutItems() {
         let enabled = GlobalHotkeyManager.inkShortcutsEnabled(in: defaults)
@@ -1804,6 +1813,40 @@ enum Keychain {
     @objc private func toggleGlobalInkShortcuts() {
         defaults.set(!GlobalHotkeyManager.inkShortcutsEnabled(in: defaults), forKey: GlobalHotkeyManager.inkPreferenceKey)
         configureGlobalInkShortcuts() // Disabling unregisters immediately.
+        rebuildMenu()
+    }
+    private func refreshPushToTalkShortcutItems() {
+        let enabled = GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults)
+        let conflict = !pushToTalkShortcutFailures.isEmpty
+        let detail = conflict
+            ? "Push-to-talk shortcut unavailable: " + pushToTalkShortcutFailures.sorted { $0.key < $1.key }
+                .map { "\($0.key): \($0.value)" }.joined(separator: "; ")
+            : "Hold Option-Shift-Space during a push-to-talk voice call in an open workspace. Release to send."
+        for toggle in pushToTalkShortcutMenuItems.allObjects {
+            toggle.title = "Enable Push-to-Talk Shortcut (⌥⇧Space)" + (conflict ? " — Unavailable (Conflict)" : "")
+            toggle.state = enabled ? .on : .off
+            toggle.toolTip = detail
+        }
+    }
+    private func configurePushToTalkShortcut() {
+        pttHotkeys.onTrigger = { [weak self] action in
+            if action == .pushToTalk { self?.workspaces.dispatchVoicePTT(.begin) }
+        }
+        pttHotkeys.onRelease = { [weak self] action in
+            if action == .pushToTalk { self?.workspaces.dispatchVoicePTT(.commit) }
+        }
+        pttHotkeys.onCancel = { [weak self] action in
+            if action == .pushToTalk { self?.workspaces.dispatchVoicePTT(.cancel) }
+        }
+        pushToTalkShortcutFailures = pttHotkeys.configure(
+            enabled: GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults),
+            registerInkShortcuts: false, registerPushToTalk: true)
+        refreshPushToTalkShortcutItems()
+    }
+    @objc private func togglePushToTalkShortcut() {
+        defaults.set(!GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults),
+                     forKey: GlobalHotkeyManager.pushToTalkPreferenceKey)
+        configurePushToTalkShortcut() // Disabling while held sends cancel, not commit.
         rebuildMenu()
     }
     @objc private func toggleTempo() {

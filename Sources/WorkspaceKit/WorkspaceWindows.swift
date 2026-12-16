@@ -4,6 +4,10 @@ import WebKit
 import CryptoKit
 import ClientCore
 
+public enum WorkspaceVoicePTTAction: String, Sendable {
+    case begin, commit, cancel
+}
+
 /// One shared Settings renderer, with existing native owners behind a closed interface.
 @MainActor public struct WorkspaceLocalSettings {
     public let view: NSView
@@ -158,6 +162,31 @@ import ClientCore
     }
     private var front: WorkspaceWindow? {
         windows.first { $0.window?.isKeyWindow == true } ?? windows.last { $0.window?.isVisible == true }
+    }
+    public nonisolated static func voicePTTJavaScript(for action: WorkspaceVoicePTTAction) -> String {
+        switch action {
+        case .begin: return "window.__amplifierVoicePTT?.begin?.()"
+        case .commit: return "window.__amplifierVoicePTT?.commit?.()"
+        case .cancel: return "window.__amplifierVoicePTT?.cancel?.()"
+        }
+    }
+    /// Queues evaluation in an existing local workspace view, not proof of an active voice call.
+    /// An app in the foreground never needs to yield focus for the global shortcut.
+    @discardableResult
+    public func dispatchVoicePTT(_ action: WorkspaceVoicePTTAction) -> Bool {
+        guard !removingSoftware, !clearingProfiles, !restarting else { return false }
+        let accepts = { (candidate: WorkspaceWindow) in
+            !candidate.closed && candidate.purpose == .work && !candidate.retired
+                && !candidate.nativeSettingsVisible && !candidate.webView.isHidden
+                && self.services.contains { candidate.destination.matches($0) }
+                && candidate.webView.url.map(candidate.destination.contains) == true
+        }
+        let ordered = NSApp?.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow } ?? []
+        guard let target = ordered.first(where: { candidate in
+            windows.contains { $0 === candidate } && accepts(candidate)
+        }) ?? windows.first(where: accepts) else { return false }
+        target.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: action), completionHandler: nil)
+        return true
     }
     public func openBrowser() { front?.openBrowser(nil) }
     public func showComputers() {
