@@ -1,3 +1,9 @@
+# Amplifier for Mac 0.1.31
+
+Adds an opt-in, default-off global Push-to-Talk shortcut (`⌥⇧Space`) wired to local Amplifier workspaces so you can hold to talk and release to send while working across desktop apps without changing existing keyboard shortcuts or voice defaults.
+
+Includes the native screen-ink overlay bridge (`InkOverlayKit` / `HostInkBridge`) and synchronized click-through lease acknowledgement for Desktop Copilot. Your existing chats, settings and saved connections stay in place.
+
 # Amplifier for Mac 0.1.30
 
 One smaller, universal download now works on Apple silicon and Intel Macs.
