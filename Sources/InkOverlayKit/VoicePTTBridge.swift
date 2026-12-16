@@ -4,11 +4,26 @@ import Foundation
 public struct VoicePTTConfiguration: Equatable, Sendable {
     public var baseURL: URL
     public var headers: [String: String]
+    public var maxHoldDuration: TimeInterval {
+        didSet { maxHoldDuration = Self.boundedHoldDuration(maxHoldDuration) }
+    }
 
-    public init(baseURL: URL, headers: [String: String]) {
+    public init(baseURL: URL, headers: [String: String], maxHoldDuration: TimeInterval = 60.0) {
         self.baseURL = baseURL
         self.headers = headers
+        self.maxHoldDuration = Self.boundedHoldDuration(maxHoldDuration)
     }
+
+    private static func boundedHoldDuration(_ duration: TimeInterval) -> TimeInterval {
+        duration.isFinite ? max(1.0, duration) : 60.0
+    }
+}
+
+public enum VoicePTTDeliveryResult: Equatable, Sendable {
+    case accepted(action: String)
+    case unsupported(statusCode: Int)
+    case staleCall(statusCode: Int)
+    case unconfirmed(reason: String)
 }
 
 /// Also supplied per task so an injected test/consumer session cannot redirect credentials.
@@ -27,9 +42,12 @@ public final class VoicePTTBridge {
     public private(set) var activeCallID: String?
     public private(set) var isTalking = false
     public var onTalkingChanged: (@MainActor (Bool) -> Void)?
+    public var onDeliveryResult: (@MainActor (VoicePTTDeliveryResult) -> Void)?
 
     private let session: URLSession
     private let ownsSession: Bool
+    private var inFlightTask: Task<Void, Never>?
+    private var holdTimer: Task<Void, Never>?
 
     public init(configuration: VoicePTTConfiguration, session: URLSession? = nil) {
         self.configuration = configuration
@@ -42,19 +60,28 @@ public final class VoicePTTBridge {
     }
 
     deinit {
-        if ownsSession { session.invalidateAndCancel() }
+        holdTimer?.cancel()
+        if ownsSession { session.finishTasksAndInvalidate() }
     }
 
     public func setActiveCall(id: String?) {
         let id = id?.isEmpty == false ? id : nil
         guard id != activeCallID else { return }
+        // Cancel against the old ID before rebinding; never leave the old mic open
+        // or commit a held turn into the new call.
+        cancelTurn()
         activeCallID = id
-        // Switching calls while a key is held must never commit into the new call.
-        setTalking(false)
     }
 
     public func beginTalking() {
-        guard activeCallID != nil else { return }
+        guard let callID = activeCallID, !isTalking else { return }
+        enqueue(action: "begin", callID: callID)
+        let duration = configuration.maxHoldDuration
+        holdTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(duration)) }
+            catch { return }
+            self?.cancelTurn()
+        }
         setTalking(true)
     }
 
@@ -70,17 +97,42 @@ public final class VoicePTTBridge {
     private func finishTurn(action: String) {
         guard isTalking else { return }
         let callID = activeCallID
+        holdTimer?.cancel()
+        holdTimer = nil
+        if let callID { enqueue(action: action, callID: callID) }
         setTalking(false)
-        guard let callID else { return }
+    }
+
+    private func enqueue(action: String, callID: String) {
         var request = URLRequest(url: configuration.baseURL.appendingPathComponent("api/voice/ptt"))
         request.httpMethod = "POST"
         request.timeoutInterval = 5
         for (key, value) in configuration.headers { request.setValue(value, forHTTPHeaderField: key) }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONEncoder().encode(["id": callID, "action": action])
-        // This route is optional. Never alert or replay an uncertain commit/cancel.
-        Task { [session] in
-            _ = try? await session.data(for: request, delegate: VoicePTTNoRedirects())
+        let previousTask = inFlightTask
+        // One FIFO across call switches too. Retain this transport until queued
+        // terminal requests finish; teardown must not drop a pending cancel/commit.
+        // This route is optional: report once, never alert or replay uncertainty.
+        inFlightTask = Task {
+            await previousTask?.value
+            let result: VoicePTTDeliveryResult
+            do {
+                let (_, response) = try await session.data(for: request, delegate: VoicePTTNoRedirects())
+                if let response = response as? HTTPURLResponse {
+                    switch response.statusCode {
+                    case 200..<300: result = .accepted(action: action)
+                    case 404, 405: result = .unsupported(statusCode: response.statusCode)
+                    case 409: result = .staleCall(statusCode: response.statusCode)
+                    default: result = .unconfirmed(reason: "HTTP \(response.statusCode)")
+                    }
+                } else {
+                    result = .unconfirmed(reason: "Non-HTTP response")
+                }
+            } catch {
+                result = .unconfirmed(reason: "Transport error (\((error as NSError).code))")
+            }
+            onDeliveryResult?(result)
         }
     }
 }

@@ -61,6 +61,7 @@ public final class GlobalHotkeyManager {
 
     public var onTrigger: (@MainActor (InkHotkeyAction) -> Void)?
     public var onRelease: (@MainActor (InkHotkeyAction) -> Void)?
+    public var onCancel: (@MainActor (InkHotkeyAction) -> Void)?
 
     /// An absent preference is deliberately false; launch must not claim other apps' shortcuts.
     public static func inkShortcutsEnabled(in defaults: UserDefaults = .standard) -> Bool {
@@ -98,7 +99,8 @@ public final class GlobalHotkeyManager {
     private let storage = CarbonStorage()
     private var registrationsByID: [String: Registration] = [:]
     private var idByNumeric: [UInt32: String] = [:]
-    private var nextNumericID: UInt32 = 1
+    private static var nextNumericID: UInt32 = 1
+    private var activePressedActions: Set<InkHotkeyAction> = []
 
     public init() {}
 
@@ -125,8 +127,7 @@ public final class GlobalHotkeyManager {
         for (action, handler) in shortcuts {
             if case .failure(let error) = register(
                 id: action.rawValue, combo: action.combo,
-                onRelease: { [weak self] in self?.onRelease?(action) },
-                handler: { [weak self] in handler(); self?.onTrigger?(action) }
+                handler: handler
             ) {
                 failures[action.rawValue] = error
             }
@@ -149,8 +150,8 @@ public final class GlobalHotkeyManager {
             return .failure(.systemRegistrationFailed(installError))
         }
 
-        let numericID = nextNumericID
-        nextNumericID &+= 1
+        let numericID = Self.nextNumericID
+        Self.nextNumericID += 1
         let hotKeyID = EventHotKeyID(signature: Self.signature, id: numericID)
         var hotKeyRef: EventHotKeyRef?
         let status = RegisterEventHotKey(
@@ -173,6 +174,9 @@ public final class GlobalHotkeyManager {
     }
 
     public func unregister(id: String) {
+        if let action = InkHotkeyAction(rawValue: id), activePressedActions.remove(action) != nil {
+            onCancel?(action)
+        }
         guard let registration = registrationsByID.removeValue(forKey: id) else { return }
         idByNumeric.removeValue(forKey: registration.numericID)
         if let ref = storage.hotKeyRefs.removeValue(forKey: registration.numericID) {
@@ -181,6 +185,9 @@ public final class GlobalHotkeyManager {
     }
 
     public func unregisterAll() {
+        let heldActions = activePressedActions
+        activePressedActions.removeAll()
+        for action in heldActions { onCancel?(action) }
         registrationsByID.removeAll()
         idByNumeric.removeAll()
         storage.teardown()
@@ -215,10 +222,9 @@ public final class GlobalHotkeyManager {
                 let released = GetEventKind(event) == UInt32(kEventHotKeyReleased)
                 // Application-target Carbon events run on the main event loop.
                 // Dispatch synchronously so a quick down/up cannot be reordered.
-                MainActor.assumeIsolated {
+                return MainActor.assumeIsolated {
                     manager.dispatch(numericID: id, released: released)
                 }
-                return noErr
             },
             eventSpecs.count,
             &eventSpecs,
@@ -230,10 +236,25 @@ public final class GlobalHotkeyManager {
         return nil
     }
 
-    private func dispatch(numericID: UInt32, released: Bool) {
-        guard let id = idByNumeric[numericID], let registration = registrationsByID[id] else { return }
-        if released { registration.releaseHandler?() }
-        else { registration.handler() }
+    // Internal access also lets regression tests address real Carbon registrations
+    // without assuming a process-global numeric ID.
+    func numericID(for id: String) -> UInt32? { registrationsByID[id]?.numericID }
+
+    func dispatch(numericID: UInt32, released: Bool) -> OSStatus {
+        guard let id = idByNumeric[numericID], let registration = registrationsByID[id] else {
+            return OSStatus(eventNotHandledErr)
+        }
+        let action = InkHotkeyAction(rawValue: id)
+        if released {
+            if let action { activePressedActions.remove(action) }
+            registration.releaseHandler?()
+            if let action { onRelease?(action) }
+        } else {
+            if let action { activePressedActions.insert(action) }
+            registration.handler()
+            if let action { onTrigger?(action) }
+        }
+        return noErr
     }
 }
 #endif
