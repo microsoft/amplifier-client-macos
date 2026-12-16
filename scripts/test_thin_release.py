@@ -177,7 +177,7 @@ class ThinMacReleaseTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/thin-release.yml").read_text()
         for required in ('[[ "$UNIFIED_REF" =~ ^[0-9a-f]{40}$ ]]',
                          "hdiutil attach", "codesign --verify --deep --strict", "spctl --assess",
-                         "lipo -verify_arch x86_64 arm64", "CFBundleShortVersionString CFBundleVersion",
+                         'lipo "$app/Contents/MacOS/Amplifier" -verify_arch x86_64 arm64', "CFBundleShortVersionString CFBundleVersion",
                          "for feed in appcast.xml appcast-full-darwin-aarch64.xml appcast-full-darwin-x86_64.xml",
                          "--verify --ed-key-file"):
             self.assertIn(required, workflow)
