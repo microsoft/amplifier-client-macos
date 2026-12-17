@@ -169,8 +169,11 @@ enum Keychain {
         workspaces.onWindowClosed = { [weak self] closed in
             guard let self, !self.terminating else { return }
             self.historySaveTask?.cancel(); self.historySaveTask = nil
+            // Revalidate against current registrations so deferred download
+            // closes can never resurrect a removed or host-changed computer.
+            guard let validClosed = closed.pruned(against: self.registry.services) else { return }
             let remaining = self.restoringWindows ? [] : self.workspaces.openWorkSnapshots()
-            self.windowHistory.recordClosed(closed, remainingOpen: remaining)
+            self.windowHistory.recordClosed(validClosed, remainingOpen: remaining)
             self.windowHistory.save(to: self.defaults)
         }
         workspaces.onWindowsChanged = { [weak self] in
@@ -1326,6 +1329,7 @@ enum Keychain {
         workspaces.open(service, chat: entry.sessionID)
     }
     @objc private func openHost() {
+        guard !workspaces.restarting, !maintenanceBusy else { return }
         if !hasOpenedWorkspaceSinceLaunch && workspaces.openWorkSnapshots().isEmpty {
             hasOpenedWorkspaceSinceLaunch = true
             let lastOpen = windowHistory.restorableLastOpen(in: registry.services, excludingViewIDs: workspaces.activeViewIDs)
@@ -1346,9 +1350,12 @@ enum Keychain {
         if windowHistory.prune(against: registry.services) {
             windowHistory.save(to: defaults)
         }
+        let liveEligibleIDs = workspaces.openWorkSnapshots()
+            .compactMap { $0.pruned(against: registry.services) }
+            .flatMap(\.viewIDs)
         let validIDs = Set(windowHistory.lastOpen.flatMap(\.viewIDs))
             .union(windowHistory.recent.flatMap(\.viewIDs))
-            .union(workspaces.activeViewIDs)
+            .union(liveEligibleIDs)
         sessionWindowLabels = sessionWindowLabels.filter { validIDs.contains($0.key) }
     }
     private func scheduleWindowHistorySave() {
@@ -1424,6 +1431,7 @@ enum Keychain {
     private func restoreSavedWindows(_ entries: [SavedWorkspaceWindow]) {
         guard !workspaces.restarting, !maintenanceBusy else { return }
         guard !quitting else { shutdownWindow?.show(); return }
+        guard !restoringWindows else { if localOperation { startupWindow?.show() }; return }
         enum PlanStep { case focus(SavedWorkspaceWindow), remote(SavedWorkspaceWindow), local(SavedWorkspaceWindow) }
         var steps: [PlanStep] = []
         var plannedOrder: [String] = []
@@ -2060,7 +2068,7 @@ enum Keychain {
         case #selector(reopenLastWindows):
             let targets = currentReopenTargets()
             menuItem.title = reopenMenuTitle(for: targets)
-            return !quitting && !maintenanceBusy && !workspaces.restarting && !targets.isEmpty
+            return !quitting && !maintenanceBusy && !restoringWindows && !workspaces.restarting && !targets.isEmpty
         case #selector(toggleEditInk):
             menuItem.title = editInkToggleTitle
             applyMenuShortcut(for: .toggleEditInk, to: menuItem)

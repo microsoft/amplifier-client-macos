@@ -73,7 +73,7 @@ public struct SavedWorkspaceWindow: Codable, Equatable, Identifiable {
     /// Returns a copy with views purged for registrations that were removed or
     /// whose profile/hostIdentity changed. Paused registrations are preserved
     /// here (while hidden by `retained(in:)`) so unpausing restores eligibility.
-    func pruned(against services: [RegisteredService]) -> SavedWorkspaceWindow? {
+    public func pruned(against services: [RegisteredService]) -> SavedWorkspaceWindow? {
         guard valid, let primary = activeView else { return nil }
         func stillRegistered(_ view: WorkspaceViewState) -> Bool {
             guard ViewRestartReceipt.identifier(view.id),

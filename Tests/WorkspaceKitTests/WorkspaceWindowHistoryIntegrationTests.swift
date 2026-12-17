@@ -94,6 +94,59 @@ import ClientCore
         XCTAssertTrue(manager.openWorkSnapshots().isEmpty)
     }
 
+    func testRetiredPageAfterPauseResumeStillOwnsViewIDUntilWindowCloses() throws {
+        _ = NSApplication.shared
+        let service = try RegisteredService(address: "https://pause-resume.example:8941", name: "PauseResume")
+        var paused = service
+        paused.paused = true
+        let manager = WorkspaceWindows()
+        manager.update([service])
+
+        manager.open(service, newWindow: true)
+        let controller = try XCTUnwrap(NSApp.windows.compactMap { $0.windowController as? WorkspaceWindow }
+            .first { !$0.closed && $0.destination.matches(service) })
+        let snapshot = try XCTUnwrap(controller.historySnapshot())
+        let viewID = try XCTUnwrap(snapshot.activeView?.id)
+
+        // Pause retires the live page while keeping its window open, then resume makes the registration eligible again.
+        manager.update([paused])
+        manager.update([service])
+        XCTAssertTrue(controller.retired)
+        XCTAssertTrue(manager.activeViewIDs.contains(viewID))
+        // Must refuse to create a second live document with the same view ID while the retired window is still open.
+        XCTAssertFalse(manager.restore(snapshot))
+
+        // Once the retired window closes, the view ID is released and restore succeeds cleanly.
+        controller.close()
+        XCTAssertFalse(manager.activeViewIDs.contains(viewID))
+        XCTAssertTrue(manager.restore(snapshot))
+        XCTAssertTrue(manager.containsOpenView(for: snapshot))
+    }
+
+    func testDeferredDownloadCloseDoesNotResurrectRemovedRegistration() throws {
+        _ = NSApplication.shared
+        let service = try RegisteredService(address: "https://removed-dl.example:8941", name: "RemovedDL")
+        let manager = WorkspaceWindows()
+        manager.update([service])
+
+        var closedSnapshots: [SavedWorkspaceWindow] = []
+        manager.onWindowClosed = { closedSnapshots.append($0) }
+
+        manager.open(service, newWindow: true)
+        let controller = try XCTUnwrap(NSApp.windows.compactMap { $0.windowController as? WorkspaceWindow }
+            .first { !$0.closed && $0.destination.matches(service) })
+        let snapshot = try XCTUnwrap(controller.historySnapshot())
+        controller.close()
+        closedSnapshots.removeAll()
+
+        // Simulate a deferred download finishing AFTER the registration was removed from services.
+        manager.update([])
+        controller.pendingClosedSnapshot = snapshot
+        controller.onDownloadsChanged?()
+        XCTAssertTrue(closedSnapshots.isEmpty)
+        XCTAssertNil(controller.pendingClosedSnapshot)
+    }
+
     func testResetWindowIsExcludedFromOpenSnapshotsAndCloseHistory() throws {
         _ = NSApplication.shared
         var local = try RegisteredService(address: "https://localhost:8941", name: "This Mac")

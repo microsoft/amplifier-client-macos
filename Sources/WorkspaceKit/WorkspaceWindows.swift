@@ -864,12 +864,13 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         emptyWindow?.freeze(false)
         restartRequest = nil; cancellingRestart = false
     }
-    /// All non-retired view IDs currently owned by any work controller,
-    /// including closed controllers still retained for an active download so a
-    /// second live document can never be created with the same view ID.
+    /// All view IDs currently owned by any work controller — including retired
+    /// pages, `retiredDownloadPages`, and closed controllers still retained for
+    /// an active download — so a second live document can never be created with
+    /// an already-live view ID (e.g. after pause -> resume or mid-download close).
     public var activeViewIDs: Set<String> {
         Set(windows.filter { $0.purpose == .work }
-            .flatMap { $0.retainedPages.filter { !$0.retired }.map(\.restart.id) })
+            .flatMap(\.allOwnedViewIDs))
     }
     static func orderedBackToFront<T>(_ items: [T], frontToBackIndex: (T) -> Int?) -> [T] {
         items.enumerated().sorted { lhs, rhs in
@@ -995,8 +996,10 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
             self.windows.removeAll { $0 === controller }
             let pending = controller.pendingClosedSnapshot
             controller.pendingClosedSnapshot = nil
-            if !self.removingSoftware, !self.restartCommitted, let pending {
-                self.onWindowClosed?(pending)
+            if !self.removingSoftware, !self.restartCommitted,
+               let pending,
+               let validated = pending.pruned(against: self.services) {
+                self.onWindowClosed?(validated)
             }
         }
         controller.onManage = { [weak self] in self?.manageConnections?() }
@@ -1053,6 +1056,9 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     private weak var previousResponder: NSResponder?
     var activeViewID: String { active.restart.id }
     var retainedPages: [WorkspacePage] { pages.values.sorted { $0.restart.id < $1.restart.id } }
+    var allOwnedViewIDs: [String] {
+        (Array(pages.values) + retiredDownloadPages).map(\.restart.id)
+    }
     var hasLocalMaintenance: Bool {
         guard let service = registrations.first(where: { destination.matches($0) }) else { return false }
         return localMaintenance?(service) == true
