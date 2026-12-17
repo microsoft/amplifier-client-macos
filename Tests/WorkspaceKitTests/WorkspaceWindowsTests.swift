@@ -458,6 +458,251 @@ import ClientCore
         }
     }
 
+    func testVoiceShortcutInitiatesIdleCallDrivesHUDAndEndsCall() async throws {
+        _ = NSApplication.shared
+        let service = try await voicePTTService()
+        let manager = WorkspaceWindows()
+        manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        manager.open(service, newWindow: true)
+        let controller = try XCTUnwrap(NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+            .compactMap { $0.windowController as? WorkspaceWindow }.first)
+        defer { manager.stopVoiceHUD(); controller.close() }
+
+        let loaded = expectation(description: "Idle voice document loaded")
+        let delegate = DocumentLoad(loaded)
+        let priorDelegate = controller.webView.navigationDelegate
+        controller.webView.navigationDelegate = delegate
+        delegate.onlyNavigation = controller.webView.loadHTMLString("""
+            <!doctype html>
+            <button data-part="composer-primary-action" data-action="call.start" id="startBtn">Start</button>
+            <button data-action="call.end" id="endBtn">End</button>
+            <script>
+            window.pttEvents = [];
+            window.voiceStatus = 'idle';
+            document.getElementById('startBtn').addEventListener('click', () => {
+                window.pttEvents.push('start');
+                window.voiceStatus = 'connected';
+            });
+            document.getElementById('endBtn').addEventListener('click', () => {
+                window.pttEvents.push('end');
+                window.voiceStatus = 'idle';
+            });
+            window.__amplifierVoicePTT = {
+                state: () => ({status: window.voiceStatus, micMode: 'push_to_talk', pttTalking: window.pttTalking || false}),
+                begin: () => { window.pttTalking = true; window.pttEvents.push('begin'); },
+                commit: () => { window.pttTalking = false; window.pttEvents.push('commit'); },
+                cancel: () => { window.pttTalking = false; window.pttEvents.push('cancel'); }
+            };
+            </script>
+            """, baseURL: controller.destination.url)
+        await fulfillment(of: [loaded], timeout: 15)
+        controller.webView.navigationDelegate = priorDelegate
+        if let error = delegate.error { throw error }
+
+        var states: [WorkspaceVoiceHUDState] = []
+        manager.onVoiceHUDStateChanged = { states.append($0) }
+
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if states.contains(.ready(micMode: "push_to_talk", muted: false, talking: true)) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(states.contains(.starting))
+        XCTAssertTrue(states.contains(.ready(micMode: "push_to_talk", muted: false, talking: true)))
+
+        manager.triggerVoiceShortcutRelease()
+        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: false))
+
+        manager.endActiveVoiceCall()
+        let endDeadline = Date().addingTimeInterval(3)
+        while Date() < endDeadline {
+            if states.last == .hidden { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .hidden)
+
+        let events = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(events, ["start", "begin", "commit", "end"])
+    }
+
+    func testVoiceShortcutSurfacesDraftNoticeInsteadOfSilentNoOp() async throws {
+        _ = NSApplication.shared
+        let service = try await voicePTTService()
+        let manager = WorkspaceWindows()
+        manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        manager.open(service, newWindow: true)
+        let controller = try XCTUnwrap(NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+            .compactMap { $0.windowController as? WorkspaceWindow }.first)
+        defer { manager.stopVoiceHUD(); controller.close() }
+
+        let loaded = expectation(description: "Draft document loaded")
+        let delegate = DocumentLoad(loaded)
+        let priorDelegate = controller.webView.navigationDelegate
+        controller.webView.navigationDelegate = delegate
+        delegate.onlyNavigation = controller.webView.loadHTMLString("""
+            <!doctype html>
+            <button data-part="composer-primary-action" data-action="conversation.send">Send</button>
+            <script>
+            window.__amplifierVoicePTT = { state: () => ({status: 'idle', micMode: 'push_to_talk'}) };
+            </script>
+            """, baseURL: controller.destination.url)
+        await fulfillment(of: [loaded], timeout: 15)
+        controller.webView.navigationDelegate = priorDelegate
+        if let error = delegate.error { throw error }
+
+        var states: [WorkspaceVoiceHUDState] = []
+        manager.onVoiceHUDStateChanged = { states.append($0) }
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if case .notice = states.last { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(states.last, .notice("Send or clear your draft first to start voice"))
+
+        // Clearing notice resets state so a repeat press shows the notice again.
+        manager.clearVoiceNoticeIfCurrent()
+        XCTAssertEqual(states.last, .hidden)
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        let deadline2 = Date().addingTimeInterval(3)
+        while Date() < deadline2 {
+            if case .notice = states.last { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(states.last, .notice("Send or clear your draft first to start voice"))
+    }
+
+    func testVoiceShortcutRepeatedHoldsAndQuickReleaseDuringProbeNeverDropOrStickMic() async throws {
+        _ = NSApplication.shared
+        let service = try await voicePTTService()
+        let manager = WorkspaceWindows()
+        manager.update([service])
+        let controller = try await openVoicePTTWindow(manager, service: service)
+        defer { manager.stopVoiceHUD(); controller.close() }
+
+        var states: [WorkspaceVoiceHUDState] = []
+        manager.onVoiceHUDStateChanged = { states.append($0) }
+
+        // 1. Quick tap: release immediately while the async state probe is still in flight -> must NEVER send begin.
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        try await Task.sleep(for: .milliseconds(350))
+        let quickEvents = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(quickEvents, [String](), "Quick release during probe must never start an orphaned begin")
+        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: false))
+
+        // 2. Repeated holds (hold 1, release, hold 2, release): superseded poller must NEVER hide HUD or drop hold 2.
+        for hold in 1...2 {
+            XCTAssertTrue(manager.triggerVoiceShortcutPress(), "Hold \(hold) must start")
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline {
+                if states.last == .ready(micMode: "push_to_talk", muted: false, talking: true) { break }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: true), "Hold \(hold) listening")
+            manager.triggerVoiceShortcutRelease()
+            XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: false), "Hold \(hold) released")
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        let events = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(events, ["begin", "commit", "begin", "commit"])
+    }
+
+    func testVoiceShortcutSwitchToRemoteDuringProbeNeverDispatchesToRemotePage() async throws {
+        _ = NSApplication.shared
+        let local = try await voicePTTService()
+        let (remote, _) = try destination(identity: "remote-host")
+        let manager = WorkspaceWindows()
+        manager.update([local, remote])
+        let controller = try await openVoicePTTWindow(manager, service: local)
+        defer { manager.stopVoiceHUD(); controller.close() }
+
+        // Delay state() inside the JS probe so select(remote) genuinely lands mid-await.
+        _ = try await controller.webView.evaluateJavaScript("""
+            (() => {
+              const orig = window.__amplifierVoicePTT.state;
+              window.__amplifierVoicePTT.state = () => {
+                const start = Date.now();
+                while (Date.now() - start < 150) {}
+                return orig();
+              };
+            })()
+            """)
+
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        try await Task.sleep(for: .milliseconds(30))
+        controller.select(remote)
+        try await loadVoicePTTDocument(controller.webView, baseURL: remote.endpoint.url)
+        try await Task.sleep(for: .milliseconds(350))
+        manager.triggerVoiceShortcutRelease()
+
+        let remoteEvents = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(remoteEvents, [String](), "Remote page must never receive begin/commit after mid-probe switch")
+    }
+
+    func testVoiceShortcutUnsupportedHostAndSupersededEndCallAreSafe() async throws {
+        _ = NSApplication.shared
+        let service = try await voicePTTService()
+        let manager = WorkspaceWindows()
+        manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        manager.open(service, newWindow: true)
+        let controller = try XCTUnwrap(NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+            .compactMap { $0.windowController as? WorkspaceWindow }.first)
+        defer { manager.stopVoiceHUD(); controller.close() }
+
+        // 1. Host without window.__amplifierVoicePTT must not click Start or spin for 20s.
+        let loaded = expectation(description: "Legacy page loaded")
+        let delegate = DocumentLoad(loaded)
+        let priorDelegate = controller.webView.navigationDelegate
+        controller.webView.navigationDelegate = delegate
+        delegate.onlyNavigation = controller.webView.loadHTMLString("""
+            <!doctype html>
+            <button data-part="composer-primary-action" data-action="call.start" id="startBtn">Start</button>
+            <script>
+            window.pttEvents = [];
+            document.getElementById('startBtn').addEventListener('click', () => { window.pttEvents.push('clicked-legacy'); });
+            </script>
+            """, baseURL: controller.destination.url)
+        await fulfillment(of: [loaded], timeout: 15)
+        controller.webView.navigationDelegate = priorDelegate
+        if let error = delegate.error { throw error }
+
+        var states: [WorkspaceVoiceHUDState] = []
+        manager.onVoiceHUDStateChanged = { states.append($0) }
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if case .notice = states.last { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .notice("Update Amplifier to use the voice shortcut"))
+        let legacyEvents = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(legacyEvents, [String]())
+
+        // 2. Superseded endActiveVoiceCall() must never evaluate end JS or kill a replacement shortcut press.
+        try await loadVoicePTTDocument(controller.webView, baseURL: controller.destination.url)
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        let connDeadline = Date().addingTimeInterval(3)
+        while Date() < connDeadline {
+            if states.last == .ready(micMode: "push_to_talk", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        manager.triggerVoiceShortcutRelease()
+        manager.endActiveVoiceCall()
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        let secondDeadline = Date().addingTimeInterval(3)
+        while Date() < secondDeadline {
+            if states.last == .ready(micMode: "push_to_talk", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: true))
+        manager.triggerVoiceShortcutRelease()
+    }
+
     func destination(identity: String = "synthetic-host") throws -> (RegisteredService, WorkspaceDestination) {
         var service = try RegisteredService(address: "https://workspace.example.test:8941", name: "Test computer")
         service.hostIdentity = identity

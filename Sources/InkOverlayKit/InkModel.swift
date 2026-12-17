@@ -550,6 +550,7 @@ public final class InkStore {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
         items.remove(at: idx)
         if selectedItemID == id { selectedItemID = nil }
+        if mode == .editInk && items.isEmpty { editTool = .freehand }
         onChange?()
         return true
     }
@@ -558,6 +559,7 @@ public final class InkStore {
         guard !items.isEmpty || selectedItemID != nil else { return }
         items.removeAll()
         selectedItemID = nil
+        if mode == .editInk { editTool = .freehand }
         onChange?()
     }
 
@@ -568,6 +570,7 @@ public final class InkStore {
         if let selectedItemID, !items.contains(where: { $0.id == selectedItemID }) {
             self.selectedItemID = nil
         }
+        if mode == .editInk && items.isEmpty { editTool = .freehand }
         if items.count != before { onChange?() }
     }
 
@@ -603,14 +606,17 @@ public final class InkStore {
         if newMode == .clickThrough {
             selectedItemID = nil
             editTool = .select
+        } else {
+            editTool = items.isEmpty ? .freehand : .select
         }
         onChange?()
         return true
     }
 
     public func setEditTool(_ tool: InkEditTool) {
-        guard editTool != tool else { return }
-        editTool = tool
+        let resolved: InkEditTool = (tool == .select && mode == .editInk && items.isEmpty) ? .freehand : tool
+        guard editTool != resolved else { return }
+        editTool = resolved
         onChange?()
     }
 

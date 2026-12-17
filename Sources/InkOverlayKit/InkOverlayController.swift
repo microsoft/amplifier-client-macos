@@ -81,6 +81,7 @@ public final class InkOverlayController {
     public var onModeChanged: ((InkControlMode) -> Void)?
     public var onStoreChanged: (() -> Void)?
     public var onMenuStateChanged: (() -> Void)?
+    public var additionalOverlayWindowIDs: (() -> [Int])?
 
     private var statusPillView: StatusPillView?
     private var statusExpiryTimer: Timer?
@@ -100,10 +101,12 @@ public final class InkOverlayController {
     /// of passing clicks through to apps underneath. Restored to `.clear` on exit.
     public static let editModeBackdropColor = NSColor(calibratedWhite: 0.0, alpha: 0.01)
 
-    private var toolControl: NSSegmentedControl?
+    private var selectButton: NSButton?
+    private var drawButton: NSButton?
     private var copyButton: NSButton?
     private var eraseButton: NSButton?
     private var clearButton: NSButton?
+    private var doneButton: NSButton?
 
     /// Set `presentsPanels: false` for offscreen logic tests: never order or key a panel.
     public init(store: InkStore? = nil, presentsPanels: Bool = true) {
@@ -143,6 +146,9 @@ public final class InkOverlayController {
         }
         if let statusPillPanel, statusPillPanel.windowNumber > 0 {
             ids.insert(statusPillPanel.windowNumber)
+        }
+        if let extra = additionalOverlayWindowIDs?() {
+            for id in extra where id > 0 { ids.insert(id) }
         }
         return ids.sorted()
     }
@@ -384,7 +390,7 @@ public final class InkOverlayController {
 
     private func ensureToolbarPanel() {
         guard toolbarPanel == nil else { return }
-        let frame = NSRect(x: 0, y: 0, width: 410, height: 42)
+        let frame = NSRect(x: 0, y: 0, width: 226, height: 40)
         let panel = InkOverlayPanel(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -403,59 +409,99 @@ public final class InkOverlayController {
         panel.isMovableByWindowBackground = true
         panel.onEscape = { [weak self] in _ = self?.setMode(.clickThrough) }
 
-        let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 12
-        container.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 0.94).cgColor
-        container.layer?.borderWidth = 1
-        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.appearance = NSAppearance(named: .darkAqua)
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 20
+        effect.layer?.masksToBounds = true
+        effect.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.55).cgColor
+        effect.layer?.borderWidth = 1
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
 
         let stack = NSStackView()
         stack.orientation = .horizontal
-        stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(stack)
+        effect.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: container.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: effect.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor)
         ])
 
-        func makeButton(_ title: String, action: Selector) -> NSButton {
-            let button = NSButton(title: title, target: self, action: action)
-            button.bezelStyle = .rounded
-            button.controlSize = .small
+        let symConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        func makeIconButton(_ symbol: String, tooltip: String, accessibility: String, action: Selector) -> NSButton {
+            let button = NSButton(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+            button.title = ""
+            button.isBordered = false
+            button.bezelStyle = .regularSquare
+            button.target = self
+            button.action = action
+            button.imagePosition = .imageOnly
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibility)?
+                .withSymbolConfiguration(symConfig)
+            button.contentTintColor = .white
+            button.toolTip = tooltip
+            button.setAccessibilityLabel(accessibility)
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 15
+            button.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                button.widthAnchor.constraint(equalToConstant: 30),
+                button.heightAnchor.constraint(equalToConstant: 30)
+            ])
             return button
         }
 
-        let tools = NSSegmentedControl(
-            labels: ["Select", "Draw"],
-            trackingMode: .selectOne,
-            target: self,
-            action: #selector(toolSegmentChanged(_:))
-        )
-        tools.controlSize = .small
-        tools.segmentStyle = .rounded
-        tools.selectedSegment = (store.editTool == .freehand) ? 1 : 0
-        toolControl = tools
+        func makeDivider() -> NSView {
+            let line = NSView()
+            line.wantsLayer = true
+            line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            line.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                line.widthAnchor.constraint(equalToConstant: 1),
+                line.heightAnchor.constraint(equalToConstant: 18)
+            ])
+            return line
+        }
 
-        let copy = makeButton("Copy", action: #selector(toolbarCopy))
-        let erase = makeButton("Erase", action: #selector(toolbarEraseSelected))
-        let clear = makeButton("Clear All", action: #selector(toolbarClearAll))
-        let done = makeButton("Done", action: #selector(toolbarDone))
+        let select = makeIconButton("cursorarrow", tooltip: "Select & move ink",
+                                    accessibility: "Select", action: #selector(chooseSelectTool))
+        let draw = makeIconButton("pencil.tip", tooltip: "Draw freehand ink",
+                                  accessibility: "Draw", action: #selector(chooseFreehandTool))
+        let copy = makeIconButton("doc.on.doc", tooltip: "Copy ink (⌘C)",
+                                  accessibility: "Copy Ink", action: #selector(toolbarCopy))
+        let erase = makeIconButton("trash", tooltip: "Erase selected item (⌫)",
+                                   accessibility: "Erase Selected", action: #selector(toolbarEraseSelected))
+        let clear = makeIconButton("xmark.bin", tooltip: "Clear all ink",
+                                   accessibility: "Clear All Ink", action: #selector(toolbarClearAll))
+        let done = makeIconButton("checkmark", tooltip: "Done editing ink (Esc)",
+                                  accessibility: "Done", action: #selector(toolbarDone))
+        done.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.92).cgColor
 
+        selectButton = select
+        drawButton = draw
         copyButton = copy
         eraseButton = erase
         clearButton = clear
+        doneButton = done
 
-        stack.addArrangedSubview(tools)
-        for btn in [copy, erase, clear, done] {
-            stack.addArrangedSubview(btn)
-        }
+        stack.addArrangedSubview(select)
+        stack.addArrangedSubview(draw)
+        stack.addArrangedSubview(makeDivider())
+        stack.addArrangedSubview(copy)
+        stack.addArrangedSubview(erase)
+        stack.addArrangedSubview(clear)
+        stack.addArrangedSubview(makeDivider())
+        stack.addArrangedSubview(done)
 
-        panel.contentView = container
+        panel.contentView = effect
         toolbarPanel = panel
     }
 
@@ -484,19 +530,38 @@ public final class InkOverlayController {
         statusPillPanel = panel
     }
 
+    private func styleIconButton(_ button: NSButton?, active: Bool, enabled: Bool) {
+        guard let button else { return }
+        button.isEnabled = enabled
+        button.state = (active && enabled) ? .on : .off
+        button.setAccessibilityValue((active && enabled) ? 1 : 0)
+        button.alphaValue = enabled ? 1.0 : 0.35
+        if active && enabled {
+            button.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.90).cgColor
+            button.contentTintColor = .white
+        } else {
+            button.layer?.backgroundColor = NSColor.clear.cgColor
+            button.contentTintColor = .white.withAlphaComponent(0.92)
+        }
+    }
+
     private func updateToolbarState() {
-        toolControl?.selectedSegment = (store.editTool == .freehand) ? 1 : 0
-        copyButton?.isEnabled = !store.items.isEmpty
-        eraseButton?.isEnabled = store.selectedItemID != nil
-        clearButton?.isEnabled = !store.items.isEmpty
+        let hasItems = !store.items.isEmpty
+        styleIconButton(selectButton, active: store.editTool == .select, enabled: hasItems)
+        styleIconButton(drawButton, active: store.editTool == .freehand, enabled: true)
+        styleIconButton(copyButton, active: false, enabled: hasItems)
+        styleIconButton(eraseButton, active: false, enabled: store.selectedItemID != nil)
+        styleIconButton(clearButton, active: false, enabled: hasItems)
+        doneButton?.isEnabled = true
     }
 
     private func positionToolbarPanel() {
         guard let toolbarPanel else { return }
         let visible = NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        // Sit below the top-center Voice HUD pill (maxY - 48) so both can coexist without overlap.
         let origin = NSPoint(
             x: visible.midX - toolbarPanel.frame.width / 2.0,
-            y: visible.maxY - toolbarPanel.frame.height - 18.0
+            y: visible.maxY - toolbarPanel.frame.height - 58.0
         )
         toolbarPanel.setFrameOrigin(origin)
     }
@@ -540,15 +605,8 @@ public final class InkOverlayController {
         }
     }
 
-    @objc private func toolSegmentChanged(_ sender: NSSegmentedControl) {
-        if sender.selectedSegment == 1 {
-            chooseFreehandTool()
-        } else {
-            chooseSelectTool()
-        }
-    }
-
     @objc private func chooseSelectTool() {
+        guard !store.items.isEmpty else { return }
         store.setEditTool(.select)
         updateToolbarState()
         focusPrimaryCanvasIfEditing()
