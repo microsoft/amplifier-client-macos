@@ -6,7 +6,7 @@ import Foundation
 public enum VoicePillState: Equatable, Sendable {
     case hidden
     case starting
-    case ready(shortcutHint: String, micMode: String, muted: Bool, talking: Bool)
+    case ready(shortcutHint: String, micMode: String, replyMode: String, muted: Bool, talking: Bool)
     case notice(String)
 }
 
@@ -115,6 +115,7 @@ public final class VoiceOverlayPillController {
     public private(set) var panel: NSPanel?
 
     public var onMicAction: (() -> Void)?
+    public var onReplyModeAction: (() -> Void)?
     public var onStopAction: (() -> Void)?
     public var onDismissAction: (() -> Void)?
     public var onNoticeExpired: (() -> Void)?
@@ -130,6 +131,7 @@ public final class VoiceOverlayPillController {
     private let spinner = NSProgressIndicator()
     private let dotsView = VoiceLevelDotsView(frame: .zero)
     private let micButton = NSButton(frame: .zero)
+    private let speakerButton = NSButton(frame: .zero)
     private let stopButton = NSButton(frame: .zero)
     private let stack = NSStackView()
     private let noticeTimerBox = TimerBox()
@@ -242,6 +244,7 @@ public final class VoiceOverlayPillController {
         label.font = .systemFont(ofSize: 12.5, weight: .medium)
         label.textColor = .white.withAlphaComponent(0.95)
         label.lineBreakMode = .byTruncatingTail
+        label.setAccessibilityIdentifier("voice-pill-label")
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         spinner.style = .spinning
@@ -257,12 +260,34 @@ public final class VoiceOverlayPillController {
         micButton.contentTintColor = .white
         micButton.target = self
         micButton.action = #selector(handleMic)
+        micButton.setAccessibilityIdentifier("voice-pill-mic")
         micButton.wantsLayer = true
         micButton.layer?.cornerRadius = 13
         micButton.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             micButton.widthAnchor.constraint(equalToConstant: 26),
             micButton.heightAnchor.constraint(equalToConstant: 26)
+        ])
+
+        speakerButton.title = ""
+        speakerButton.isBordered = false
+        speakerButton.imagePosition = .imageOnly
+        speakerButton.image = NSImage(systemSymbolName: "speaker.slash.fill", accessibilityDescription: "Silent Mode")?
+            .withSymbolConfiguration(medSym)
+        speakerButton.contentTintColor = .white.withAlphaComponent(0.85)
+        speakerButton.target = self
+        speakerButton.action = #selector(handleReplyMode)
+        speakerButton.toolTip = "Silent mode — click to enable spoken replies"
+        speakerButton.setAccessibilityIdentifier("voice-pill-speaker")
+        speakerButton.setAccessibilityLabel("Enable Spoken Replies")
+        speakerButton.setAccessibilityValue("Silent")
+        speakerButton.wantsLayer = true
+        speakerButton.layer?.cornerRadius = 13
+        speakerButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        speakerButton.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            speakerButton.widthAnchor.constraint(equalToConstant: 26),
+            speakerButton.heightAnchor.constraint(equalToConstant: 26)
         ])
 
         stopButton.title = ""
@@ -274,6 +299,7 @@ public final class VoiceOverlayPillController {
         stopButton.target = self
         stopButton.action = #selector(handleStop)
         stopButton.toolTip = "End voice call"
+        stopButton.setAccessibilityIdentifier("voice-pill-stop")
         stopButton.setAccessibilityLabel("End Voice Call")
         stopButton.wantsLayer = true
         stopButton.layer?.cornerRadius = 13
@@ -297,7 +323,7 @@ public final class VoiceOverlayPillController {
             stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor)
         ])
 
-        for view in [dismissButton, label, spinner, dotsView, micButton, stopButton] as [NSView] {
+        for view in [dismissButton, label, spinner, dotsView, micButton, speakerButton, stopButton] as [NSView] {
             stack.addArrangedSubview(view)
         }
 
@@ -318,13 +344,30 @@ public final class VoiceOverlayPillController {
             dotsView.isHidden = true
             dotsView.stop()
             micButton.isHidden = true
+            speakerButton.isHidden = true
             stopButton.isHidden = true
-        case .ready(let shortcutHint, let micMode, let muted, let talking):
+        case .ready(let shortcutHint, let micMode, let replyMode, let muted, let talking):
+            let isSilent = (replyMode == "silent")
             dismissButton.isHidden = true
             spinner.isHidden = true
             spinner.stopAnimation(nil)
             micButton.isHidden = false
+            speakerButton.isHidden = false
             stopButton.isHidden = false
+
+            speakerButton.image = NSImage(
+                systemSymbolName: isSilent ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                accessibilityDescription: isSilent ? "Silent Mode" : "Spoken Replies"
+            )?.withSymbolConfiguration(medSym)
+            speakerButton.toolTip = isSilent
+                ? "Silent mode — click to enable spoken replies"
+                : "Spoken replies — click to switch to silent mode"
+            speakerButton.setAccessibilityLabel(isSilent ? "Enable Spoken Replies" : "Switch to Silent Mode")
+            speakerButton.setAccessibilityValue(isSilent ? "Silent" : "Spoken")
+            speakerButton.contentTintColor = isSilent ? .white.withAlphaComponent(0.85) : .white
+            speakerButton.layer?.backgroundColor = isSilent
+                ? NSColor.white.withAlphaComponent(0.14).cgColor
+                : NSColor.controlAccentColor.withAlphaComponent(0.88).cgColor
 
             if micMode == "push_to_talk" {
                 label.stringValue = talking ? "Listening…" : "Hold \(shortcutHint) to talk"
@@ -338,7 +381,11 @@ public final class VoiceOverlayPillController {
                     ? NSColor.controlAccentColor.withAlphaComponent(0.92).cgColor
                     : NSColor.white.withAlphaComponent(0.14).cgColor
             } else {
-                label.stringValue = muted ? "Voice muted" : "Talk or type"
+                if isSilent {
+                    label.stringValue = muted ? "Muted · Silent" : "Listening · Silent"
+                } else {
+                    label.stringValue = muted ? "Muted" : "Listening"
+                }
                 dotsView.isHidden = muted
                 dotsView.setAnimating(!muted)
                 micButton.image = NSImage(
@@ -359,6 +406,7 @@ public final class VoiceOverlayPillController {
             dotsView.isHidden = true
             dotsView.stop()
             micButton.isHidden = true
+            speakerButton.isHidden = true
             stopButton.isHidden = true
         }
     }
@@ -386,6 +434,7 @@ public final class VoiceOverlayPillController {
     }
 
     @objc private func handleMic() { onMicAction?() }
+    @objc private func handleReplyMode() { onReplyModeAction?() }
     @objc private func handleStop() { onStopAction?() }
     @objc private func handleDismiss() { onDismissAction?() }
 }

@@ -261,6 +261,7 @@ enum Keychain {
             self?.voicePill.overlayWindowID.map { [$0] } ?? []
         }
         voicePill.onMicAction = { [weak self] in self?.workspaces.toggleVoicePillMic() }
+        voicePill.onReplyModeAction = { [weak self] in self?.workspaces.toggleVoicePillReplyMode() }
         voicePill.onStopAction = { [weak self] in self?.workspaces.endActiveVoiceCall() }
         voicePill.onDismissAction = { [weak self] in self?.workspaces.dismissVoiceHUD() }
         voicePill.onNoticeExpired = { [weak self] in
@@ -1872,12 +1873,12 @@ enum Keychain {
         let conflict = !pushToTalkShortcutFailures.isEmpty
         let pttCombo = GlobalHotkeyManager.combo(for: .pushToTalk, in: defaults).displayString
         let detail = conflict
-            ? "Push-to-talk shortcut unavailable: " + pushToTalkShortcutFailures.sorted { $0.key < $1.key }
+            ? "Global voice shortcut unavailable: " + pushToTalkShortcutFailures.sorted { $0.key < $1.key }
                 .map { "\(InkHotkeyAction(rawValue: $0.key)?.displayTitle ?? $0.key): \($0.value.userDescription)" }
                 .joined(separator: "; ")
-            : "Press \(pttCombo) to start voice, or hold during a push-to-talk call in a local workspace and release to send."
+            : "Voice: press \(pttCombo) to start or end a silent voice session in a local workspace, or hold during push-to-talk and release to send."
         for toggle in pushToTalkShortcutMenuItems.allObjects {
-            toggle.title = "Enable Push-to-Talk Shortcut (\(pttCombo))" + (conflict ? " — Unavailable (Conflict)" : "")
+            toggle.title = "Enable Global Voice Shortcut (\(pttCombo))" + (conflict ? " — Unavailable (Conflict)" : "")
             toggle.state = enabled ? .on : .off
             toggle.toolTip = detail
         }
@@ -1890,8 +1891,8 @@ enum Keychain {
             voicePill.update(.hidden)
         case .starting:
             voicePill.update(.starting)
-        case .ready(let micMode, let muted, let talking):
-            voicePill.update(.ready(shortcutHint: hint, micMode: micMode, muted: muted, talking: talking))
+        case .ready(let micMode, let replyMode, let muted, let talking):
+            voicePill.update(.ready(shortcutHint: hint, micMode: micMode, replyMode: replyMode, muted: muted, talking: talking))
         case .notice(let message):
             voicePill.update(.notice(message))
         }

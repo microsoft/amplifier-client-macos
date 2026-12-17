@@ -490,6 +490,11 @@ import ClientCore
             });
             window.__amplifierVoicePTT = {
                 state: () => ({status: window.voiceStatus, micMode: 'push_to_talk', pttTalking: window.pttTalking || false}),
+                start: (opts) => {
+                    window.pttEvents.push('start');
+                    window.voiceStatus = 'connected';
+                    return 'started';
+                },
                 begin: () => { window.pttTalking = true; window.pttEvents.push('begin'); },
                 commit: () => { window.pttTalking = false; window.pttEvents.push('commit'); },
                 cancel: () => { window.pttTalking = false; window.pttEvents.push('cancel'); }
@@ -506,14 +511,14 @@ import ClientCore
         XCTAssertTrue(manager.triggerVoiceShortcutPress())
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
-            if states.contains(.ready(micMode: "push_to_talk", muted: false, talking: true)) { break }
+            if states.contains(.ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: true)) { break }
             try await Task.sleep(for: .milliseconds(50))
         }
         XCTAssertTrue(states.contains(.starting))
-        XCTAssertTrue(states.contains(.ready(micMode: "push_to_talk", muted: false, talking: true)))
+        XCTAssertTrue(states.contains(.ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: true)))
 
         manager.triggerVoiceShortcutRelease()
-        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: false))
+        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: false))
 
         manager.endActiveVoiceCall()
         let endDeadline = Date().addingTimeInterval(3)
@@ -546,7 +551,10 @@ import ClientCore
             <!doctype html>
             <button data-part="composer-primary-action" data-action="conversation.send">Send</button>
             <script>
-            window.__amplifierVoicePTT = { state: () => ({status: 'idle', micMode: 'push_to_talk'}) };
+            window.__amplifierVoicePTT = {
+                state: () => ({status: 'idle', micMode: 'push_to_talk'}),
+                start: () => 'draft_present'
+            };
             </script>
             """, baseURL: controller.destination.url)
         await fulfillment(of: [loaded], timeout: 15)
@@ -592,19 +600,19 @@ import ClientCore
         try await Task.sleep(for: .milliseconds(350))
         let quickEvents = try await voicePTTEvents(in: controller.webView)
         XCTAssertEqual(quickEvents, [String](), "Quick release during probe must never start an orphaned begin")
-        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: false))
+        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: false))
 
         // 2. Repeated holds (hold 1, release, hold 2, release): superseded poller must NEVER hide HUD or drop hold 2.
         for hold in 1...2 {
             XCTAssertTrue(manager.triggerVoiceShortcutPress(), "Hold \(hold) must start")
             let deadline = Date().addingTimeInterval(3)
             while Date() < deadline {
-                if states.last == .ready(micMode: "push_to_talk", muted: false, talking: true) { break }
+                if states.last == .ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: true) { break }
                 try await Task.sleep(for: .milliseconds(30))
             }
-            XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: true), "Hold \(hold) listening")
+            XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: true), "Hold \(hold) listening")
             manager.triggerVoiceShortcutRelease()
-            XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: false), "Hold \(hold) released")
+            XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: false), "Hold \(hold) released")
             try await Task.sleep(for: .milliseconds(300))
         }
         let events = try await voicePTTEvents(in: controller.webView)
@@ -683,12 +691,44 @@ import ClientCore
         let legacyEvents = try await voicePTTEvents(in: controller.webView)
         XCTAssertEqual(legacyEvents, [String]())
 
+        // 1b. Legacy host with state() and call.start button but NO start() must ALSO fail closed
+        // instead of falling back to clicking call.start (which would silently start a Spoken call).
+        let legacyStateLoaded = expectation(description: "Legacy state-only page loaded")
+        let legacyStateDelegate = DocumentLoad(legacyStateLoaded)
+        controller.webView.navigationDelegate = legacyStateDelegate
+        legacyStateDelegate.onlyNavigation = controller.webView.loadHTMLString("""
+            <!doctype html>
+            <button data-part="composer-primary-action" data-action="call.start" id="startBtn">Start</button>
+            <script>
+            window.pttEvents = [];
+            document.getElementById('startBtn').addEventListener('click', () => { window.pttEvents.push('clicked-call-start'); });
+            window.__amplifierVoicePTT = {
+                state: () => ({status: 'idle', micMode: 'open_mic'})
+            };
+            </script>
+            """, baseURL: controller.destination.url)
+        await fulfillment(of: [legacyStateLoaded], timeout: 15)
+        controller.webView.navigationDelegate = priorDelegate
+        if let error = legacyStateDelegate.error { throw error }
+
+        manager.clearVoiceNoticeIfCurrent()
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let legacyStateDeadline = Date().addingTimeInterval(3)
+        while Date() < legacyStateDeadline {
+            if case .notice = states.last { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .notice("Update Amplifier to use the voice shortcut"))
+        let legacyStateEvents = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(legacyStateEvents, [String](), "Legacy host without start() must fail closed and never click call.start")
+
         // 2. Superseded endActiveVoiceCall() must never evaluate end JS or kill a replacement shortcut press.
         try await loadVoicePTTDocument(controller.webView, baseURL: controller.destination.url)
         XCTAssertTrue(manager.triggerVoiceShortcutPress())
         let connDeadline = Date().addingTimeInterval(3)
         while Date() < connDeadline {
-            if states.last == .ready(micMode: "push_to_talk", muted: false, talking: true) { break }
+            if states.last == .ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: true) { break }
             try await Task.sleep(for: .milliseconds(30))
         }
         manager.triggerVoiceShortcutRelease()
@@ -696,11 +736,364 @@ import ClientCore
         XCTAssertTrue(manager.triggerVoiceShortcutPress())
         let secondDeadline = Date().addingTimeInterval(3)
         while Date() < secondDeadline {
-            if states.last == .ready(micMode: "push_to_talk", muted: false, talking: true) { break }
+            if states.last == .ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: true) { break }
             try await Task.sleep(for: .milliseconds(30))
         }
-        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", muted: false, talking: true))
+        XCTAssertEqual(states.last, .ready(micMode: "push_to_talk", replyMode: "spoken", muted: false, talking: true))
         manager.triggerVoiceShortcutRelease()
+    }
+
+    func testVoiceShortcutStartsSilentOpenMicTogglesEndOnRepeatAndCancelsStarting() async throws {
+        _ = NSApplication.shared
+        let service = try await voicePTTService()
+        let manager = WorkspaceWindows()
+        manager.update([service])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        manager.open(service, newWindow: true)
+        let controller = try XCTUnwrap(NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+            .compactMap { $0.windowController as? WorkspaceWindow }.first)
+        defer { manager.stopVoiceHUD(); controller.close() }
+
+        let loaded = expectation(description: "Silent voice document loaded")
+        let delegate = DocumentLoad(loaded)
+        let priorDelegate = controller.webView.navigationDelegate
+        controller.webView.navigationDelegate = delegate
+        delegate.onlyNavigation = controller.webView.loadHTMLString("""
+            <!doctype html>
+            <script>
+            window.pttEvents = [];
+            window.voiceStatus = 'idle';
+            window.voiceStarting = false;
+            window.voiceReplyMode = 'spoken';
+            window.voiceMuted = false;
+            window.startResult = 'started';
+            window.stayConnecting = false;
+            window.stayPreConnect = false;
+            window.micHot = false;
+            window.pendingStartTimer = null;
+            window.__amplifierVoicePTT = {
+                state: () => ({
+                    status: window.voiceStatus,
+                    starting: window.voiceStarting,
+                    micMode: 'open_mic',
+                    replyMode: window.voiceReplyMode,
+                    muted: window.voiceMuted,
+                    pttTalking: false
+                }),
+                start: (opts) => {
+                    window.pttEvents.push('start:' + (opts && opts.replyMode ? opts.replyMode : 'none'));
+                    if (window.startResult !== 'started') return window.startResult;
+                    window.voiceReplyMode = (opts && opts.replyMode) || 'spoken';
+                    if (window.stayPreConnect) {
+                        window.voiceStatus = 'idle';
+                        window.voiceStarting = true;
+                        window.pendingStartTimer = setTimeout(() => {
+                            if (window.voiceStarting) {
+                                window.voiceStarting = false;
+                                window.voiceStatus = 'connected';
+                                window.micHot = true;
+                            }
+                        }, 300);
+                        return 'started';
+                    }
+                    window.voiceStarting = false;
+                    window.voiceStatus = window.stayConnecting ? 'connecting' : 'connected';
+                    window.micHot = (window.voiceStatus === 'connected');
+                    return 'started';
+                },
+                end: () => {
+                    window.pttEvents.push('end');
+                    if (window.pendingStartTimer) {
+                        clearTimeout(window.pendingStartTimer);
+                        window.pendingStartTimer = null;
+                    }
+                    window.voiceStarting = false;
+                    window.voiceStatus = 'idle';
+                    window.micHot = false;
+                },
+                toggleMute: () => {
+                    window.voiceMuted = !window.voiceMuted;
+                    window.pttEvents.push('mute:' + window.voiceMuted);
+                },
+                setReplyMode: (mode) => {
+                    window.voiceReplyMode = mode;
+                    window.pttEvents.push('replyMode:' + mode);
+                    return true;
+                }
+            };
+            </script>
+            """, baseURL: controller.destination.url)
+        await fulfillment(of: [loaded], timeout: 15)
+        controller.webView.navigationDelegate = priorDelegate
+        if let error = delegate.error { throw error }
+
+        var states: [WorkspaceVoiceHUDState] = []
+        manager.onVoiceHUDStateChanged = { states.append($0) }
+
+        // 1. Shortcut start invokes start({replyMode: "silent"}) and enters ready in silent open_mic.
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let readyDeadline = Date().addingTimeInterval(5)
+        while Date() < readyDeadline {
+            if states.last == .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true))
+
+        // Pill Mic button still mutes/unmutes without ending the call.
+        manager.toggleVoicePillMic()
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "silent", muted: true, talking: false))
+        manager.toggleVoicePillMic()
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true))
+
+        // 2. Repeat shortcut press while open_mic pill is ready ends the call.
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let endDeadline = Date().addingTimeInterval(3)
+        while Date() < endDeadline {
+            if states.last == .hidden { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .hidden)
+
+        // 3. Repeat shortcut press during pre-connect .starting (status == 'idle' && starting == true)
+        // calls window.__amplifierVoicePTT.end() and cancels cleanly with zero hot mic left behind.
+        _ = try await controller.webView.evaluateJavaScript("window.stayPreConnect = true; window.stayConnecting = false; true;")
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let preConnectDeadline = Date().addingTimeInterval(3)
+        while Date() < preConnectDeadline {
+            if states.last == .starting { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(states.last, .starting)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let preConnectCancelDeadline = Date().addingTimeInterval(3)
+        while Date() < preConnectCancelDeadline {
+            if states.last == .hidden { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(states.last, .hidden)
+        // Wait past the aborted 300ms connect timer to prove zero hot mic was left behind.
+        try await Task.sleep(for: .milliseconds(360))
+        let micHotAfterPreConnectCancel = try await controller.webView.evaluateJavaScript("window.micHot") as? Bool
+        let voiceStatusAfterPreConnectCancel = try await controller.webView.evaluateJavaScript("window.voiceStatus") as? String
+        XCTAssertEqual(micHotAfterPreConnectCancel, false, "Cancelled pre-connect startup must leave zero hot mic behind")
+        XCTAssertEqual(voiceStatusAfterPreConnectCancel, "idle")
+
+        // 3b. Externally-initiated pre-connect startup (status == 'idle', starting == true while HUD is hidden)
+        // is also recognized as 'starting' and cancelled cleanly via window.__amplifierVoicePTT.end().
+        _ = try await controller.webView.evaluateJavaScript("window.stayPreConnect = false; window.voiceStatus = 'idle'; window.voiceStarting = true; true;")
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let externalStartCancelDeadline = Date().addingTimeInterval(3)
+        while Date() < externalStartCancelDeadline {
+            let starting = try await controller.webView.evaluateJavaScript("window.voiceStarting") as? Bool ?? true
+            if !starting { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let externalStartingAfter = try await controller.webView.evaluateJavaScript("window.voiceStarting") as? Bool
+        XCTAssertEqual(externalStartingAfter, false)
+        XCTAssertEqual(states.last, .hidden)
+
+        // 3c. Repeat shortcut press during 'connecting' .starting cancels startup cleanly instead of sticking.
+        _ = try await controller.webView.evaluateJavaScript("window.stayConnecting = true; true;")
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let startDeadline = Date().addingTimeInterval(3)
+        while Date() < startDeadline {
+            if states.last == .starting { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .starting)
+        // Wait briefly for start() to put the page into 'connecting' state.
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let cancelDeadline = Date().addingTimeInterval(3)
+        while Date() < cancelDeadline {
+            if states.last == .hidden { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .hidden)
+
+        // 4. Externally-started open-mic call shows pill on first press, then ends on second press.
+        _ = try await controller.webView.evaluateJavaScript("window.voiceStatus = 'connected'; window.voiceReplyMode = 'spoken'; true;")
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let attachDeadline = Date().addingTimeInterval(3)
+        while Date() < attachDeadline {
+            if states.last == .ready(micMode: "open_mic", replyMode: "spoken", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "spoken", muted: false, talking: true))
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let secondEndDeadline = Date().addingTimeInterval(3)
+        while Date() < secondEndDeadline {
+            if states.last == .hidden { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .hidden)
+
+        // 5. Structured return values from .start({replyMode: "silent"}) surface their notices.
+        _ = try await controller.webView.evaluateJavaScript("window.stayConnecting = false; window.startResult = 'not_configured'; true;")
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let noticeDeadline = Date().addingTimeInterval(3)
+        while Date() < noticeDeadline {
+            if case .notice = states.last { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .notice("Set up Voice in Amplifier Settings first"))
+
+        let events = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(events, [
+            "start:silent", "mute:true", "mute:false", "end",
+            "start:silent", "end",
+            "end",
+            "start:silent", "end",
+            "end",
+            "start:silent"
+        ])
+    }
+
+    func testToggleVoicePillReplyModeFlipsOnExactEligibleLocalWindowOnly() async throws {
+        _ = NSApplication.shared
+        let local = try await voicePTTService()
+        let (remote, _) = try destination(identity: "remote-reply-mode-host")
+        let manager = WorkspaceWindows()
+        manager.update([local, remote])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        manager.open(local, newWindow: true)
+        let controller = try XCTUnwrap(NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+            .compactMap { $0.windowController as? WorkspaceWindow }.first)
+        defer { manager.stopVoiceHUD(); controller.close() }
+
+        func loadReplyModeDoc(
+            in view: WKWebView,
+            baseURL: URL,
+            supportSetReplyMode: Bool = true,
+            acceptSpoken: Bool = true
+        ) async throws {
+            view.stopLoading()
+            let loaded = expectation(description: "Reply mode doc loaded")
+            let delegate = DocumentLoad(loaded)
+            let priorDelegate = view.navigationDelegate
+            view.navigationDelegate = delegate
+            defer { view.navigationDelegate = priorDelegate }
+            let setFn = supportSetReplyMode
+                ? """
+                  setReplyMode: (mode) => {
+                      window.pttEvents.push('replyMode:' + mode);
+                      if (mode === 'spoken' && !window.acceptSpoken) return false;
+                      window.voiceReplyMode = mode;
+                      return true;
+                  },
+                  """
+                : ""
+            delegate.onlyNavigation = view.loadHTMLString("""
+                <!doctype html><script>
+                window.pttEvents = [];
+                window.acceptSpoken = \(acceptSpoken ? "true" : "false");
+                window.voiceReplyMode = '\(supportSetReplyMode ? "silent" : "spoken")';
+                window.__amplifierVoicePTT = {
+                    state: () => ({status: 'connected', micMode: 'open_mic', replyMode: window.voiceReplyMode, muted: false, pttTalking: false}),
+                    \(setFn)
+                    end: () => { window.pttEvents.push('end'); }
+                };
+                </script>
+                """, baseURL: baseURL)
+            await fulfillment(of: [loaded], timeout: 15)
+            if let error = delegate.error { throw error }
+        }
+
+        try await loadReplyModeDoc(in: controller.webView, baseURL: controller.destination.url)
+
+        var states: [WorkspaceVoiceHUDState] = []
+        manager.onVoiceHUDStateChanged = { states.append($0) }
+
+        // Attach pill to active silent open_mic call.
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let readyDeadline = Date().addingTimeInterval(3)
+        while Date() < readyDeadline {
+            if states.last == .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true))
+
+        // 1. Flip silent -> spoken waits for bridge acknowledgement (never jumps to spoken before JS returns true).
+        manager.toggleVoicePillReplyMode()
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true),
+                       "Switching to spoken must wait for bridge acknowledgement")
+        let spokenDeadline = Date().addingTimeInterval(3)
+        while Date() < spokenDeadline {
+            if states.last == .ready(micMode: "open_mic", replyMode: "spoken", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "spoken", muted: false, talking: true))
+
+        // 2. Flip spoken -> silent updates local HUD immediately (matches immediate Web sink mute).
+        manager.toggleVoicePillReplyMode()
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true))
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true))
+        let localEvents = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(localEvents, ["replyMode:spoken", "replyMode:silent"])
+
+        // 3. When bridge returns false for setReplyMode('spoken'), HUD stays 'silent' and never flashes 'spoken'.
+        try await loadReplyModeDoc(in: controller.webView, baseURL: controller.destination.url, supportSetReplyMode: true, acceptSpoken: false)
+        manager.stopVoiceHUD()
+        states.removeAll()
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let rejectAttachDeadline = Date().addingTimeInterval(3)
+        while Date() < rejectAttachDeadline {
+            if states.last == .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true))
+        states.removeAll()
+        manager.toggleVoicePillReplyMode()
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertFalse(states.contains(.ready(micMode: "open_mic", replyMode: "spoken", muted: false, talking: true)),
+                       "HUD must never show spoken when bridge setReplyMode('spoken') returns false")
+        let rejectedEvents = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(rejectedEvents, ["replyMode:spoken"])
+
+        // 4. Older host without setReplyMode reverts optimistic silent toggle cleanly.
+        try await loadReplyModeDoc(in: controller.webView, baseURL: controller.destination.url, supportSetReplyMode: false)
+        manager.stopVoiceHUD()
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let legacyDeadline = Date().addingTimeInterval(3)
+        while Date() < legacyDeadline {
+            if states.last == .ready(micMode: "open_mic", replyMode: "spoken", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        manager.toggleVoicePillReplyMode()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(states.last, .ready(micMode: "open_mic", replyMode: "spoken", muted: false, talking: true))
+
+        // 5. Switching to a remote host invalidates eligibility so toggleVoicePillReplyMode never touches remote page.
+        try await loadReplyModeDoc(in: controller.webView, baseURL: controller.destination.url)
+        manager.stopVoiceHUD()
+        XCTAssertTrue(manager.triggerVoiceShortcutPress())
+        manager.triggerVoiceShortcutRelease()
+        let reattachDeadline = Date().addingTimeInterval(3)
+        while Date() < reattachDeadline {
+            if states.last == .ready(micMode: "open_mic", replyMode: "silent", muted: false, talking: true) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        controller.select(remote)
+        try await loadReplyModeDoc(in: controller.webView, baseURL: remote.endpoint.url)
+        manager.toggleVoicePillReplyMode()
+        try await Task.sleep(for: .milliseconds(150))
+        let remoteEvents = try await voicePTTEvents(in: controller.webView)
+        XCTAssertEqual(remoteEvents, [String](), "Remote page must never receive setReplyMode")
     }
 
     func destination(identity: String = "synthetic-host") throws -> (RegisteredService, WorkspaceDestination) {

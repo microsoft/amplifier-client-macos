@@ -184,7 +184,7 @@ public enum InkHotkeyAction: String, CaseIterable, Sendable {
         switch self {
         case .quickInvoke: return "Quick Message"
         case .toggleEditInk: return "Edit Ink Overlay"
-        case .pushToTalk: return "Push-to-Talk (Hold)"
+        case .pushToTalk: return "Voice"
         }
     }
 }
@@ -486,7 +486,10 @@ public final class GlobalHotkeyManager {
             registration.releaseHandler?()
             if let action { onRelease?(action) }
         } else {
-            if let action { activePressedActions.insert(action) }
+            // Ignore keyboard autorepeat presses while this action is already held.
+            if let action, !activePressedActions.insert(action).inserted {
+                return noErr
+            }
             registration.handler()
             if let action { onTrigger?(action) }
         }
