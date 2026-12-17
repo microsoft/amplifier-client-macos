@@ -1,3 +1,16 @@
+# Amplifier for Mac 0.1.35
+
+Restores your last-open workspace windows when you reopen Amplifier (including
+the first time you open a window after a start-at-login launch), preserving
+each window's retained views, screen position, and stacking order while
+starting any managed local service as needed.
+
+Adds **File → Reopen Last Windows** (`⇧⌘T`) and a **File → Recent Windows**
+submenu (with **Clear Recent Windows**) so you can rehydrate individual past
+windows without duplicating open views, persisting private chat titles to
+Preferences, or retargeting removed or paused computers. Your existing chats,
+settings and saved connections stay in place.
+
 # Amplifier for Mac 0.1.34
 
 Defaults the global Voice shortcut to Silent reply mode on Realtime so calls

@@ -75,9 +75,20 @@ enum Keychain {
     private var maintenanceMessage = "Service updates have not been checked."
     private var explicitQuit = false
     private let savedMessagesMenu = NSMenu(title: "Saved messages")
+    private let recentWindowsMenu = NSMenu(title: "Recent Windows")
+    private var recentWindowsMenuDelegate: MenuOpenDelegate?
+    private var reopenLastWindowsMenuItem: NSMenuItem?
+    private var windowHistory = WorkspaceWindowHistory()
+    /// Volatile in-memory labels for windows observed during this process only.
+    /// Never persisted to Preferences; cleared on removal, Clear Recent, or exit.
+    private var sessionWindowLabels: [String: String] = [:]
+    private var historySaveTask: Task<Void, Never>?
+    private var restoringWindows = false
+    private var hasOpenedWorkspaceSinceLaunch = false
     private var startupWindow: WorkspaceStartupWindow?
     private var shutdownWindow: WorkspaceShutdownWindow?
     private var quitting = false
+    private var terminating = false
     private var exitingForSoftwareRemoval = false
     private let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Amplifier for Mac/journal.json")
@@ -155,6 +166,27 @@ enum Keychain {
                   !service.paused, let managed = try? self.registry.managedWorkspace() else { return false }
             return managed == service && managed.managedLocal == local
         }
+        workspaces.onWindowClosed = { [weak self] closed in
+            guard let self, !self.terminating else { return }
+            self.historySaveTask?.cancel(); self.historySaveTask = nil
+            // Revalidate against current registrations so deferred download
+            // closes can never resurrect a removed or host-changed computer.
+            guard let validClosed = closed.pruned(against: self.registry.services) else { return }
+            let remaining = self.restoringWindows ? [] : self.workspaces.openWorkSnapshots()
+            self.windowHistory.recordClosed(validClosed, remainingOpen: remaining)
+            self.windowHistory.save(to: self.defaults)
+        }
+        workspaces.onWindowsChanged = { [weak self] in
+            self?.scheduleWindowHistorySave()
+        }
+        workspaces.onActiveTitleChanged = { [weak self] viewID, rawTitle, serviceName in
+            guard let self else { return }
+            if let clean = SavedWorkspaceWindow.cleanSessionLabel(rawTitle, serviceName: serviceName) {
+                self.sessionWindowLabels[viewID] = clean
+            } else {
+                self.sessionWindowLabels.removeValue(forKey: viewID)
+            }
+        }
         updater.changed = { [weak self] in
             guard let self else { return }
             self.updateMenuItem?.title = self.updater.updateMenuTitle
@@ -190,6 +222,7 @@ enum Keychain {
             defaults.set(try JSONEncoder().encode(registry), forKey: ServiceRegistry.defaultsKey)
             registryReady = true
         } catch { status = "Saved services could not be read. Existing credentials and replies are kept." }
+        windowHistory = WorkspaceWindowHistory.load(from: defaults)
         UNUserNotificationCenter.current().delegate = self
         let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply", options: [],
             textInputButtonTitle: "Send", textInputPlaceholder: "Reply to this chat")
@@ -281,6 +314,7 @@ enum Keychain {
         connect()
         do {
             if try workspaces.restoreRestart(defaults: defaults) {
+                hasOpenedWorkspaceSinceLaunch = true
                 refreshLocalService(); return // Observe only; never auto-start after an app-only restart.
             }
         } catch { showLocalError(error); return }
@@ -300,7 +334,9 @@ enum Keychain {
             } else if let bundled = OnlineBootstrap.bundledResources {
                 promptThinSetup(resources: bundled)
             } else { showLocalComputer() }
-        } else if opensWorkspace { openHost() }
+        } else if opensWorkspace {
+            openHost()
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -326,6 +362,15 @@ enum Keychain {
         app.addItem(withTitle: "Quit Amplifier", action: #selector(quitAmplifier), keyEquivalent: "q").target = self
         let file = section("File")
         file.addItem(withTitle: "New Window", action: #selector(newWorkspace), keyEquivalent: "n").target = self
+        let reopenLast = file.addItem(withTitle: "Reopen Last Windows", action: #selector(reopenLastWindows), keyEquivalent: "t")
+        reopenLast.keyEquivalentModifierMask = [.command, .shift]
+        reopenLast.target = self
+        reopenLastWindowsMenuItem = reopenLast
+        let recentDelegate = MenuOpenDelegate { [weak self] in self?.rebuildRecentWindowsMenu() }
+        recentWindowsMenuDelegate = recentDelegate
+        recentWindowsMenu.delegate = recentDelegate
+        file.addItem(withTitle: "Recent Windows", action: nil, keyEquivalent: "").submenu = recentWindowsMenu
+        file.addItem(.separator())
         file.addItem(withTitle: "New Quick Message…", action: #selector(newQuickMessage), keyEquivalent: "").target = self
         file.addItem(withTitle: "Open in Browser", action: #selector(openInBrowser), keyEquivalent: "").target = self
         file.addItem(withTitle: "Switch Computer…", action: #selector(switchWorkspaceComputer), keyEquivalent: "").target = self
@@ -409,6 +454,7 @@ enum Keychain {
         guard registryReady else { throw CompanionError.uncertain }
         defaults.set(try JSONEncoder().encode(next), forKey: ServiceRegistry.defaultsKey)
         registry = next
+        pruneWindowHistory()
     }
     private func serviceTitle(_ state: ServiceConnection) -> String {
         let name = state.registration.displayName
@@ -417,6 +463,7 @@ enum Keychain {
     }
     private func connect() {
         guard registryReady, storageReady else { rebuildMenu(); return }
+        pruneWindowHistory()
         do { try persist() } catch { status = error.localizedDescription; rebuildMenu(); return }
         for record in registry.services {
             let state = connections[record.id] ?? ServiceConnection(record)
@@ -1282,43 +1329,233 @@ enum Keychain {
         workspaces.open(service, chat: entry.sessionID)
     }
     @objc private func openHost() {
+        guard !workspaces.restarting, !maintenanceBusy else { return }
+        if !hasOpenedWorkspaceSinceLaunch && workspaces.openWorkSnapshots().isEmpty {
+            hasOpenedWorkspaceSinceLaunch = true
+            let lastOpen = windowHistory.restorableLastOpen(in: registry.services, excludingViewIDs: workspaces.activeViewIDs)
+            if !lastOpen.isEmpty { restoreSavedWindows(lastOpen); return }
+        }
+        hasOpenedWorkspaceSinceLaunch = true
         if let selected { openWorkspace(selected.registration) }
         else { showServiceSettings() }
     }
     @objc private func newWorkspace() {
+        hasOpenedWorkspaceSinceLaunch = true
         if workspaces.hasVisibleWindow { workspaces.newWindow() }
         else if let selected { openWorkspace(selected.registration, newWindow: true) }
         else { showServiceSettings() }
     }
-    @objc private func switchWorkspaceComputer() { workspaces.showComputers() }
-    @objc private func openInBrowser() {
-        if workspaces.hasVisibleWindow { workspaces.openBrowser() }
-        else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
+    private func pruneWindowHistory() {
+        guard registryReady else { return }
+        if windowHistory.prune(against: registry.services) {
+            windowHistory.save(to: defaults)
+        }
+        let liveEligibleIDs = workspaces.openWorkSnapshots()
+            .compactMap { $0.pruned(against: registry.services) }
+            .flatMap(\.viewIDs)
+        let validIDs = Set(windowHistory.lastOpen.flatMap(\.viewIDs))
+            .union(windowHistory.recent.flatMap(\.viewIDs))
+            .union(liveEligibleIDs)
+        sessionWindowLabels = sessionWindowLabels.filter { validIDs.contains($0.key) }
     }
-    private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false, reset: Bool = false) {
-        guard !workspaces.restarting else { return }
+    private func scheduleWindowHistorySave() {
+        guard !terminating, !restoringWindows, !workspaces.restarting else { return }
+        historySaveTask?.cancel()
+        historySaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, !self.terminating, !self.restoringWindows, !self.workspaces.restarting else { return }
+            let open = self.workspaces.openWorkSnapshots()
+            guard !open.isEmpty else { return }
+            self.windowHistory.recordOpenSnapshot(open)
+            self.windowHistory.save(to: self.defaults)
+        }
+    }
+    private func recordOpenWindowsForQuit(_ captured: [SavedWorkspaceWindow]? = nil) {
+        historySaveTask?.cancel(); historySaveTask = nil
+        let open = (captured?.isEmpty == false ? captured : nil) ?? workspaces.openWorkSnapshots()
+        guard !open.isEmpty else { return }
+        windowHistory.recordQuit(openWindows: open)
+        windowHistory.save(to: defaults, synchronize: true)
+    }
+    private static let recentTimestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        formatter.doesRelativeDateFormatting = true
+        return formatter
+    }()
+    private func currentReopenTargets() -> [SavedWorkspaceWindow] {
+        windowHistory.reopenTargets(in: registry.services, excludingViewIDs: workspaces.activeViewIDs)
+    }
+    private func reopenMenuTitle(for targets: [SavedWorkspaceWindow]) -> String {
+        targets.count == 1 ? "Reopen Last Window" : "Reopen Last Windows"
+    }
+    private func rebuildRecentWindowsMenu() {
+        recentWindowsMenu.removeAllItems(); recentWindowsMenu.autoenablesItems = false
+        let items = windowHistory.restorableRecent(in: registry.services, excludingViewIDs: workspaces.activeViewIDs)
+        if items.isEmpty {
+            recentWindowsMenu.addItem(withTitle: "No Recent Windows", action: nil, keyEquivalent: "").isEnabled = false
+        } else {
+            for entry in items {
+                let label = entry.activeView.flatMap { sessionWindowLabels[$0.id] }
+                let timestamp = label == nil ? Self.recentTimestampFormatter.string(from: entry.savedAt) : nil
+                let row = recentWindowsMenu.addItem(
+                    withTitle: entry.menuTitle(in: registry.services, sessionLabel: label, timestamp: timestamp),
+                    action: #selector(reopenRecentWindow(_:)), keyEquivalent: "")
+                row.representedObject = entry.id; row.target = self
+            }
+            recentWindowsMenu.addItem(.separator())
+            recentWindowsMenu.addItem(withTitle: "Clear Recent Windows",
+                action: #selector(clearRecentWindows), keyEquivalent: "").target = self
+        }
+        reopenLastWindowsMenuItem?.title = reopenMenuTitle(for: currentReopenTargets())
+    }
+    @objc private func reopenLastWindows() {
+        let targets = currentReopenTargets()
+        guard !targets.isEmpty else { return }
+        hasOpenedWorkspaceSinceLaunch = true
+        restoreSavedWindows(targets)
+    }
+    @objc private func reopenRecentWindow(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let entry = windowHistory.recent.first(where: { $0.id == id }) else { return }
+        hasOpenedWorkspaceSinceLaunch = true
+        restoreSavedWindows([entry])
+    }
+    @objc private func clearRecentWindows() {
+        sessionWindowLabels.removeAll()
+        windowHistory.clear(keepingOpen: workspaces.openWorkSnapshots())
+        windowHistory.save(to: defaults)
+        rebuildRecentWindowsMenu()
+    }
+    private func restoreSavedWindows(_ entries: [SavedWorkspaceWindow]) {
+        guard !workspaces.restarting, !maintenanceBusy else { return }
         guard !quitting else { shutdownWindow?.show(); return }
-        guard !service.paused else { showServiceSettings(); return }
-        if reset && (try? WorkspaceDestination.resetURL(for: service)) == nil { showServiceSettings(); return }
-        guard let local = service.managedLocal else { workspaces.open(service, newWindow: newWindow); return }
+        guard !restoringWindows else { if localOperation { startupWindow?.show() }; return }
+        enum PlanStep { case focus(SavedWorkspaceWindow), remote(SavedWorkspaceWindow), local(SavedWorkspaceWindow) }
+        var steps: [PlanStep] = []
+        var plannedOrder: [String] = []
+        var seen = workspaces.activeViewIDs
+        var localEntries: [SavedWorkspaceWindow] = []
+        var neededLocalService: RegisteredService?
+        for entry in entries {
+            if workspaces.containsOpenView(for: entry), let id = entry.activeView?.id {
+                steps.append(.focus(entry)); plannedOrder.append(id)
+                continue
+            }
+            guard let retained = entry.retained(in: registry.services, excludingViewIDs: seen),
+                  let activeID = retained.activeView?.id else { continue }
+            seen.formUnion(retained.viewIDs)
+            let managedServices = retained.window.views.compactMap { view -> RegisteredService? in
+                guard let destination = view.destination(in: registry.services),
+                      let service = registry.services.first(where: { destination.matches($0) }),
+                      service.managedLocal != nil else { return nil }
+                return service
+            }
+            if managedServices.isEmpty {
+                steps.append(.remote(retained)); plannedOrder.append(activeID)
+            } else {
+                steps.append(.local(retained)); plannedOrder.append(activeID)
+                localEntries.append(retained)
+                if neededLocalService == nil { neededLocalService = managedServices.first }
+            }
+        }
+        guard !steps.isEmpty else { return }
+        restoringWindows = true
+        var restoredImmediate = false
+        for step in steps {
+            switch step {
+            case .focus(let entry):
+                if workspaces.restore(entry) { restoredImmediate = true }
+            case .remote(let entry):
+                if workspaces.restore(entry) { restoredImmediate = true }
+            case .local:
+                break
+            }
+        }
+        guard !localEntries.isEmpty, let targetService = neededLocalService else {
+            restoringWindows = false
+            if restoredImmediate {
+                workspaces.applyZOrder(activeViewIDs: plannedOrder)
+                scheduleWindowHistorySave()
+            }
+            return
+        }
+        let started = startManagedLocalService(for: targetService, onFinish: { [weak self] in
+            self?.restoringWindows = false
+        }, onReady: { [weak self] in
+            guard let self else { return }
+            var restoredLocal = false
+            for entry in localEntries {
+                if self.workspaces.restore(entry) { restoredLocal = true }
+            }
+            self.workspaces.applyZOrder(activeViewIDs: plannedOrder)
+            self.restoringWindows = false
+            if restoredLocal {
+                self.scheduleWindowHistorySave()
+                await self.continueComputerSetup(for: targetService)
+            }
+        })
+        if !started {
+            restoringWindows = false
+        }
+    }
+    /// Shared managed-local admission and startup path for opening or restoring
+    /// workspace windows. Enforces `managedWorkspace()` uniqueness, checks
+    /// `maintenanceBusy` and `localOperation`, and revalidates installation,
+    /// registration and pending handoffs across every async suspension point.
+    @discardableResult
+    private func startManagedLocalService(for service: RegisteredService,
+                                          onFinish: (() -> Void)? = nil,
+                                          onReady: @escaping @MainActor () async -> Void) -> Bool {
+        guard !workspaces.restarting, !maintenanceBusy else { return false }
+        guard !quitting else { shutdownWindow?.show(); return false }
+        let local: ManagedLocalInstallation
+        let initialPending: InstalledAppHandoff?
         do {
-            if let pending = try InstalledAppHandoff.pending(), pending.installation == local {
-                if pending.removalPlanIdentity != nil { removeLocalInstallation(local, observeOnly: true); return }
+            guard let managed = try registry.managedWorkspace(), managed == service,
+                  let installation = managed.managedLocal else {
+                throw CompanionError.changedService
+            }
+            local = installation
+            initialPending = try InstalledAppHandoff.pending()
+            if let pending = initialPending, pending.installation == local {
+                if pending.removalPlanIdentity != nil { removeLocalInstallation(local, observeOnly: true); return false }
                 if pending.reinstalledBy != nil, pending.reinstallStart != .completed {
-                    openSetupContinuation(pending); return
+                    openSetupContinuation(pending); return false
                 }
             }
-        } catch { showLocalError(error); return }
-        guard !localOperation else { startupWindow?.show(); return }
+        } catch { showLocalError(error); return false }
+        guard !localOperation else { startupWindow?.show(); return false }
         localOperation = true
         let progress = WorkspaceStartupWindow(); startupWindow = progress; progress.show()
         Task {
-            defer { localOperation = false; startupWindow = nil; progress.close() }
+            defer { localOperation = false; startupWindow = nil; progress.close(); onFinish?() }
             do {
+                @MainActor func revalidate() throws {
+                    guard !quitting, !workspaces.restarting, !maintenanceBusy, registryReady,
+                          try registry.managedWorkspace() == service,
+                          service.managedLocal == local, !service.paused,
+                          try InstalledAppHandoff.pending() == initialPending else {
+                        throw CompanionError.changedService
+                    }
+                }
+                try revalidate()
                 let observed = try await Task.detached { try HostSetupRunner.observeInstalled(at: URL(fileURLWithPath: local.root)) }.value
-                try await finishOpening(service, observed: observed, progress: progress, newWindow: newWindow, reset: reset)
+                try revalidate()
+                guard observed.installation == local else { throw CompanionError.changedService }
+                if !observed.ready {
+                    guard observed.stopped else { throw HostSetupError.incomplete("Amplifier is not ready yet. Check its local service before opening it again.") }
+                    progress.starting()
+                    _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value
+                    try revalidate()
+                }
+                if progress.finish() {
+                    await onReady()
+                }
             } catch { if progress.finish() { showLocalError(error) } }
         }
+        return true
     }
     private func finishOpening(_ service: RegisteredService, observed: InstalledHostSnapshot,
                                progress: WorkspaceStartupWindow, newWindow: Bool = false, reset: Bool = false) async throws {
@@ -1329,12 +1566,34 @@ enum Keychain {
             progress.starting()
             _ = try await Task.detached { try HostSetupRunner.service(.start, installation: local) }.value
         }
-        guard !quitting, registryReady, registry.services.contains(service) else { throw CompanionError.changedService }
+        guard !quitting, !maintenanceBusy, registryReady, registry.services.contains(service) else { throw CompanionError.changedService }
         if progress.finish() {
+            hasOpenedWorkspaceSinceLaunch = true
             if reset { workspaces.openReset(service) }
             else {
                 workspaces.open(service, newWindow: newWindow)
                 await continueComputerSetup(for: service)
+            }
+        }
+    }
+    @objc private func switchWorkspaceComputer() { workspaces.showComputers() }
+    @objc private func openInBrowser() {
+        if workspaces.hasVisibleWindow { workspaces.openBrowser() }
+        else if let selected { NSWorkspace.shared.open(selected.registration.endpoint.url) }
+    }
+    private func openWorkspace(_ service: RegisteredService, newWindow: Bool = false, reset: Bool = false) {
+        hasOpenedWorkspaceSinceLaunch = true
+        guard !workspaces.restarting else { return }
+        guard !quitting else { shutdownWindow?.show(); return }
+        guard !service.paused else { showServiceSettings(); return }
+        if reset && (try? WorkspaceDestination.resetURL(for: service)) == nil { showServiceSettings(); return }
+        guard service.managedLocal != nil else { workspaces.open(service, newWindow: newWindow); return }
+        startManagedLocalService(for: service) { [weak self] in
+            guard let self else { return }
+            if reset { self.workspaces.openReset(service) }
+            else {
+                self.workspaces.open(service, newWindow: newWindow)
+                await self.continueComputerSetup(for: service)
             }
         }
     }
@@ -1716,7 +1975,7 @@ enum Keychain {
                     committed = ready.isReady && nativeReadyForAppRestart && workspaces.commitRestart()
                 } catch { showLocalError(error) }
                 if !committed { await workspaces.cancelRestart() }
-                else { quitting = true }
+                else { recordOpenWindowsForQuit(); terminating = true; quitting = true }
                 sender.reply(toApplicationShouldTerminate: committed)
             }
             return .terminateLater
@@ -1724,14 +1983,16 @@ enum Keychain {
         explicitQuit = false
         do { try preserveComposerDraft() }
         catch { showLocalError(error); return .terminateCancel }
-        if exitingForSoftwareRemoval { return .terminateNow }
+        if exitingForSoftwareRemoval { terminating = true; return .terminateNow }
         guard !maintenanceBusy else { return .terminateCancel }
         let installations = registry.services.compactMap(\.managedLocal)
         guard !quitting, !localOperation, !maintenanceBusy else { return .terminateCancel }
+        let quitSnapshot = workspaces.openWorkSnapshots()
         quitting = true
         Task {
             var allowTermination = false
             defer {
+                if allowTermination { recordOpenWindowsForQuit(quitSnapshot); terminating = true }
                 shutdownWindow?.finish(); shutdownWindow = nil
                 quitting = false; sender.reply(toApplicationShouldTerminate: allowTermination)
             }
@@ -1804,6 +2065,10 @@ enum Keychain {
     }
     @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(reopenLastWindows):
+            let targets = currentReopenTargets()
+            menuItem.title = reopenMenuTitle(for: targets)
+            return !quitting && !maintenanceBusy && !restoringWindows && !workspaces.restarting && !targets.isEmpty
         case #selector(toggleEditInk):
             menuItem.title = editInkToggleTitle
             applyMenuShortcut(for: .toggleEditInk, to: menuItem)
@@ -2129,6 +2394,12 @@ enum Keychain {
             observe: { [content] in content.changed = $0 })
     }
 
+}
+
+@MainActor private final class MenuOpenDelegate: NSObject, NSMenuDelegate {
+    private let onOpen: () -> Void
+    init(_ onOpen: @escaping () -> Void) { self.onOpen = onOpen }
+    func menuNeedsUpdate(_ menu: NSMenu) { onOpen() }
 }
 
 MainActor.assumeIsolated {

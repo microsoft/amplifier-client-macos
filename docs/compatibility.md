@@ -1,5 +1,34 @@
 # Contract and host compatibility record
 
+## Window restoration and Recent Windows candidate
+
+Extends the existing `WorkspaceWindowState` / `WorkspaceViewState` retained-view
+presentation format from app-only restart (`workspaceRestart.v1`) to explicit
+relaunch, first workspace open after a passive login-item launch,
+`File → Reopen Last Windows` (`⇧⌘T`), and `File → Recent Windows`
+(`workspaceWindowHistory.v1`).
+
+Native Preferences persist only opaque 32-hex retained-view IDs, exact
+registration/profile bindings (carrying the existing `WorkspaceDestination.profileKey`
+origin binding already persisted by `WorkspaceRestartState`), window frame
+geometry, and `savedAt` timestamps. Private chat titles, workspace names, page
+titles, drafts, cookies, and credentials are never written to Preferences;
+optional page titles are held strictly in process memory for the current run
+and cleared on registration removal, Clear Recent Windows, or exit.
+
+Registrations that are removed or whose `hostIdentity` changes are pruned from
+Preferences and never retargeted; paused registrations stay ineligible until
+unpaused. Passive launches (login item, notification activation) never restore
+windows or start a local service; the first deliberate workspace open restores
+the last-open set. The paired web client's `view-storage.js` remains the sole
+owner of view recovery and sign-in scoping, so a restored view ID after a new
+sign-in safely opens a fresh view without leaking prior chat state.
+
+Closed controllers retained for active downloads keep ownership of their view
+IDs until downloads finish so two live documents never share a view ID. Restored
+frames select the display with the greatest intersection area before clamping;
+full-screen and minimized OS window states are not claimed.
+
 ## Native host ink bridge candidate
 
 Based on native `c2541c3d` (PR 118), this additive transport reuses the selected
