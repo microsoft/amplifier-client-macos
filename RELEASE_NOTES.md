@@ -1,3 +1,17 @@
+# Amplifier for Mac 0.1.32
+
+Updates Amplifier's default opt-in global shortcuts (and the View menu Edit Ink
+Overlay shortcut) to avoid colliding with common desktop assistant chords:
+Control-Option-Shift-A for Quick Message, Control-Option-Shift-I for Edit Ink
+Overlay, and Control-Option-Shift-T for Push-to-Talk. Open View -> Configure
+Global Shortcuts... to customize them or reset all shortcuts back to defaults,
+with duplicate and reserved-chord checks.
+
+Fixes Edit Ink Overlay selection and editing so clicking, dragging, resizing,
+and deleting drawn strokes works reliably across the screen, with highlighted
+Select and Draw controls and cursor feedback. Your existing chats, settings and
+saved connections stay in place.
+
 # Amplifier for Mac 0.1.31
 
 Adds an opt-in, default-off global Push-to-Talk shortcut (`⌥⇧Space`) wired to local Amplifier workspaces so you can hold to talk and release to send while working across desktop apps without changing existing keyboard shortcuts or voice defaults.

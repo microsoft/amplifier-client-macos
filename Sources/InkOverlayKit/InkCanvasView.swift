@@ -52,6 +52,7 @@ public final class InkCanvasView: NSView {
     override public var isOpaque: Bool { false }
     override public var isFlipped: Bool { true }
     override public var acceptsFirstResponder: Bool { store.mode == .editInk }
+    override public func acceptsFirstMouse(for event: NSEvent?) -> Bool { store.mode == .editInk }
 
     public var visibleItems: [InkItem] {
         store.items.filter { itemBelongsToDisplay($0) }
@@ -105,6 +106,12 @@ public final class InkCanvasView: NSView {
 
     override public func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
+        if store.mode == .editInk {
+            let border = NSBezierPath(rect: bounds.insetBy(dx: 1.5, dy: 1.5))
+            NSColor.controlAccentColor.withAlphaComponent(0.55).setStroke()
+            border.lineWidth = 3.0
+            border.stroke()
+        }
         drawItems(visibleItems, in: context, includeEditChrome: store.mode == .editInk)
 
         if case let .drawingFreehand(points) = interaction, !points.isEmpty {
@@ -405,11 +412,38 @@ public final class InkCanvasView: NSView {
     public func hitTestItem(at point: CGPoint) -> InkItem? {
         let p = InkPoint(point)
         for item in visibleItems.reversed() {
-            if localItem(item).bounds.insetBy(dx: -6, dy: -6).contains(p) {
+            if localItem(item).bounds.insetBy(dx: -10, dy: -10).contains(p) {
                 return item
             }
         }
         return nil
+    }
+
+    private func updateCursor(for point: CGPoint) {
+        guard store.mode == .editInk else { return }
+        switch interaction {
+        case .moving:
+            NSCursor.closedHand.set()
+            return
+        case .resizing, .drawingFreehand:
+            NSCursor.crosshair.set()
+            return
+        case .none:
+            break
+        }
+        if store.editTool == .freehand {
+            NSCursor.crosshair.set()
+            return
+        }
+        if let selectedID = store.selectedItemID,
+           let selected = store.item(id: selectedID),
+           hitTestHandle(at: point, for: selected) != nil {
+            NSCursor.crosshair.set()
+        } else if hitTestItem(at: point) != nil {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
     }
 
     override public func mouseMoved(with event: NSEvent) {
@@ -420,15 +454,25 @@ public final class InkCanvasView: NSView {
             hoveredItemID = hitID
             needsDisplay = true
         }
+        updateCursor(for: point)
+    }
+
+    override public func mouseExited(with event: NSEvent) {
+        guard store.mode == .editInk else { return }
+        hoveredItemID = nil
+        NSCursor.arrow.set()
+        needsDisplay = true
     }
 
     override public func mouseDown(with event: NSEvent) {
         guard store.mode == .editInk else { return }
+        window?.makeKey()
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
 
         if store.editTool == .freehand {
             interaction = .drawingFreehand(points: [InkPoint(point)])
+            updateCursor(for: point)
             needsDisplay = true
             return
         }
@@ -437,6 +481,7 @@ public final class InkCanvasView: NSView {
            let selected = store.item(id: selectedID),
            let handle = hitTestHandle(at: point, for: selected) {
             interaction = .resizing(itemID: selectedID, handle: handle)
+            updateCursor(for: point)
             return
         }
 
@@ -447,6 +492,7 @@ public final class InkCanvasView: NSView {
             store.select(id: nil)
             interaction = .none
         }
+        updateCursor(for: point)
         needsDisplay = true
     }
 
@@ -491,6 +537,7 @@ public final class InkCanvasView: NSView {
             store.select(id: added?.id)
         }
         interaction = .none
+        updateCursor(for: convert(event.locationInWindow, from: nil))
         needsDisplay = true
     }
 
