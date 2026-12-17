@@ -37,7 +37,7 @@ private final class RecorderMonitorBox: @unchecked Sendable {
 }
 
 /// Native macOS panel for configuring Amplifier's opt-in global shortcuts
-/// (Quick Message, Edit Ink Overlay, and Push-to-Talk).
+/// (Quick Message, Edit Ink Overlay, and Voice).
 @MainActor
 public final class GlobalShortcutsWindow: NSWindowController, NSWindowDelegate {
     private let defaults: UserDefaults
@@ -46,7 +46,7 @@ public final class GlobalShortcutsWindow: NSWindowController, NSWindowDelegate {
     private let currentFailures: () -> [String: HotkeyRegistrationError]
 
     private let inkEnabledCheckbox = NSButton(checkboxWithTitle: "Enable Global Ink Shortcuts (Quick Message & Edit Ink)", target: nil, action: nil)
-    private let pttEnabledCheckbox = NSButton(checkboxWithTitle: "Enable Global Push-to-Talk Shortcut", target: nil, action: nil)
+    private let pttEnabledCheckbox = NSButton(checkboxWithTitle: "Enable Global Voice Shortcut", target: nil, action: nil)
     private var recorderButtons: [InkHotkeyAction: NSButton] = [:]
     private let feedbackLabel = NSTextField(wrappingLabelWithString: "")
 

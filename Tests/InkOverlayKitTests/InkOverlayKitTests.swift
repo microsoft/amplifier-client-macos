@@ -2083,6 +2083,16 @@ final class InkOverlayKitTests: XCTestCase {
         let pill = VoiceOverlayPillController(presentsPanel: false)
         defer { pill.shutdown() }
 
+        func findView<T: NSView>(id: String, as type: T.Type) -> T? {
+            guard let root = pill.panel?.contentView else { return nil }
+            var stack: [NSView] = [root]
+            while let view = stack.popLast() {
+                if let match = view as? T, view.accessibilityIdentifier() == id { return match }
+                stack.append(contentsOf: view.subviews)
+            }
+            return nil
+        }
+
         XCTAssertEqual(pill.state, .hidden)
         let precreatedID = try XCTUnwrap(pill.overlayWindowID)
         XCTAssertGreaterThan(precreatedID, 0)
@@ -2093,18 +2103,110 @@ final class InkOverlayKitTests: XCTestCase {
         XCTAssertTrue(overlay.overlayWindowIDs.contains(precreatedID),
                       "Voice pill window ID must be included in InkOverlayController.overlayWindowIDs for capture exclusion")
 
+        var replyModeClicks = 0
+        pill.onReplyModeAction = { replyModeClicks += 1 }
+
         pill.update(.starting)
         let panel = try XCTUnwrap(pill.panel)
         XCTAssertEqual(panel.sharingType, .none)
         XCTAssertFalse(panel.canBecomeKey)
 
-        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "push_to_talk", muted: false, talking: true))
-        XCTAssertEqual(pill.state, .ready(shortcutHint: "⌃⌥⇧T", micMode: "push_to_talk", muted: false, talking: true))
+        let speakerBtn = try XCTUnwrap(findView(id: "voice-pill-speaker", as: NSButton.self))
+        let pillLabel = try XCTUnwrap(findView(id: "voice-pill-label", as: NSTextField.self))
+        XCTAssertTrue(speakerBtn.isHidden, "Speaker button must stay hidden while starting")
 
-        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "open_mic", muted: true, talking: false))
+        // Open-mic + silent (unmuted and muted)
+        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "open_mic", replyMode: "silent", muted: false, talking: true))
+        XCTAssertEqual(pill.state, .ready(shortcutHint: "⌃⌥⇧T", micMode: "open_mic", replyMode: "silent", muted: false, talking: true))
+        XCTAssertFalse(speakerBtn.isHidden)
+        XCTAssertEqual(pillLabel.stringValue, "Listening · Silent")
+        XCTAssertEqual(speakerBtn.toolTip, "Silent mode — click to enable spoken replies")
+        XCTAssertEqual(speakerBtn.accessibilityLabel(), "Enable Spoken Replies")
+        XCTAssertEqual(speakerBtn.accessibilityValue() as? String, "Silent")
+        XCTAssertEqual(speakerBtn.image?.accessibilityDescription, "Silent Mode")
+
+        speakerBtn.performClick(nil)
+        XCTAssertEqual(replyModeClicks, 1)
+
+        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "open_mic", replyMode: "silent", muted: true, talking: false))
+        XCTAssertEqual(pillLabel.stringValue, "Muted · Silent")
+
+        // Open-mic + spoken (unmuted and muted)
+        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "open_mic", replyMode: "spoken", muted: false, talking: true))
+        XCTAssertEqual(pillLabel.stringValue, "Listening")
+        XCTAssertEqual(speakerBtn.toolTip, "Spoken replies — click to switch to silent mode")
+        XCTAssertEqual(speakerBtn.accessibilityLabel(), "Switch to Silent Mode")
+        XCTAssertEqual(speakerBtn.accessibilityValue() as? String, "Spoken")
+        XCTAssertEqual(speakerBtn.image?.accessibilityDescription, "Spoken Replies")
+
+        speakerBtn.performClick(nil)
+        XCTAssertEqual(replyModeClicks, 2)
+
+        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "open_mic", replyMode: "spoken", muted: true, talking: false))
+        XCTAssertEqual(pillLabel.stringValue, "Muted")
+
+        // Push-to-talk still renders hold/listening label and keeps speaker toggle visible
+        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "push_to_talk", replyMode: "silent", muted: false, talking: true))
+        XCTAssertEqual(pill.state, .ready(shortcutHint: "⌃⌥⇧T", micMode: "push_to_talk", replyMode: "silent", muted: false, talking: true))
+        XCTAssertEqual(pillLabel.stringValue, "Listening…")
+        XCTAssertFalse(speakerBtn.isHidden)
+
         pill.update(.notice("Send or clear your draft first to start voice"))
+        XCTAssertTrue(speakerBtn.isHidden, "Speaker button must hide on notice")
         pill.update(.hidden)
         XCTAssertEqual(pill.state, .hidden)
+    }
+
+    @MainActor
+    func testCarbonHotkeyIgnoresAutorepeatPressWhileHeld() throws {
+        let manager = InkGlobalHotkeyManager()
+        defer { manager.unregisterAll() }
+        var events: [String] = []
+        manager.onTrigger = { events.append("down:\($0.rawValue)") }
+        manager.onRelease = { events.append("up:\($0.rawValue)") }
+        manager.onCancel = { events.append("cancel:\($0.rawValue)") }
+
+        let combo = HotkeyCombo(keyCode: UInt32(kVK_F15), modifiers: UInt32(controlKey | optionKey | shiftKey))
+        guard case .success = manager.register(id: InkHotkeyAction.pushToTalk.rawValue, combo: combo, handler: {}) else {
+            throw XCTSkip("Carbon global hotkeys unavailable in this session")
+        }
+        let id = try XCTUnwrap(manager.numericID(for: InkHotkeyAction.pushToTalk.rawValue))
+
+        XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+        XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+        XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+        XCTAssertEqual(events, ["down:push-to-talk"], "Autorepeat presses while held must not re-fire onTrigger")
+
+        XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyReleased), noErr)
+        XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+        XCTAssertEqual(events, ["down:push-to-talk", "up:push-to-talk", "down:push-to-talk"])
+    }
+
+    @MainActor
+    func testVoiceShortcutPublicNamingUsesCleanAmplifierTerminology() throws {
+        XCTAssertEqual(InkHotkeyAction.pushToTalk.displayTitle, "Voice")
+        let suite = "ShortcutNamingTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let controller = GlobalShortcutsWindow(
+            defaults: defaults,
+            onChanged: {},
+            onRecordingChanged: { _ in },
+            currentFailures: { [:] }
+        )
+        let root = try XCTUnwrap(controller.window?.contentView)
+        var texts: [String] = []
+        var stack: [NSView] = [root]
+        while let view = stack.popLast() {
+            if let button = view as? NSButton { texts.append(button.title) }
+            if let field = view as? NSTextField { texts.append(field.stringValue) }
+            stack.append(contentsOf: view.subviews)
+        }
+        XCTAssertTrue(texts.contains("Enable Global Voice Shortcut"))
+        XCTAssertTrue(texts.contains("Voice:"))
+        XCTAssertFalse(texts.contains { $0.localizedCaseInsensitiveContains("Copilot") },
+                       "Public shortcut UI must not display 'Copilot' terminology: \(texts)")
     }
     #endif
 }

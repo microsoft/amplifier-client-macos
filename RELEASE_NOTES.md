@@ -1,3 +1,16 @@
+# Amplifier for Mac 0.1.34
+
+Defaults the global Voice shortcut to Silent reply mode on Realtime so calls
+open quietly with zero synthesized speech audio while keeping the channel open
+for commands and desktop reflexes. Press the global Voice shortcut again to end
+the call, or click the Voice pill's new Speaker toggle at any time to switch
+live between Silent and Spoken replies without reconnecting.
+
+Bundles the updated Amplifier host and web client with voice latency timing
+marks, fast reversible desktop reflexes (scroll, close tab, back/forward, focus
+window, clear ink), and floating screen-ink status notices for Silent replies.
+Your existing chats, settings and saved connections stay in place.
+
 # Amplifier for Mac 0.1.33
 
 Redesigns the Edit Ink floating toolbar into a compact frosted icon bar with
