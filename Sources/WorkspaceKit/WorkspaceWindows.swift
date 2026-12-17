@@ -44,6 +44,8 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     private var voiceShortcutHeld = false
     private var voiceShortcutPTTTalking = false
     public var onVoiceHUDStateChanged: ((WorkspaceVoiceHUDState) -> Void)?
+    public var onWindowClosed: ((SavedWorkspaceWindow) -> Void)?
+    public var onWindowsChanged: (() -> Void)?
     private var services: [RegisteredService] = []
     private var removingSoftware = false
     private var clearingProfiles = false
@@ -124,6 +126,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         }
         let controller = make(destination, reuseEmpty: !newWindow)
         controller.webView.load(URLRequest(url: url)); controller.show()
+        onWindowsChanged?()
     }
     /// Enter Settings through the current document's ordinary launch consumer.
     /// Offline entry uses native controls in that same window, without a page load.
@@ -860,6 +863,49 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         emptyWindow?.freeze(false)
         restartRequest = nil; cancellingRestart = false
     }
+    public var activeViewIDs: Set<String> {
+        Set(windows.filter { !$0.closed && $0.purpose == .work }
+            .flatMap { $0.retainedPages.filter { !$0.retired }.map(\.restart.id) })
+    }
+    /// Snapshots of open work windows in back-to-front z-order so restoring
+    /// preserves the previously frontmost window on top.
+    public func openWorkSnapshots() -> [SavedWorkspaceWindow] {
+        let open = windows.filter { !$0.closed && $0.purpose == .work }
+        guard !open.isEmpty else { return [] }
+        let frontToBack = NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+            .filter { candidate in open.contains { $0 === candidate } }
+        var ordered = Array(frontToBack.reversed())
+        for candidate in open where !ordered.contains(where: { $0 === candidate }) {
+            ordered.append(candidate)
+        }
+        return ordered.compactMap { $0.historySnapshot() }
+    }
+    public func containsOpenView(for saved: SavedWorkspaceWindow) -> Bool {
+        guard let targetID = saved.activeView?.id else { return false }
+        return windows.contains { !$0.closed && $0.purpose == .work && $0.retainedPages.contains { !$0.retired && $0.restart.id == targetID } }
+    }
+    /// Rehydrates a saved workspace window with its original view IDs and frame,
+    /// or focuses the existing live window if that view is already open.
+    @discardableResult public func restore(_ saved: SavedWorkspaceWindow) -> Bool {
+        guard !removingSoftware, !restarting else { return false }
+        if let targetID = saved.activeView?.id,
+           let existing = windows.first(where: { !$0.closed && $0.purpose == .work && $0.retainedPages.contains { !$0.retired && $0.restart.id == targetID } }) {
+            if let page = existing.retainedPages.first(where: { $0.restart.id == targetID }),
+               let service = services.first(where: { page.destination.matches($0) }) {
+                existing.select(service)
+            }
+            existing.show()
+            return true
+        }
+        guard let retained = saved.retained(in: services, excludingViewIDs: activeViewIDs),
+              let first = retained.window.views.first,
+              let destination = first.destination(in: services) else { return false }
+        let controller = make(destination, reuseEmpty: windows.isEmpty, viewID: first.id)
+        controller.restoreRestart(retained.window, services: services)
+        controller.show()
+        onWindowsChanged?()
+        return true
+    }
     /// App-only reopen never starts a host. Invalid registrations are omitted,
     /// and no retained view is retargeted to the currently preferred computer.
     public func restoreRestart(defaults: UserDefaults) throws -> Bool {
@@ -881,6 +927,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
             controller.show()
         }
         if !state.windows.isEmpty && retained.isEmpty { openSettings(hostAvailable: false) }
+        onWindowsChanged?()
         return true
     }
     private func make(_ destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil, reuseEmpty: Bool = false, viewID: String? = nil) -> WorkspaceWindow {
@@ -893,9 +940,21 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         controller.onVoicePTTInvalidation = { [weak self, weak controller] in
             if let controller { self?.cancelVoicePTT(for: controller) }
         }
+        controller.onStateChanged = { [weak self] in
+            guard let self, !self.removingSoftware, !self.restarting else { return }
+            self.onWindowsChanged?()
+        }
         controller.onClose = { [weak self, weak controller] in
-            guard let controller, !controller.hasActiveDownloads else { return }
-            self?.windows.removeAll { $0 === controller }
+            guard let self, let controller else { return }
+            if !self.removingSoftware, !self.restartCommitted, let snapshot = controller.historySnapshot() {
+                self.onWindowClosed?(snapshot)
+            }
+            if !controller.hasActiveDownloads {
+                self.windows.removeAll { $0 === controller }
+            }
+            if !self.removingSoftware, !self.restartCommitted {
+                self.onWindowsChanged?()
+            }
         }
         controller.onDownloadsChanged = { [weak self, weak controller] in
             guard let controller, controller.closed, !controller.hasActiveDownloads else { return }
@@ -904,7 +963,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         controller.onManage = { [weak self] in self?.manageConnections?() }
         controller.onPopup = { [weak self] target, configuration, url in
             guard let self, !self.removingSoftware, !self.restarting, self.services.contains(where: { target.matches($0) }), target.contains(url) else { return nil }
-            let next = self.make(target, configuration: configuration); next.show(); return next.webView
+            let next = self.make(target, configuration: configuration); next.show(); self.onWindowsChanged?(); return next.webView
         }
         windows.append(controller); controller.update(services); return controller
     }
@@ -941,12 +1000,14 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     private var localSection: WorkspaceSettingsSection?
     private var lastSettingsLayout: String?
     var onClose: (() -> Void)?
+    var onStateChanged: (() -> Void)?
     var onVoicePTTInvalidation: (() -> Void)?
     var onDownloadsChanged: (() -> Void)?
     var onManage: (() -> Void)?
     var onPopup: ((WorkspaceDestination, WKWebViewConfiguration, URL) -> WKWebView?)?
     var localMaintenance: ((RegisteredService) -> Bool)?
     var canClose: (() -> Bool)?
+    private var titleObservation: NSKeyValueObservation?
     private var restartShield: RestartInputShield?
     private weak var previousResponder: NSResponder?
     var retainedPages: [WorkspacePage] { pages.values.sorted { $0.restart.id < $1.restart.id } }
@@ -972,6 +1033,21 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
             activeViewID: active.restart.id, x: frame.minX, y: frame.minY, width: frame.width, height: frame.height,
             reset: purpose == .reset, settings: nativeSettingsVisible ? localSection?.rawValue : nil)
     }
+    func historySnapshot() -> SavedWorkspaceWindow? {
+        guard purpose == .work, !active.retired else { return nil }
+        let livePages = retainedPages.filter { !$0.retired }
+        guard !livePages.isEmpty else { return nil }
+        let frame = window?.frame ?? NSRect(x: 0, y: 0, width: 1160, height: 800)
+        let state = WorkspaceWindowState(
+            views: livePages.map { WorkspaceViewState(id: $0.restart.id, destination: $0.destination) },
+            activeViewID: active.restart.id,
+            x: frame.minX, y: frame.minY, width: frame.width, height: frame.height,
+            reset: false, settings: nil
+        )
+        let label = SavedWorkspaceWindow.cleanLabel(active.webView.title, serviceName: displayTitle)
+        let saved = SavedWorkspaceWindow(window: state, label: label)
+        return saved.valid ? saved : nil
+    }
     func restoreRestart(_ state: WorkspaceWindowState, services: [RegisteredService]) {
         onVoicePTTInvalidation?()
         purpose = state.reset ? .reset : .work
@@ -982,7 +1058,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         }
         let old = active
         if let current = pages.values.first(where: { $0.restart.id == state.activeViewID }) { active = current }
-        if old !== active { NSLayoutConstraint.deactivate(webConstraints); webTop?.isActive = false; old.webView.removeFromSuperview(); attachPage() }
+        if old !== active { NSLayoutConstraint.deactivate(webConstraints); webTop?.isActive = false; old.webView.removeFromSuperview(); attachPage(); refresh() }
         for page in retainedPages {
             var url = page.destination.url
             if state.reset { var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!; parts.query = "settings=reset"; url = parts.url! }
@@ -990,7 +1066,8 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         }
         if let section = state.settings.flatMap(WorkspaceSettingsSection.init(rawValue:)) { showNativeSettings(section) }
         else if state.activeViewID == nil { showNativeSettings(.computers) }
-        if let screen = window?.screen ?? NSScreen.main {
+        let desired = NSRect(x: state.x, y: state.y, width: state.width, height: state.height)
+        if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(desired) }) ?? window?.screen ?? NSScreen.main {
             let visible = screen.visibleFrame
             let width = min(state.width, visible.width), height = min(state.height, visible.height)
             window?.setFrame(NSRect(x: min(max(state.x, visible.minX), visible.maxX - width),
@@ -1034,7 +1111,8 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     }
     func closeForSoftwareRemoval() {
         onVoicePTTInvalidation?()
-        onClose = nil; onDownloadsChanged = nil; onManage = nil; onPopup = nil
+        titleObservation = nil
+        onClose = nil; onStateChanged = nil; onDownloadsChanged = nil; onManage = nil; onPopup = nil
         pages.values.forEach { $0.closeForSoftwareRemoval() }
         retiredDownloadPages.forEach { $0.closeForSoftwareRemoval() }
         localSettings = nil; settingsView = nil
@@ -1192,6 +1270,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         NSLayoutConstraint.deactivate(webConstraints); webTop?.isActive = false; previous.webView.removeFromSuperview()
         lastSettingsLayout = nil
         attachPage(); refresh(); active.chrome.activate(); window?.makeFirstResponder(webView)
+        onStateChanged?()
     }
     private func attachPage() {
         guard let content = window?.contentView else { return }
@@ -1203,6 +1282,9 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         dragView.removeFromSuperview(); dragView.frame = content.bounds
         dragView.autoresizingMask = [.width, .height]; content.addSubview(dragView)
         content.layoutSubtreeIfNeeded()
+        titleObservation = webView.observe(\.title, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.onStateChanged?() }
+        }
     }
     func accepts(_ page: WorkspacePage) -> Bool { !closed && page === active && !page.retired }
     func invalidateVoicePTT(for page: WorkspacePage) {
@@ -1315,10 +1397,13 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     @objc func zoomOut(_ sender: Any?) { webView.pageZoom = max(0.5, webView.pageZoom - 0.1); active.chrome.updateGeometry() }
     @objc func actualSize(_ sender: Any?) { webView.pageZoom = 1; active.chrome.updateGeometry() }
     func windowDidResize(_ notification: Notification) { layoutSettings(); active.chrome.updateGeometry() }
+    func windowDidMove(_ notification: Notification) { onStateChanged?() }
+    func windowDidEndLiveResize(_ notification: Notification) { onStateChanged?() }
     func windowDidEnterFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowWillClose(_ notification: Notification) {
         onVoicePTTInvalidation?()
+        titleObservation = nil
         closed = true; clearSettingsPresentation(); active.cancelChatLaunch(); active.chrome.deactivate(); onClose?()
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { canClose?() ?? true }
