@@ -46,6 +46,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     public var onVoiceHUDStateChanged: ((WorkspaceVoiceHUDState) -> Void)?
     public var onWindowClosed: ((SavedWorkspaceWindow) -> Void)?
     public var onWindowsChanged: (() -> Void)?
+    public var onActiveTitleChanged: ((String, String?, String) -> Void)?
     private var services: [RegisteredService] = []
     private var removingSoftware = false
     private var clearingProfiles = false
@@ -863,20 +864,30 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         emptyWindow?.freeze(false)
         restartRequest = nil; cancellingRestart = false
     }
+    /// All non-retired view IDs currently owned by any work controller,
+    /// including closed controllers still retained for an active download so a
+    /// second live document can never be created with the same view ID.
     public var activeViewIDs: Set<String> {
-        Set(windows.filter { !$0.closed && $0.purpose == .work }
+        Set(windows.filter { $0.purpose == .work }
             .flatMap { $0.retainedPages.filter { !$0.retired }.map(\.restart.id) })
     }
+    static func orderedBackToFront<T>(_ items: [T], frontToBackIndex: (T) -> Int?) -> [T] {
+        items.enumerated().sorted { lhs, rhs in
+            let li = frontToBackIndex(lhs.element) ?? Int.max
+            let ri = frontToBackIndex(rhs.element) ?? Int.max
+            return li != ri ? li > ri : lhs.offset < rhs.offset
+        }.map(\.element)
+    }
     /// Snapshots of open work windows in back-to-front z-order so restoring
-    /// preserves the previously frontmost window on top.
+    /// preserves the previously frontmost window on top. Windows absent from
+    /// `NSApp.orderedWindows` (e.g. minimized or on another Space) are placed
+    /// at the back rather than promoted to frontmost.
     public func openWorkSnapshots() -> [SavedWorkspaceWindow] {
         let open = windows.filter { !$0.closed && $0.purpose == .work }
         guard !open.isEmpty else { return [] }
-        let frontToBack = NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
-            .filter { candidate in open.contains { $0 === candidate } }
-        var ordered = Array(frontToBack.reversed())
-        for candidate in open where !ordered.contains(where: { $0 === candidate }) {
-            ordered.append(candidate)
+        let orderedNSWindows = NSApp.orderedWindows
+        let ordered = Self.orderedBackToFront(open) { candidate in
+            candidate.window.flatMap { orderedNSWindows.firstIndex(of: $0) }
         }
         return ordered.compactMap { $0.historySnapshot() }
     }
@@ -884,8 +895,22 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         guard let targetID = saved.activeView?.id else { return false }
         return windows.contains { !$0.closed && $0.purpose == .work && $0.retainedPages.contains { !$0.retired && $0.restart.id == targetID } }
     }
+    /// Reapplies a back-to-front stacking order across open work windows whose
+    /// active view IDs match `activeViewIDs`, preserving relative z-order across
+    /// asynchronous mixed local/remote restores.
+    public func applyZOrder(activeViewIDs: [String]) {
+        let matched: [WorkspaceWindow] = activeViewIDs.compactMap { targetID in
+            windows.first { !$0.closed && $0.purpose == .work && $0.activeViewID == targetID }
+        }
+        guard !matched.isEmpty else { return }
+        for controller in matched.dropLast() {
+            controller.window?.orderFront(nil)
+        }
+        matched.last?.show()
+    }
     /// Rehydrates a saved workspace window with its original view IDs and frame,
-    /// or focuses the existing live window if that view is already open.
+    /// focuses the existing live window if that view is already open, or refuses
+    /// to duplicate a view still retained by a closed download controller.
     @discardableResult public func restore(_ saved: SavedWorkspaceWindow) -> Bool {
         guard !removingSoftware, !restarting else { return false }
         if let targetID = saved.activeView?.id,
@@ -944,21 +969,35 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
             guard let self, !self.removingSoftware, !self.restarting else { return }
             self.onWindowsChanged?()
         }
+        controller.onTitleChanged = { [weak self] viewID, rawTitle, serviceName in
+            guard let self, !self.removingSoftware, !self.restarting else { return }
+            self.onActiveTitleChanged?(viewID, rawTitle, serviceName)
+        }
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller else { return }
-            if !self.removingSoftware, !self.restartCommitted, let snapshot = controller.historySnapshot() {
-                self.onWindowClosed?(snapshot)
-            }
-            if !controller.hasActiveDownloads {
+            let snapshot = (!self.removingSoftware && !self.restartCommitted) ? controller.historySnapshot() : nil
+            if controller.hasActiveDownloads {
+                controller.pendingClosedSnapshot = snapshot
+                if !self.removingSoftware, !self.restartCommitted {
+                    self.onWindowsChanged?()
+                }
+            } else {
                 self.windows.removeAll { $0 === controller }
-            }
-            if !self.removingSoftware, !self.restartCommitted {
-                self.onWindowsChanged?()
+                if let snapshot {
+                    self.onWindowClosed?(snapshot)
+                } else if !self.removingSoftware, !self.restartCommitted {
+                    self.onWindowsChanged?()
+                }
             }
         }
         controller.onDownloadsChanged = { [weak self, weak controller] in
-            guard let controller, controller.closed, !controller.hasActiveDownloads else { return }
-            self?.windows.removeAll { $0 === controller }
+            guard let self, let controller, controller.closed, !controller.hasActiveDownloads else { return }
+            self.windows.removeAll { $0 === controller }
+            let pending = controller.pendingClosedSnapshot
+            controller.pendingClosedSnapshot = nil
+            if !self.removingSoftware, !self.restartCommitted, let pending {
+                self.onWindowClosed?(pending)
+            }
         }
         controller.onManage = { [weak self] in self?.manageConnections?() }
         controller.onPopup = { [weak self] target, configuration, url in
@@ -1001,6 +1040,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     private var lastSettingsLayout: String?
     var onClose: (() -> Void)?
     var onStateChanged: (() -> Void)?
+    var onTitleChanged: ((String, String?, String) -> Void)?
     var onVoicePTTInvalidation: (() -> Void)?
     var onDownloadsChanged: (() -> Void)?
     var onManage: (() -> Void)?
@@ -1008,8 +1048,10 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     var localMaintenance: ((RegisteredService) -> Bool)?
     var canClose: (() -> Bool)?
     private var titleObservation: NSKeyValueObservation?
+    var pendingClosedSnapshot: SavedWorkspaceWindow?
     private var restartShield: RestartInputShield?
     private weak var previousResponder: NSResponder?
+    var activeViewID: String { active.restart.id }
     var retainedPages: [WorkspacePage] { pages.values.sorted { $0.restart.id < $1.restart.id } }
     var hasLocalMaintenance: Bool {
         guard let service = registrations.first(where: { destination.matches($0) }) else { return false }
@@ -1044,9 +1086,24 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
             x: frame.minX, y: frame.minY, width: frame.width, height: frame.height,
             reset: false, settings: nil
         )
-        let label = SavedWorkspaceWindow.cleanLabel(active.webView.title, serviceName: displayTitle)
-        let saved = SavedWorkspaceWindow(window: state, label: label)
+        let saved = SavedWorkspaceWindow(window: state)
         return saved.valid ? saved : nil
+    }
+    static func clampedFrame(_ desired: NSRect, screens: [NSRect], fallback: NSRect?) -> NSRect? {
+        let bestScreen = screens.compactMap { rect -> (NSRect, CGFloat)? in
+            let overlap = rect.intersection(desired)
+            guard !overlap.isNull, !overlap.isEmpty else { return nil }
+            return (rect, overlap.width * overlap.height)
+        }.max(by: { $0.1 < $1.1 })?.0 ?? fallback ?? screens.first
+        guard let visible = bestScreen else { return nil }
+        let width = min(desired.width, visible.width)
+        let height = min(desired.height, visible.height)
+        return NSRect(
+            x: min(max(desired.minX, visible.minX), visible.maxX - width),
+            y: min(max(desired.minY, visible.minY), visible.maxY - height),
+            width: width,
+            height: height
+        )
     }
     func restoreRestart(_ state: WorkspaceWindowState, services: [RegisteredService]) {
         onVoicePTTInvalidation?()
@@ -1067,11 +1124,12 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         if let section = state.settings.flatMap(WorkspaceSettingsSection.init(rawValue:)) { showNativeSettings(section) }
         else if state.activeViewID == nil { showNativeSettings(.computers) }
         let desired = NSRect(x: state.x, y: state.y, width: state.width, height: state.height)
-        if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(desired) }) ?? window?.screen ?? NSScreen.main {
-            let visible = screen.visibleFrame
-            let width = min(state.width, visible.width), height = min(state.height, visible.height)
-            window?.setFrame(NSRect(x: min(max(state.x, visible.minX), visible.maxX - width),
-                y: min(max(state.y, visible.minY), visible.maxY - height), width: width, height: height), display: true)
+        if let clamped = Self.clampedFrame(
+            desired,
+            screens: NSScreen.screens.map(\.visibleFrame),
+            fallback: window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        ) {
+            window?.setFrame(clamped, display: true)
         }
     }
 
@@ -1112,7 +1170,8 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     func closeForSoftwareRemoval() {
         onVoicePTTInvalidation?()
         titleObservation = nil
-        onClose = nil; onStateChanged = nil; onDownloadsChanged = nil; onManage = nil; onPopup = nil
+        pendingClosedSnapshot = nil
+        onClose = nil; onStateChanged = nil; onTitleChanged = nil; onDownloadsChanged = nil; onManage = nil; onPopup = nil
         pages.values.forEach { $0.closeForSoftwareRemoval() }
         retiredDownloadPages.forEach { $0.closeForSoftwareRemoval() }
         localSettings = nil; settingsView = nil
@@ -1283,7 +1342,10 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         dragView.autoresizingMask = [.width, .height]; content.addSubview(dragView)
         content.layoutSubtreeIfNeeded()
         titleObservation = webView.observe(\.title, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor [weak self] in self?.onStateChanged?() }
+            Task { @MainActor [weak self] in
+                guard let self, !self.closed, self.purpose == .work, !self.active.retired else { return }
+                self.onTitleChanged?(self.active.restart.id, self.active.webView.title, self.displayTitle)
+            }
         }
     }
     func accepts(_ page: WorkspacePage) -> Bool { !closed && page === active && !page.retired }
@@ -1403,6 +1465,9 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     func windowDidExitFullScreen(_ notification: Notification) { active.chrome.updateGeometry() }
     func windowWillClose(_ notification: Notification) {
         onVoicePTTInvalidation?()
+        if purpose == .work, !active.retired {
+            onTitleChanged?(active.restart.id, active.webView.title, displayTitle)
+        }
         titleObservation = nil
         closed = true; clearSettingsPresentation(); active.cancelChatLaunch(); active.chrome.deactivate(); onClose?()
     }

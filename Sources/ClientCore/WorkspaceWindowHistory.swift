@@ -1,33 +1,29 @@
 import Foundation
 
-/// Persisted identity and layout of a past workspace window so it can be
-/// rehydrated with its original retained-view IDs (`window.amplifierView.id`)
-/// and screen frame. Private chat content, URLs, cookies and credentials stay
-/// in the browser's origin-scoped storage.
+/// Persisted presentation identity and layout of a past workspace window so it
+/// can be rehydrated with its original retained-view IDs (`window.amplifierView.id`)
+/// and screen frame. Native Preferences retain only the exact `WorkspaceWindowState`
+/// format already used by `WorkspaceRestartState` (opaque view IDs, exact
+/// registration/profile bindings, and window frame) plus `savedAt`. Private chat
+/// titles, workspace names, drafts, cookies and credentials are never persisted here.
 public struct SavedWorkspaceWindow: Codable, Equatable, Identifiable {
-    public let id: String
     public var window: WorkspaceWindowState
-    public var label: String?
-    public let closedAt: Date
+    public let savedAt: Date
 
-    public init(id: String = UUID().uuidString.lowercased(),
-                window: WorkspaceWindowState,
-                label: String? = nil,
-                closedAt: Date = Date()) {
-        self.id = id
+    public init(window: WorkspaceWindowState, savedAt: Date = Date()) {
         self.window = window
-        self.label = label.flatMap {
-            let trimmed = NoticeText.plain($0, limit: 80)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-        self.closedAt = closedAt
+        self.savedAt = savedAt
     }
 
+    public var id: String { activeView?.id ?? "" }
+
     public var valid: Bool {
-        guard UUID(uuidString: id) != nil,
-              window.valid,
+        guard window.valid,
               !window.reset,
-              !window.views.isEmpty else { return false }
+              window.settings == nil,
+              !window.views.isEmpty,
+              let primary = activeView,
+              ViewRestartReceipt.identifier(primary.id) else { return false }
         let viewIDs = window.views.map(\.id)
         return viewIDs.allSatisfy(ViewRestartReceipt.identifier)
             && Set(viewIDs).count == viewIDs.count
@@ -52,8 +48,9 @@ public struct SavedWorkspaceWindow: Codable, Equatable, Identifiable {
     }
 
     /// Returns a validated copy containing only views whose saved registration
-    /// and host identity still match and whose view IDs are not already open.
-    /// Never silently substitutes another computer when the active view is gone.
+    /// is still present, unpaused, matches `profileKey` and `hostIdentity`, and
+    /// whose view IDs are not already live/retained. Never silently substitutes
+    /// another computer when the active view is unavailable.
     public func retained(in services: [RegisteredService],
                          excludingViewIDs activeOpen: Set<String> = []) -> SavedWorkspaceWindow? {
         guard valid, let primary = activeView else { return nil }
@@ -70,11 +67,41 @@ public struct SavedWorkspaceWindow: Codable, Equatable, Identifiable {
             reset: false,
             settings: nil
         )
-        return SavedWorkspaceWindow(id: id, window: keptWindow, label: label, closedAt: closedAt)
+        return SavedWorkspaceWindow(window: keptWindow, savedAt: savedAt)
     }
 
-    /// Human-readable label for File -> Recent Windows.
-    public func menuTitle(in services: [RegisteredService]) -> String {
+    /// Returns a copy with views purged for registrations that were removed or
+    /// whose profile/hostIdentity changed. Paused registrations are preserved
+    /// here (while hidden by `retained(in:)`) so unpausing restores eligibility.
+    func pruned(against services: [RegisteredService]) -> SavedWorkspaceWindow? {
+        guard valid, let primary = activeView else { return nil }
+        func stillRegistered(_ view: WorkspaceViewState) -> Bool {
+            guard ViewRestartReceipt.identifier(view.id),
+                  var service = services.first(where: { $0.id == view.registrationID }) else { return false }
+            service.paused = false
+            guard let destination = try? WorkspaceDestination(service: service) else { return false }
+            return destination.profileKey == view.profileKey
+                && (view.hostIdentity == nil || destination.hostIdentity == view.hostIdentity)
+        }
+        guard stillRegistered(primary) else { return nil }
+        let keptViews = window.views.filter(stillRegistered)
+        guard !keptViews.isEmpty else { return nil }
+        let keptWindow = WorkspaceWindowState(
+            views: keptViews,
+            activeViewID: primary.id,
+            x: window.x, y: window.y, width: window.width, height: window.height,
+            reset: false,
+            settings: nil
+        )
+        return SavedWorkspaceWindow(window: keptWindow, savedAt: savedAt)
+    }
+
+    /// Human-readable label for `File -> Recent Windows`, built from trusted
+    /// registration metadata plus an optional volatile in-memory session label
+    /// or formatted timestamp.
+    public func menuTitle(in services: [RegisteredService],
+                          sessionLabel: String? = nil,
+                          timestamp: String? = nil) -> String {
         let baseName: String
         if let service = activeService(in: services) {
             let duplicate = services.filter { $0.displayName == service.displayName }.count > 1
@@ -84,21 +111,24 @@ public struct SavedWorkspaceWindow: Codable, Equatable, Identifiable {
         }
         let extraCount = max(0, window.views.filter { $0.destination(in: services) != nil }.count - 1)
         let suffix = extraCount > 0 ? " (+\(extraCount))" : ""
-        if let label, !label.isEmpty, label.caseInsensitiveCompare(baseName) != .orderedSame {
-            return "\(baseName) — \(label)\(suffix)"
+        if let sessionLabel, !sessionLabel.isEmpty,
+           sessionLabel.caseInsensitiveCompare(baseName) != .orderedSame {
+            return "\(baseName) — \(sessionLabel)\(suffix)"
+        }
+        if let timestamp, !timestamp.isEmpty {
+            return "\(baseName)\(suffix) — \(timestamp)"
         }
         return baseName + suffix
     }
 
-    /// Strips redundant app/host branding suffixes from a web page title so the
-    /// Recent Windows menu shows concise chat/workspace context.
-    public static func cleanLabel(_ raw: String?, serviceName: String) -> String? {
+    /// Sanitizes a live web page title strictly for volatile in-memory menu
+    /// display during the current app process. Never persisted to Preferences.
+    public static func cleanSessionLabel(_ raw: String?, serviceName: String) -> String? {
         guard let raw else { return nil }
         var value = NoticeText.plain(raw, limit: 120)
         guard !value.isEmpty else { return nil }
 
-        let separators = [" - ", " — ", " – "]
-        for sep in separators {
+        for sep in [" - ", " — ", " – "] {
             if let range = value.range(of: sep, options: .backwards) {
                 let tail = String(value[range.upperBound...]).trimmingCharacters(in: .whitespaces)
                 if tail.caseInsensitiveCompare("Amplifier") == .orderedSame
@@ -111,7 +141,7 @@ public struct SavedWorkspaceWindow: Codable, Equatable, Identifiable {
             }
         }
 
-        value = NoticeText.plain(value, limit: 80)
+        value = NoticeText.plain(value, limit: 64)
         let lower = value.lowercased()
         if value.isEmpty
             || lower == "amplifier"
@@ -126,14 +156,14 @@ public struct SavedWorkspaceWindow: Codable, Equatable, Identifiable {
     }
 }
 
-/// Persisted window restoration and File -> Recent Windows history.
+/// Persisted window restoration and `File -> Recent Windows` history.
 public struct WorkspaceWindowHistory: Codable, Equatable {
     public static let defaultsKey = "workspaceWindowHistory.v1"
     public static let maxRecent = 15
 
     public var version = 1
-    /// Last non-empty snapshot of open workspace windows (back-to-front order so
-    /// restoring brings the previously frontmost window to the top).
+    /// Last non-empty snapshot of open workspace windows in back-to-front order
+    /// so restoring preserves the previously frontmost window on top.
     public var lastOpen: [SavedWorkspaceWindow] = []
     /// Most recently closed/past workspace windows (most recent first).
     public var recent: [SavedWorkspaceWindow] = []
@@ -155,9 +185,14 @@ public struct WorkspaceWindowHistory: Codable, Equatable {
         )
     }
 
-    public func save(to defaults: UserDefaults) {
-        if let data = try? JSONEncoder().encode(self) {
+    public func save(to defaults: UserDefaults, synchronize: Bool = false) {
+        if lastOpen.isEmpty && recent.isEmpty {
+            defaults.removeObject(forKey: Self.defaultsKey)
+        } else if let data = try? JSONEncoder().encode(self) {
             defaults.set(data, forKey: Self.defaultsKey)
+        }
+        if synchronize {
+            _ = defaults.synchronize()
         }
     }
 
@@ -170,22 +205,28 @@ public struct WorkspaceWindowHistory: Codable, Equatable {
         lastOpen = valid
     }
 
-    /// Records a single closed window at the top of `recent`, deduplicating any
-    /// previous entry sharing its ID or retained view IDs.
-    public mutating func recordClosed(_ entry: SavedWorkspaceWindow) {
+    /// Records a closed window at the top of `recent`, deduplicating any entry
+    /// sharing its view IDs. When other windows remain open, updates `lastOpen`
+    /// deterministically in the same step so rapid vs slow closes behave identically.
+    public mutating func recordClosed(_ entry: SavedWorkspaceWindow,
+                                      remainingOpen: [SavedWorkspaceWindow] = []) {
         guard entry.valid else { return }
         let ids = entry.viewIDs
         recent.removeAll { existing in
-            existing.id == entry.id || !existing.viewIDs.isDisjoint(with: ids)
+            !existing.viewIDs.isDisjoint(with: ids)
         }
         recent.insert(entry, at: 0)
         if recent.count > Self.maxRecent {
             recent.removeSubrange(Self.maxRecent...)
         }
+        let remaining = Self.deduplicate(remainingOpen)
+        if !remaining.isEmpty {
+            lastOpen = remaining
+        }
     }
 
     /// Captures open windows (back-to-front) on quit: saves them as `lastOpen`
-    /// and also pushes them into `recent` so the frontmost window lands at the top.
+    /// and pushes them into `recent` so the frontmost window lands at the top.
     public mutating func recordQuit(openWindows: [SavedWorkspaceWindow]) {
         let valid = Self.deduplicate(openWindows)
         guard !valid.isEmpty else { return }
@@ -195,16 +236,27 @@ public struct WorkspaceWindowHistory: Codable, Equatable {
         }
     }
 
-    public mutating func removeRecent(id: String) {
-        recent.removeAll { $0.id == id }
+    /// Removes persisted entries for registrations that were removed or whose
+    /// profile/hostIdentity changed. Returns `true` if history changed.
+    @discardableResult
+    public mutating func prune(against services: [RegisteredService]) -> Bool {
+        let nextLast = Self.deduplicate(lastOpen.compactMap { $0.pruned(against: services) })
+        let nextRecent = Array(Self.deduplicate(recent.compactMap { $0.pruned(against: services) }).prefix(Self.maxRecent))
+        guard nextLast != lastOpen || nextRecent != recent else { return false }
+        lastOpen = nextLast
+        recent = nextRecent
+        return true
     }
 
-    public mutating func clearRecent() {
+    /// Clears `recent` history and resets `lastOpen` to only currently-open
+    /// windows (empty when no workspace windows are open).
+    public mutating func clear(keepingOpen openWindows: [SavedWorkspaceWindow] = []) {
         recent.removeAll()
+        lastOpen = Self.deduplicate(openWindows)
     }
 
     /// Valid windows from `lastOpen` for the current registrations, excluding
-    /// any view IDs already open in live windows.
+    /// any view IDs already live or retained (including closed download controllers).
     public func restorableLastOpen(in services: [RegisteredService],
                                    excludingViewIDs activeOpen: Set<String> = []) -> [SavedWorkspaceWindow] {
         var seen = activeOpen
@@ -216,7 +268,7 @@ public struct WorkspaceWindowHistory: Codable, Equatable {
     }
 
     /// Valid windows from `recent` (most recent first) for the current
-    /// registrations, excluding any view IDs already open in live windows.
+    /// registrations, excluding any view IDs already live or retained.
     public func restorableRecent(in services: [RegisteredService],
                                  excludingViewIDs activeOpen: Set<String> = []) -> [SavedWorkspaceWindow] {
         var seen = activeOpen
@@ -227,7 +279,7 @@ public struct WorkspaceWindowHistory: Codable, Equatable {
         }
     }
 
-    /// Targets for File -> Reopen Last Windows (Shift-Cmd-T):
+    /// Canonical target list for `File -> Reopen Last Windows` (Shift-Cmd-T):
     /// 1. Unopened windows from `lastOpen` (if any),
     /// 2. Otherwise the most recently closed unopened window from `recent` (if any).
     public func reopenTargets(in services: [RegisteredService],
@@ -241,12 +293,10 @@ public struct WorkspaceWindowHistory: Codable, Equatable {
     }
 
     private static func deduplicate(_ entries: [SavedWorkspaceWindow]) -> [SavedWorkspaceWindow] {
-        var seenIDs = Set<String>()
         var seenViews = Set<String>()
         var result: [SavedWorkspaceWindow] = []
         for entry in entries where entry.valid {
-            guard !seenIDs.contains(entry.id), entry.viewIDs.isDisjoint(with: seenViews) else { continue }
-            seenIDs.insert(entry.id)
+            guard entry.viewIDs.isDisjoint(with: seenViews) else { continue }
             seenViews.formUnion(entry.viewIDs)
             result.append(entry)
         }
