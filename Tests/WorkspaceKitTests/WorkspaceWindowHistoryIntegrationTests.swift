@@ -24,22 +24,27 @@ import ClientCore
         let openWindows = NSApp.windows.compactMap { $0.windowController as? WorkspaceWindow }
         let secondWindow = try XCTUnwrap(openWindows.first { $0.destination.matches(secondService) })
         let visible = secondWindow.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            ?? NSRect(x: 0, y: 0, width: 1024, height: 768)
+        let targetWidth = max(620, min(860, visible.width - 80))
+        let targetHeight = max(440, min(520, visible.height - 80))
         let expectedFrame = NSRect(
-            x: visible.minX + 60,
-            y: visible.minY + 80,
-            width: min(920, visible.width),
-            height: min(640, visible.height)
+            x: visible.minX + min(40, max(0, visible.width - targetWidth)),
+            y: visible.minY + min(40, max(0, visible.height - targetHeight)),
+            width: targetWidth,
+            height: targetHeight
         )
         secondWindow.window?.setFrame(expectedFrame, display: false)
+        let actualBeforeClose = try XCTUnwrap(secondWindow.window?.frame)
         let savedViewID = try XCTUnwrap(secondWindow.historySnapshot()?.activeView?.id)
 
         secondWindow.close()
         XCTAssertEqual(closedSnapshots.count, 1)
         let closed = try XCTUnwrap(closedSnapshots.first)
         XCTAssertEqual(closed.activeView?.id, savedViewID)
-        XCTAssertEqual(closed.window.width, expectedFrame.width, accuracy: 1)
-        XCTAssertEqual(closed.window.height, expectedFrame.height, accuracy: 1)
+        XCTAssertEqual(closed.window.x, actualBeforeClose.minX, accuracy: 1)
+        XCTAssertEqual(closed.window.y, actualBeforeClose.minY, accuracy: 1)
+        XCTAssertEqual(closed.window.width, actualBeforeClose.width, accuracy: 1)
+        XCTAssertEqual(closed.window.height, actualBeforeClose.height, accuracy: 1)
         XCTAssertFalse(manager.containsOpenView(for: closed))
         XCTAssertFalse(manager.activeViewIDs.contains(savedViewID))
 
@@ -50,10 +55,10 @@ import ClientCore
         let restoredSnapshots = manager.openWorkSnapshots()
         XCTAssertEqual(restoredSnapshots.count, 2)
         let restored = try XCTUnwrap(restoredSnapshots.first { $0.activeView?.id == savedViewID })
-        XCTAssertEqual(restored.window.x, expectedFrame.minX, accuracy: 2)
-        XCTAssertEqual(restored.window.y, expectedFrame.minY, accuracy: 2)
-        XCTAssertEqual(restored.window.width, expectedFrame.width, accuracy: 2)
-        XCTAssertEqual(restored.window.height, expectedFrame.height, accuracy: 2)
+        XCTAssertEqual(restored.window.x, closed.window.x, accuracy: 2)
+        XCTAssertEqual(restored.window.y, closed.window.y, accuracy: 2)
+        XCTAssertEqual(restored.window.width, closed.window.width, accuracy: 2)
+        XCTAssertEqual(restored.window.height, closed.window.height, accuracy: 2)
 
         // Calling restore again on an already-open view focuses it rather than duplicating the viewID.
         XCTAssertTrue(manager.restore(closed))
