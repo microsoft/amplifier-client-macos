@@ -8,6 +8,13 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
     case begin, commit, cancel
 }
 
+public enum WorkspaceVoiceHUDState: Equatable, Sendable {
+    case hidden
+    case starting
+    case ready(micMode: String, muted: Bool, talking: Bool)
+    case notice(String)
+}
+
 /// One shared Settings renderer, with existing native owners behind a closed interface.
 @MainActor public struct WorkspaceLocalSettings {
     public let view: NSView
@@ -30,6 +37,13 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
     private var voicePTTHoldGeneration: UInt64 = 0
     private var voicePTTProbeTask: Task<Void, Never>?
     private weak var voicePTTProbeWindow: WorkspaceWindow?
+    private weak var voiceHUDWindow: WorkspaceWindow?
+    private var voiceHUDState: WorkspaceVoiceHUDState = .hidden
+    private var voiceHUDGeneration: UInt64 = 0
+    private var voiceHUDTask: Task<Void, Never>?
+    private var voiceShortcutHeld = false
+    private var voiceShortcutPTTTalking = false
+    public var onVoiceHUDStateChanged: ((WorkspaceVoiceHUDState) -> Void)?
     private var services: [RegisteredService] = []
     private var removingSoftware = false
     private var clearingProfiles = false
@@ -185,8 +199,395 @@ public enum WorkspaceVoicePTTAction: String, Sendable {
             && controller.webView.url.map(controller.destination.contains) == true
     }
     private func cancelVoicePTT(for controller: WorkspaceWindow) {
-        guard activeVoicePTTOwner === controller || voicePTTProbeWindow === controller else { return }
-        dispatchVoicePTT(.cancel)
+        if activeVoicePTTOwner === controller || voicePTTProbeWindow === controller {
+            dispatchVoicePTT(.cancel)
+        }
+        if voiceHUDWindow === controller {
+            stopVoiceHUD()
+        }
+    }
+
+    nonisolated static let voiceHUDStateJavaScript = """
+    (() => {
+      const ptt = window.__amplifierVoicePTT?.state?.() || {};
+      const muteBtn = document.querySelector('button[data-action="call.mute"]');
+      const muted = muteBtn ? (muteBtn.getAttribute('aria-label') || '').toLowerCase().includes('unmute') : false;
+      return {
+        status: typeof ptt.status === 'string' ? ptt.status : 'idle',
+        micMode: typeof ptt.micMode === 'string' ? ptt.micMode : 'open_mic',
+        pttTalking: Boolean(ptt.pttTalking),
+        muted: muted
+      };
+    })()
+    """
+
+    nonisolated static let voiceStartJavaScript = """
+    (() => {
+      if (typeof window.__amplifierVoicePTT?.state !== 'function') {
+        return 'unsupported_host';
+      }
+      if (typeof window.__amplifierVoicePTT?.start === 'function') {
+        window.__amplifierVoicePTT.start();
+        return 'started';
+      }
+      const startBtn = document.querySelector('button[data-action="call.start"]:not(:disabled)');
+      if (startBtn) {
+        const label = (startBtn.getAttribute('aria-label') || '').toLowerCase();
+        if (label.includes('set up voice')) return 'not_configured';
+        startBtn.click();
+        return 'clicked';
+      }
+      const primary = document.querySelector('button[data-part="composer-primary-action"]');
+      if (primary) {
+        const act = primary.getAttribute('data-action');
+        if (act === 'conversation.stop') return 'busy';
+        if (act === 'conversation.send' && !primary.disabled) return 'draft_present';
+      }
+      return 'unavailable';
+    })()
+    """
+
+    nonisolated static let voiceEndJavaScript = """
+    (() => {
+      if (typeof window.__amplifierVoicePTT?.end === 'function') {
+        window.__amplifierVoicePTT.end();
+        return true;
+      }
+      const endBtn = document.querySelector('button[data-action="call.end"]:not(:disabled)');
+      if (endBtn) { endBtn.click(); return true; }
+      return false;
+    })()
+    """
+
+    nonisolated static let voiceToggleMuteJavaScript = """
+    (() => {
+      if (typeof window.__amplifierVoicePTT?.toggleMute === 'function') {
+        window.__amplifierVoicePTT.toggleMute();
+        return true;
+      }
+      const muteBtn = document.querySelector('button[data-action="call.mute"]:not(:disabled)');
+      if (muteBtn) { muteBtn.click(); return true; }
+      return false;
+    })()
+    """
+
+    private func setVoiceHUDState(_ next: WorkspaceVoiceHUDState) {
+        guard voiceHUDState != next else { return }
+        voiceHUDState = next
+        onVoiceHUDStateChanged?(next)
+    }
+
+    public func clearVoiceNoticeIfCurrent() {
+        if case .notice = voiceHUDState {
+            setVoiceHUDState(.hidden)
+        }
+    }
+
+    private func orderedEligibleLocalWindows() -> [WorkspaceWindow] {
+        let eligible = windows.filter { Self.isLocalVoicePTTEligible($0, services: services) }
+        let ordered = NSApp.orderedWindows.compactMap { $0.windowController as? WorkspaceWindow }
+            .filter { candidate in eligible.contains { $0 === candidate } }
+        return ordered + eligible.filter { candidate in !ordered.contains { $0 === candidate } }
+    }
+
+    public func stopVoiceHUD() {
+        voiceHUDGeneration += 1
+        voiceHUDTask?.cancel()
+        voiceHUDTask = nil
+        voiceHUDWindow = nil
+        voiceShortcutHeld = false
+        voiceShortcutPTTTalking = false
+        setVoiceHUDState(.hidden)
+    }
+
+    /// Global Talk shortcut press: if a local voice call is connected, begins a PTT turn
+    /// (or toggles open-mic mute); if no call is active, initiates voice immediately and
+    /// drives the floating top-center Voice HUD pill through startup and live talk.
+    @discardableResult
+    public func triggerVoiceShortcutPress() -> Bool {
+        guard !removingSoftware, !clearingProfiles, !restarting else { return false }
+        let targets = orderedEligibleLocalWindows()
+        guard !targets.isEmpty else {
+            setVoiceHUDState(.notice("Open a local Amplifier window to start voice"))
+            return false
+        }
+        // Cancel any previously stuck PTT turn before starting a fresh press.
+        if voiceShortcutPTTTalking {
+            triggerVoiceShortcutCancel()
+        }
+        voiceShortcutHeld = true
+        voiceHUDGeneration += 1
+        let gen = voiceHUDGeneration
+        voiceHUDTask?.cancel()
+        voiceHUDTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var firstIdle: (window: WorkspaceWindow, view: WKWebView)?
+            for candidate in targets {
+                guard !Task.isCancelled, self.voiceHUDGeneration == gen else { return }
+                guard Self.isLocalVoicePTTEligible(candidate, services: self.services) else { continue }
+                let view = candidate.webView
+                let raw = try? await view.evaluateJavaScript(Self.voiceHUDStateJavaScript)
+                guard !Task.isCancelled, self.voiceHUDGeneration == gen else { return }
+                // Revalidate exact webView identity and local eligibility after the async hop.
+                guard candidate.webView === view, !candidate.closed, !candidate.retired,
+                      Self.isLocalVoicePTTEligible(candidate, services: self.services) else { continue }
+                let dict = raw as? [String: Any] ?? [:]
+                let status = dict["status"] as? String ?? "idle"
+                if status == "connected" {
+                    let micMode = dict["micMode"] as? String ?? "open_mic"
+                    let muted = dict["muted"] as? Bool ?? false
+                    self.voiceHUDWindow = candidate
+                    if micMode == "push_to_talk" {
+                        // Fence against quick-tap release/cancel that arrived during the async probe.
+                        guard self.voiceShortcutHeld else {
+                            self.setVoiceHUDState(.ready(micMode: micMode, muted: false, talking: false))
+                            self.startVoiceHUDPolling(for: candidate, expectedView: view,
+                                                      generation: gen, startupDeadline: nil)
+                            return
+                        }
+                        self.activeVoicePTTOwner = candidate
+                        self.voiceShortcutPTTTalking = true
+                        _ = try? await view.evaluateJavaScript(Self.voicePTTJavaScript(for: .begin))
+                        guard !Task.isCancelled, self.voiceHUDGeneration == gen else { return }
+                        if !self.voiceShortcutHeld && self.voiceShortcutPTTTalking {
+                            self.triggerVoiceShortcutRelease()
+                        } else {
+                            self.setVoiceHUDState(.ready(micMode: micMode, muted: false, talking: true))
+                        }
+                    } else {
+                        if case .ready = self.voiceHUDState {
+                            _ = try? await view.evaluateJavaScript(Self.voiceToggleMuteJavaScript)
+                            guard !Task.isCancelled, self.voiceHUDGeneration == gen else { return }
+                            self.setVoiceHUDState(.ready(micMode: micMode, muted: !muted, talking: muted))
+                        } else {
+                            self.setVoiceHUDState(.ready(micMode: micMode, muted: muted, talking: !muted))
+                        }
+                    }
+                    self.startVoiceHUDPolling(for: candidate, expectedView: view,
+                                              generation: gen, startupDeadline: nil)
+                    return
+                }
+                if status == "connecting" || status == "starting" {
+                    self.voiceHUDWindow = candidate
+                    self.setVoiceHUDState(.starting)
+                    self.startVoiceHUDPolling(for: candidate, expectedView: view,
+                                              generation: gen, startupDeadline: Date().addingTimeInterval(20))
+                    return
+                }
+                if firstIdle == nil {
+                    firstIdle = (window: candidate, view: view)
+                }
+            }
+
+            // No active voice call in any local window: initiate voice on the frontmost eligible window.
+            guard let primary = firstIdle,
+                  primary.window.webView === primary.view,
+                  !primary.window.closed, !primary.window.retired,
+                  Self.isLocalVoicePTTEligible(primary.window, services: self.services) else {
+                self.voiceShortcutHeld = false
+                self.setVoiceHUDState(.notice("Open a local Amplifier window to start voice"))
+                return
+            }
+            self.voiceHUDWindow = primary.window
+            self.setVoiceHUDState(.starting)
+            let outcome = (try? await primary.view.evaluateJavaScript(Self.voiceStartJavaScript)) as? String
+            guard !Task.isCancelled, self.voiceHUDGeneration == gen else { return }
+            guard primary.window.webView === primary.view, !primary.window.closed, !primary.window.retired,
+                  Self.isLocalVoicePTTEligible(primary.window, services: self.services) else {
+                self.stopVoiceHUD()
+                return
+            }
+            switch outcome {
+            case "started", "clicked":
+                self.startVoiceHUDPolling(for: primary.window, expectedView: primary.view,
+                                          generation: gen, startupDeadline: Date().addingTimeInterval(20))
+            case "draft_present":
+                self.voiceShortcutHeld = false
+                self.voiceHUDWindow = nil
+                self.setVoiceHUDState(.notice("Send or clear your draft first to start voice"))
+            case "busy":
+                self.voiceShortcutHeld = false
+                self.voiceHUDWindow = nil
+                self.setVoiceHUDState(.notice("Wait for the current reply to finish before starting voice"))
+            case "not_configured":
+                self.voiceShortcutHeld = false
+                self.voiceHUDWindow = nil
+                self.setVoiceHUDState(.notice("Set up Voice in Amplifier Settings first"))
+            case "unsupported_host":
+                self.voiceShortcutHeld = false
+                self.voiceHUDWindow = nil
+                self.setVoiceHUDState(.notice("Update Amplifier to use the voice shortcut"))
+            default:
+                self.voiceShortcutHeld = false
+                self.voiceHUDWindow = nil
+                self.setVoiceHUDState(.notice("Voice unavailable — check Voice in Settings"))
+            }
+        }
+        return true
+    }
+
+    public func triggerVoiceShortcutRelease() {
+        voiceShortcutHeld = false
+        guard voiceShortcutPTTTalking else { return }
+        voiceShortcutPTTTalking = false
+        guard let owner = activeVoicePTTOwner else { return }
+        activeVoicePTTOwner = nil
+        guard !owner.closed else { return }
+        owner.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: .commit), completionHandler: nil)
+        if case .ready(let micMode, let muted, _) = voiceHUDState {
+            setVoiceHUDState(.ready(micMode: micMode, muted: muted, talking: false))
+        }
+    }
+
+    public func triggerVoiceShortcutCancel() {
+        voiceShortcutHeld = false
+        guard voiceShortcutPTTTalking else { return }
+        voiceShortcutPTTTalking = false
+        guard let owner = activeVoicePTTOwner else { return }
+        activeVoicePTTOwner = nil
+        guard !owner.closed else { return }
+        owner.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: .cancel), completionHandler: nil)
+        if case .ready(let micMode, let muted, _) = voiceHUDState {
+            setVoiceHUDState(.ready(micMode: micMode, muted: muted, talking: false))
+        }
+    }
+
+    public func toggleVoicePillMic() {
+        guard let owner = voiceHUDWindow, !owner.closed, !owner.retired,
+              Self.isLocalVoicePTTEligible(owner, services: services) else { return }
+        guard case .ready(let micMode, let muted, let talking) = voiceHUDState else { return }
+        if micMode == "push_to_talk" {
+            if talking {
+                voiceShortcutPTTTalking = false
+                activeVoicePTTOwner = nil
+                owner.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: .commit), completionHandler: nil)
+                setVoiceHUDState(.ready(micMode: micMode, muted: false, talking: false))
+            } else {
+                activeVoicePTTOwner = owner
+                voiceShortcutPTTTalking = true
+                owner.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: .begin), completionHandler: nil)
+                setVoiceHUDState(.ready(micMode: micMode, muted: false, talking: true))
+            }
+        } else {
+            owner.webView.evaluateJavaScript(Self.voiceToggleMuteJavaScript, completionHandler: nil)
+            setVoiceHUDState(.ready(micMode: micMode, muted: !muted, talking: muted))
+        }
+    }
+
+    public func endActiveVoiceCall() {
+        if voiceShortcutPTTTalking, let owner = activeVoicePTTOwner, !owner.closed {
+            owner.webView.evaluateJavaScript(Self.voicePTTJavaScript(for: .cancel), completionHandler: nil)
+        }
+        activeVoicePTTOwner = nil
+        voiceShortcutPTTTalking = false
+        voiceShortcutHeld = false
+        guard let owner = voiceHUDWindow, !owner.closed, !owner.retired,
+              Self.isLocalVoicePTTEligible(owner, services: services) else {
+            stopVoiceHUD()
+            return
+        }
+        let view = owner.webView
+        voiceHUDGeneration += 1
+        let gen = voiceHUDGeneration
+        voiceHUDTask?.cancel()
+        voiceHUDTask = Task { @MainActor [weak self, weak owner, weak view] in
+            guard let self, !Task.isCancelled, self.voiceHUDGeneration == gen else { return }
+            guard let owner, let view, owner.webView === view, !owner.closed, !owner.retired,
+                  Self.isLocalVoicePTTEligible(owner, services: self.services) else {
+                self.stopVoiceHUD()
+                return
+            }
+            let ended = (try? await view.evaluateJavaScript(Self.voiceEndJavaScript)) as? Bool ?? false
+            guard !Task.isCancelled, self.voiceHUDGeneration == gen else { return }
+            if ended {
+                self.stopVoiceHUD()
+            } else {
+                self.setVoiceHUDState(.notice("Could not end call — use End call in Amplifier"))
+            }
+        }
+    }
+
+    public func dismissVoiceHUD() {
+        if case .starting = voiceHUDState {
+            endActiveVoiceCall()
+        } else {
+            stopVoiceHUD()
+        }
+    }
+
+    private func startVoiceHUDPolling(for window: WorkspaceWindow, expectedView: WKWebView,
+                                      generation: UInt64, startupDeadline: Date?) {
+        voiceHUDTask = Task { @MainActor [weak self, weak window, weak expectedView] in
+            var deadline = startupDeadline
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(deadline != nil ? 250 : 500))
+                // Superseded or canceled poll must exit silently without tearing down its replacement.
+                guard let self, !Task.isCancelled, self.voiceHUDGeneration == generation else { return }
+                guard let window, let expectedView,
+                      window.webView === expectedView, !window.closed, !window.retired,
+                      Self.isLocalVoicePTTEligible(window, services: self.services) else {
+                    self.stopVoiceHUD()
+                    return
+                }
+                let raw = try? await expectedView.evaluateJavaScript(Self.voiceHUDStateJavaScript)
+                guard !Task.isCancelled, self.voiceHUDGeneration == generation else { return }
+                guard window.webView === expectedView, !window.closed, !window.retired,
+                      Self.isLocalVoicePTTEligible(window, services: self.services) else {
+                    self.stopVoiceHUD()
+                    return
+                }
+                let dict = raw as? [String: Any] ?? [:]
+                let status = dict["status"] as? String ?? "idle"
+                let micMode = dict["micMode"] as? String ?? "open_mic"
+                let pttTalking = dict["pttTalking"] as? Bool ?? false
+                let muted = dict["muted"] as? Bool ?? false
+
+                if status == "connected" {
+                    let justConnected = (deadline != nil)
+                    deadline = nil
+                    if justConnected && self.voiceShortcutHeld && micMode == "push_to_talk" && !self.voiceShortcutPTTTalking {
+                        self.activeVoicePTTOwner = window
+                        self.voiceShortcutPTTTalking = true
+                        _ = try? await expectedView.evaluateJavaScript(Self.voicePTTJavaScript(for: .begin))
+                        guard !Task.isCancelled, self.voiceHUDGeneration == generation else { return }
+                        if !self.voiceShortcutHeld && self.voiceShortcutPTTTalking {
+                            self.triggerVoiceShortcutRelease()
+                        } else {
+                            self.setVoiceHUDState(.ready(micMode: micMode, muted: false, talking: true))
+                        }
+                    } else {
+                        let talking = (micMode == "push_to_talk") ? (self.voiceShortcutPTTTalking || pttTalking) : !muted
+                        self.setVoiceHUDState(.ready(micMode: micMode, muted: muted, talking: talking))
+                    }
+                } else if status == "connecting" || status == "starting" {
+                    if let d = deadline, Date() > d {
+                        self.voiceShortcutHeld = false
+                        self.voiceHUDWindow = nil
+                        self.setVoiceHUDState(.notice("Voice connection timed out"))
+                        return
+                    }
+                    self.setVoiceHUDState(.starting)
+                } else {
+                    if let d = deadline {
+                        if status == "error" {
+                            self.voiceShortcutHeld = false
+                            self.voiceHUDWindow = nil
+                            self.setVoiceHUDState(.notice("Could not start voice — check Voice in Settings"))
+                            return
+                        }
+                        if Date() > d {
+                            self.voiceShortcutHeld = false
+                            self.voiceHUDWindow = nil
+                            self.setVoiceHUDState(.notice("Voice did not connect"))
+                            return
+                        }
+                        continue
+                    }
+                    self.stopVoiceHUD()
+                    return
+                }
+            }
+        }
     }
     /// Probe registered local work pages frontmost-first and begin on just the first
     /// connected PTT call. Release fences pending probes and stays with that exact

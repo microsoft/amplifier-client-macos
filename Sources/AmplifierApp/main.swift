@@ -122,6 +122,8 @@ enum Keychain {
     private var companionViewMenuItem: NSMenuItem?
     private let editInkMenuItems = NSHashTable<NSMenuItem>.weakObjects()
     private lazy var inkOverlay = InkOverlayController()
+    private lazy var voicePill = VoiceOverlayPillController()
+    private var lastVoiceHUDState: WorkspaceVoiceHUDState = .hidden
     private var hostInkBridge: HostInkBridge?
     private weak var hostInkClient: HostClient?
     private var synchronizingHostInk = false
@@ -140,7 +142,6 @@ enum Keychain {
     private var editInkToggleTitle: String {
         inkOverlay.store.mode == .editInk ? "Finish Editing Ink" : "Edit Ink Overlay"
     }
-    var overlayWindowIDs: [Int] { inkOverlay.overlayWindowIDs }
     func applyInkEvent(_ event: InkEvent) { inkOverlay.apply(event: event) }
     func setControlLeaseActive(_ active: Bool) { inkOverlay.setControlLeaseActive(active) }
 
@@ -256,6 +257,19 @@ enum Keychain {
         NotificationCenter.default.addObserver(self, selector: #selector(positionBubbles), name: NSWindow.didMoveNotification, object: panel)
         NotificationCenter.default.addObserver(self, selector: #selector(positionBubbles), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         inkOverlay.onMenuStateChanged = { [weak self] in self?.rebuildMenu() }
+        inkOverlay.additionalOverlayWindowIDs = { [weak self] in
+            self?.voicePill.overlayWindowID.map { [$0] } ?? []
+        }
+        voicePill.onMicAction = { [weak self] in self?.workspaces.toggleVoicePillMic() }
+        voicePill.onStopAction = { [weak self] in self?.workspaces.endActiveVoiceCall() }
+        voicePill.onDismissAction = { [weak self] in self?.workspaces.dismissVoiceHUD() }
+        voicePill.onNoticeExpired = { [weak self] in
+            self?.lastVoiceHUDState = .hidden
+            self?.workspaces.clearVoiceNoticeIfCurrent()
+        }
+        workspaces.onVoiceHUDStateChanged = { [weak self] state in
+            self?.syncVoicePill(state)
+        }
         configureGlobalInkShortcuts()
         configurePushToTalkShortcut()
         applyAppearance(); rebuildMenu()
@@ -379,6 +393,8 @@ enum Keychain {
         hostInkBridge?.stop()
         hostInkBridge = nil
         inkOverlay.shutdown()
+        workspaces.stopVoiceHUD()
+        voicePill.shutdown()
         for connection in orderedConnections { connection.stop() }
         clientStore = nil
     }
@@ -1859,22 +1875,36 @@ enum Keychain {
             ? "Push-to-talk shortcut unavailable: " + pushToTalkShortcutFailures.sorted { $0.key < $1.key }
                 .map { "\(InkHotkeyAction(rawValue: $0.key)?.displayTitle ?? $0.key): \($0.value.userDescription)" }
                 .joined(separator: "; ")
-            : "Hold \(pttCombo) during a push-to-talk voice call in an open local workspace on this Mac. Release to send."
+            : "Press \(pttCombo) to start voice, or hold during a push-to-talk call in a local workspace and release to send."
         for toggle in pushToTalkShortcutMenuItems.allObjects {
             toggle.title = "Enable Push-to-Talk Shortcut (\(pttCombo))" + (conflict ? " — Unavailable (Conflict)" : "")
             toggle.state = enabled ? .on : .off
             toggle.toolTip = detail
         }
     }
+    private func syncVoicePill(_ state: WorkspaceVoiceHUDState) {
+        lastVoiceHUDState = state
+        let hint = GlobalHotkeyManager.combo(for: .pushToTalk, in: defaults).displayString
+        switch state {
+        case .hidden:
+            voicePill.update(.hidden)
+        case .starting:
+            voicePill.update(.starting)
+        case .ready(let micMode, let muted, let talking):
+            voicePill.update(.ready(shortcutHint: hint, micMode: micMode, muted: muted, talking: talking))
+        case .notice(let message):
+            voicePill.update(.notice(message))
+        }
+    }
     private func configurePushToTalkShortcut() {
         pttHotkeys.onTrigger = { [weak self] action in
-            if action == .pushToTalk { self?.workspaces.dispatchVoicePTT(.begin) }
+            if action == .pushToTalk { _ = self?.workspaces.triggerVoiceShortcutPress() }
         }
         pttHotkeys.onRelease = { [weak self] action in
-            if action == .pushToTalk { self?.workspaces.dispatchVoicePTT(.commit) }
+            if action == .pushToTalk { self?.workspaces.triggerVoiceShortcutRelease() }
         }
         pttHotkeys.onCancel = { [weak self] action in
-            if action == .pushToTalk { self?.workspaces.dispatchVoicePTT(.cancel) }
+            if action == .pushToTalk { self?.workspaces.triggerVoiceShortcutCancel() }
         }
         let enabled = !shortcutRecordingSuspended && GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults)
         pushToTalkShortcutFailures = pttHotkeys.configure(
@@ -1882,6 +1912,7 @@ enum Keychain {
             registerInkShortcuts: false, registerPushToTalk: true,
             combos: GlobalHotkeyManager.resolvedCombos(in: defaults))
         refreshPushToTalkShortcutItems()
+        syncVoicePill(lastVoiceHUDState)
     }
     @objc private func togglePushToTalkShortcut() {
         defaults.set(!GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults),

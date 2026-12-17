@@ -2034,6 +2034,78 @@ final class InkOverlayKitTests: XCTestCase {
         XCTAssertNil(weakController, "GlobalShortcutsWindow must not leak on deinit")
         XCTAssertEqual(suspendedStates, [true, false, true, false, true, false, true, false])
     }
+
+    @MainActor
+    func testEditInkEmptyCanvasDefaultsToDrawAndDisablesSelectUntilItemExists() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+
+        // Entering Edit Ink with an empty canvas defaults to Draw and disables Select.
+        XCTAssertTrue(controller.setMode(.editInk))
+        XCTAssertEqual(controller.store.editTool, .freehand)
+        controller.store.setEditTool(.select)
+        XCTAssertEqual(controller.store.editTool, .freehand, "Select must stay unavailable while canvas is empty")
+
+        func findButton(label: String) -> NSButton? {
+            guard let root = controller.toolbarPanel?.contentView else { return nil }
+            var stack: [NSView] = [root]
+            while let view = stack.popLast() {
+                if let btn = view as? NSButton, btn.accessibilityLabel() == label { return btn }
+                stack.append(contentsOf: view.subviews)
+            }
+            return nil
+        }
+
+        let selectBtn = try XCTUnwrap(findButton(label: "Select"))
+        let drawBtn = try XCTUnwrap(findButton(label: "Draw"))
+        XCTAssertFalse(selectBtn.isEnabled)
+        XCTAssertTrue(drawBtn.isEnabled)
+        XCTAssertTrue(selectBtn.title.isEmpty, "Icon toolbar buttons should not show word labels")
+        XCTAssertNotNil(selectBtn.image)
+
+        // Adding an item enables Select; clearing reverts back to Draw and disables Select.
+        let added = try XCTUnwrap(controller.store.addFreehand(
+            points: [InkPoint(x: 40, y: 40), InkPoint(x: 120, y: 90)],
+            displayID: 1,
+            colorHex: "#F59E0B"
+        ))
+        XCTAssertTrue(selectBtn.isEnabled)
+        controller.store.setEditTool(.select)
+        XCTAssertEqual(controller.store.editTool, .select)
+
+        XCTAssertTrue(controller.store.remove(id: added.id))
+        XCTAssertEqual(controller.store.editTool, .freehand)
+        XCTAssertFalse(selectBtn.isEnabled)
+    }
+
+    @MainActor
+    func testVoiceOverlayPillTransitionsAndNeverLeaksScreenCapture() throws {
+        let pill = VoiceOverlayPillController(presentsPanel: false)
+        defer { pill.shutdown() }
+
+        XCTAssertEqual(pill.state, .hidden)
+        let precreatedID = try XCTUnwrap(pill.overlayWindowID)
+        XCTAssertGreaterThan(precreatedID, 0)
+
+        let overlay = InkOverlayController(presentsPanels: false)
+        defer { overlay.shutdown() }
+        overlay.additionalOverlayWindowIDs = { [weak pill] in pill?.overlayWindowID.map { [$0] } ?? [] }
+        XCTAssertTrue(overlay.overlayWindowIDs.contains(precreatedID),
+                      "Voice pill window ID must be included in InkOverlayController.overlayWindowIDs for capture exclusion")
+
+        pill.update(.starting)
+        let panel = try XCTUnwrap(pill.panel)
+        XCTAssertEqual(panel.sharingType, .none)
+        XCTAssertFalse(panel.canBecomeKey)
+
+        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "push_to_talk", muted: false, talking: true))
+        XCTAssertEqual(pill.state, .ready(shortcutHint: "⌃⌥⇧T", micMode: "push_to_talk", muted: false, talking: true))
+
+        pill.update(.ready(shortcutHint: "⌃⌥⇧T", micMode: "open_mic", muted: true, talking: false))
+        pill.update(.notice("Send or clear your draft first to start voice"))
+        pill.update(.hidden)
+        XCTAssertEqual(pill.state, .hidden)
+    }
     #endif
 }
 

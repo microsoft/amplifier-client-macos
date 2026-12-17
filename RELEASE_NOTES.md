@@ -1,3 +1,14 @@
+# Amplifier for Mac 0.1.33
+
+Redesigns the Edit Ink floating toolbar into a compact frosted icon bar with
+SF Symbols and tooltips, automatically selects Draw when the canvas is empty,
+and disables Select until at least one annotation exists.
+
+Updates the global Push-to-Talk shortcut so pressing it when no voice call is
+active immediately starts voice and displays a top-center floating Voice pill
+with live status, microphone control, and a Stop button to end the call. Your
+existing chats, settings and saved connections stay in place.
+
 # Amplifier for Mac 0.1.32
 
 Updates Amplifier's default opt-in global shortcuts (and the View menu Edit Ink
