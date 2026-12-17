@@ -76,6 +76,7 @@ enum Keychain {
     private var explicitQuit = false
     private let savedMessagesMenu = NSMenu(title: "Saved messages")
     private let recentWindowsMenu = NSMenu(title: "Recent Windows")
+    private var recentWindowsMenuDelegate: MenuOpenDelegate?
     private var reopenLastWindowsMenuItem: NSMenuItem?
     private var windowHistory = WorkspaceWindowHistory()
     private var historySaveWorkItem: DispatchWorkItem?
@@ -349,7 +350,9 @@ enum Keychain {
         reopenLast.keyEquivalentModifierMask = [.command, .shift]
         reopenLast.target = self
         reopenLastWindowsMenuItem = reopenLast
-        recentWindowsMenu.delegate = self
+        let recentDelegate = MenuOpenDelegate { [weak self] in self?.rebuildRecentWindowsMenu() }
+        recentWindowsMenuDelegate = recentDelegate
+        recentWindowsMenu.delegate = recentDelegate
         file.addItem(withTitle: "Recent Windows", action: nil, keyEquivalent: "").submenu = recentWindowsMenu
         file.addItem(.separator())
         file.addItem(withTitle: "New Quick Message…", action: #selector(newQuickMessage), keyEquivalent: "").target = self
@@ -680,10 +683,7 @@ enum Keychain {
         allSettings.forEach { $0.updateLocalService(localStatus, actions: localServiceActions,
             hostAvailable: localSnapshot?.ready == true && !localOperation) }
     }
-    func menuWillOpen(_ menu: NSMenu) {
-        if menu === recentWindowsMenu { rebuildRecentWindowsMenu(); return }
-        refreshLocalService()
-    }
+    func menuWillOpen(_ menu: NSMenu) { refreshLocalService() }
     /// Read on deliberate menu/Settings entry, completed local registration and
     /// ordinary wake, never on every chat publication. No timer or inferred PID state.
     private func refreshLocalService(force: Bool = false) {
@@ -2295,6 +2295,12 @@ enum Keychain {
             observe: { [content] in content.changed = $0 })
     }
 
+}
+
+@MainActor private final class MenuOpenDelegate: NSObject, NSMenuDelegate {
+    private let onOpen: () -> Void
+    init(_ onOpen: @escaping () -> Void) { self.onOpen = onOpen }
+    func menuWillOpen(_ menu: NSMenu) { onOpen() }
 }
 
 MainActor.assumeIsolated {
