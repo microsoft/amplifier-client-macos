@@ -273,12 +273,11 @@ assembly. Signing credentials remain in the Mac repository's protected
 environment; a cross-repository handoff carries source/receipt-bound artifacts,
 not copied signing secrets. Candidate production does not publish a release.
 
-The same signed workflow accepts `full_host_tag` to add the two complete Mac
-downloads. It selects only existing stable Unified release assets whose exact
-manifest, source tag and checksums agree and whose native runtime already has
-Developer ID signatures. Development host artifacts cannot be made public by
-signing only the outer app. Until Unified publishes those standalone assets,
-this input fails clearly; it does not turn candidate artifacts into releases.
+Public Mac shell releases use **`thin-release.yml`** (universal thin
+`Amplifier-macOS-thin.dmg` + `Amplifier-macOS-thin.zip` + signed Sparkle feeds).
+Legacy bundled-host fat composition (`full_host_tag` in `release.yml`) has been
+retired; independent client-only and paired-installer releases remain available
+in `release.yml`.
 
 The builder runs Unified's composer from that exact released source and embeds
 the original host ZIP unchanged. It then uses the existing Mac signing,

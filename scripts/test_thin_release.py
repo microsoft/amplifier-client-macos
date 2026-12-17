@@ -182,10 +182,10 @@ class ThinMacReleaseTests(unittest.TestCase):
                          "--verify --ed-key-file"):
             self.assertIn(required, workflow)
 
-    def test_fat_composition_requires_explicit_host_tag(self) -> None:
+    def test_legacy_fat_composition_retired_from_release_workflow(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn('if [[ -n "$FULL_HOST_TAG" ]]; then', workflow)
-        self.assertIn("echo 'full_hosts=[]'", workflow)
+        for retired in ("full_host_tag", "select-full-hosts.py", "package-full-release.py", "Amplifier-macOS-full-"):
+            self.assertNotIn(retired, workflow)
 
 
 if __name__ == "__main__":

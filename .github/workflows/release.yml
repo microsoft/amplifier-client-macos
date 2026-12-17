@@ -14,10 +14,6 @@ on:
         description: Also prepare the signed 0.0.0 test baseline and loopback feed for the first release
         default: false
         type: boolean
-      full_host_tag:
-        description: Explicit opt-in to legacy bundled-host composition; published Unified host tag for both architectures (normally use thin-release.yml instead)
-        default: ''
-        type: string
       paired_installer_run:
         description: Optional successful original online installer run; offer its already-public complete package without rebuilding
         default: ''
@@ -42,7 +38,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.check.outputs.revision }}
-      full_hosts: ${{ steps.full.outputs.full_hosts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,7 +50,6 @@ jobs:
           PAIRED_RUN: ${{ inputs.paired_installer_run }}
           PAIRED_ATTEMPT: ${{ inputs.paired_installer_attempt }}
           PAIRED_ARTIFACT: ${{ inputs.paired_installer_artifact }}
-          FULL_HOST_TAG: ${{ inputs.full_host_tag }}
           QUALIFY_INITIAL: ${{ inputs.qualify_initial_upgrade }}
         run: |
           python3 - <<'PY'
@@ -65,7 +59,7 @@ jobs:
           if paired:
               if (not all(re.fullmatch('[1-9][0-9]*', os.environ[name]) for name in
                           ('PAIRED_RUN', 'PAIRED_ATTEMPT', 'PAIRED_ARTIFACT'))
-                      or os.environ['FULL_HOST_TAG'] or os.environ['QUALIFY_INITIAL'] == 'true'):
+                      or os.environ['QUALIFY_INITIAL'] == 'true'):
                   raise SystemExit('Choose one exact original paired installer, without a rebuild or full-channel change.')
           elif os.environ['PAIRED_ARTIFACT']:
               raise SystemExit('An installer artifact requires its exact original run.')
@@ -79,19 +73,6 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('revision=' + revision + '\n')
           PY
-      # select-full-hosts.py otherwise silently reuses the last fat release.
-      # Never rebuild/publish fat update feeds unless a host tag was requested.
-      - name: Select legacy complete downloads only by explicit request
-        id: full
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FULL_HOST_TAG: ${{ inputs.full_host_tag }}
-        run: |
-          if [[ -n "$FULL_HOST_TAG" ]]; then
-            python3 scripts/select-full-hosts.py --host-tag "$FULL_HOST_TAG" --output full-hosts.json
-          else
-            echo 'full_hosts=[]' >> "$GITHUB_OUTPUT"
-          fi
   build:
     if: inputs.paired_installer_run == ''
     needs: source
@@ -122,56 +103,17 @@ jobs:
         run: python3 scripts/ci-signing.py
       - name: Test and build the selected distribution
         env:
-          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
           AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
           AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
           AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
-        run: |
-          if [[ "$FULL_HOSTS" == '[]' ]]; then
-            bash build-app.sh
-          else
-            bash build-app.sh --for-composition
-          fi
+        run: bash build-app.sh
       - name: Generate and verify signed update feed
-        if: needs.source.outputs.full_hosts == '[]'
         env:
           AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
           AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
           AMPLIFIER_UPDATE_DOWNLOAD_PREFIX: https://github.com/microsoft/amplifier-client-macos/releases/download/${{ inputs.tag }}/
           AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
         run: bash scripts/generate-appcast.sh
-      - name: Compose, sign and notarize complete-download update channels
-        if: needs.source.outputs.full_hosts != '[]'
-        env:
-          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
-          GH_TOKEN: ${{ github.token }}
-          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
-          AMPLIFIER_UPDATE_FEED_URL: https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml
-          AMPLIFIER_UPDATE_PUBLIC_KEY: ${{ vars.AMPLIFIER_UPDATE_PUBLIC_KEY }}
-          AMPLIFIER_UPDATE_DOWNLOAD_PREFIX: https://github.com/microsoft/amplifier-client-macos/releases/download/${{ inputs.tag }}/
-          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          Path('full-hosts.json').write_text(os.environ['FULL_HOSTS'])
-          PY
-          python3 scripts/package-full-release.py --selections full-hosts.json
-      - name: Install each final complete update with the real Sparkle owner
-        if: needs.source.outputs.full_hosts != '[]'
-        env:
-          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
-          AMPLIFIER_SIGNING_IDENTITY: ${{ secrets.AMPLIFIER_SIGNING_IDENTITY }}
-          AMPLIFIER_SPARKLE_PRIVATE_KEY: ${{ secrets.AMPLIFIER_SPARKLE_PRIVATE_KEY }}
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess
-          from pathlib import Path
-          for row in json.loads(os.environ['FULL_HOSTS']):
-              output = Path(os.environ['RUNNER_TEMP']) / ('full-upgrade-' + row['target'])
-              subprocess.run(['bash', 'scripts/prepare-upgrade-qualification.sh',
-                              '--full-target', row['target'], '--output', str(output)], check=True)
-          PY
       - name: Prepare initial signed upgrade qualification
         if: inputs.qualify_initial_upgrade
         env:
@@ -182,24 +124,6 @@ jobs:
       - name: Remove temporary signing credentials
         if: always()
         run: python3 scripts/ci-signing.py cleanup
-      - name: Retain finite complete-update qualification evidence
-        if: always() && needs.source.outputs.full_hosts != '[]'
-        env:
-          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
-        run: |
-          python3 - <<'PY'
-          import json, os, shutil
-          from pathlib import Path
-          for row in json.loads(os.environ['FULL_HOSTS']):
-              source = Path(os.environ['RUNNER_TEMP']) / ('full-upgrade-' + row['target'])
-              output = Path('dist/qualification') / row['target']
-              output.mkdir(parents=True, exist_ok=True)
-              for path in list(source.glob('*.json')) + list(source.glob('*.log')):
-                  shutil.copyfile(path, output / path.name)
-              feed = source / 'feed/appcast.xml'
-              if feed.is_file():
-                  shutil.copyfile(feed, output / 'appcast.xml')
-          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -210,11 +134,6 @@ jobs:
             dist/SHA256SUMS
             dist/BUILD-INFO.json
             dist/appcast.xml
-            dist/Amplifier-macOS-full-*.zip
-            dist/Amplifier-macOS-full-*.dmg
-            dist/BUILD-INFO-full-*.json
-            dist/appcast-full-*.xml
-            dist/qualification
           if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.qualify_initial_upgrade
@@ -241,16 +160,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check publisher and preserve existing full channels
-        env:
-          FULL_HOSTS: ${{ needs.source.outputs.full_hosts }}
         run: |
           python3 -B -m unittest discover -s scripts -p 'test_public_release.py'
           python3 -B -m unittest discover -s scripts -p 'test_full_updates.py'
-          python3 - <<'PY'
-          import json, os
-          if json.loads(os.environ['FULL_HOSTS']):
-              raise SystemExit('An informational paired offer cannot remove existing complete-download channels.')
-          PY
       - name: Bind the successful original installer before acquisition
         env:
           GH_TOKEN: ${{ github.token }}
