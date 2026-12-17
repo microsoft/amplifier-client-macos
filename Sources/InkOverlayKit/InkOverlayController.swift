@@ -95,8 +95,12 @@ public final class InkOverlayController {
     private var lastMenuState: MenuState?
     private var presentedStatus: TransientStatus?
 
-    private var selectButton: NSButton?
-    private var drawButton: NSButton?
+    /// Subtle non-zero alpha backdrop used strictly in `.editInk` mode so macOS
+    /// WindowServer delivers mouse hit-testing across transparent pixels instead
+    /// of passing clicks through to apps underneath. Restored to `.clear` on exit.
+    public static let editModeBackdropColor = NSColor(calibratedWhite: 0.0, alpha: 0.01)
+
+    private var toolControl: NSSegmentedControl?
     private var copyButton: NSButton?
     private var eraseButton: NSButton?
     private var clearButton: NSButton?
@@ -279,6 +283,7 @@ public final class InkOverlayController {
         for (displayID, panel) in overlayPanels {
             panel.sharingType = .none
             panel.ignoresMouseEvents = !isEditing
+            panel.backgroundColor = isEditing ? Self.editModeBackdropColor : .clear
             if let overlayPanel = panel as? InkOverlayPanel {
                 overlayPanel.acceptsKeyInEditMode = isEditing
             }
@@ -306,6 +311,9 @@ public final class InkOverlayController {
             }
         } else {
             toolbarPanel?.orderOut(nil)
+            if lastMode == .editInk {
+                NSCursor.arrow.set()
+            }
         }
 
         syncStatusPill()
@@ -422,20 +430,28 @@ public final class InkOverlayController {
             return button
         }
 
-        let select = makeButton("Select", action: #selector(chooseSelectTool))
-        let draw = makeButton("Draw", action: #selector(chooseFreehandTool))
+        let tools = NSSegmentedControl(
+            labels: ["Select", "Draw"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(toolSegmentChanged(_:))
+        )
+        tools.controlSize = .small
+        tools.segmentStyle = .rounded
+        tools.selectedSegment = (store.editTool == .freehand) ? 1 : 0
+        toolControl = tools
+
         let copy = makeButton("Copy", action: #selector(toolbarCopy))
         let erase = makeButton("Erase", action: #selector(toolbarEraseSelected))
         let clear = makeButton("Clear All", action: #selector(toolbarClearAll))
         let done = makeButton("Done", action: #selector(toolbarDone))
 
-        selectButton = select
-        drawButton = draw
         copyButton = copy
         eraseButton = erase
         clearButton = clear
 
-        for btn in [select, draw, copy, erase, clear, done] {
+        stack.addArrangedSubview(tools)
+        for btn in [copy, erase, clear, done] {
             stack.addArrangedSubview(btn)
         }
 
@@ -469,8 +485,7 @@ public final class InkOverlayController {
     }
 
     private func updateToolbarState() {
-        selectButton?.state = (store.editTool == .select) ? .on : .off
-        drawButton?.state = (store.editTool == .freehand) ? .on : .off
+        toolControl?.selectedSegment = (store.editTool == .freehand) ? 1 : 0
         copyButton?.isEnabled = !store.items.isEmpty
         eraseButton?.isEnabled = store.selectedItemID != nil
         clearButton?.isEnabled = !store.items.isEmpty
@@ -516,14 +531,33 @@ public final class InkOverlayController {
 
     // MARK: - Toolbar Actions
 
+    private func focusPrimaryCanvasIfEditing() {
+        guard presentsPanels, store.mode == .editInk, !store.controlLeaseActive,
+              let primary = primaryPanel() else { return }
+        primary.makeKey()
+        if let canvas = primary.contentView {
+            primary.makeFirstResponder(canvas)
+        }
+    }
+
+    @objc private func toolSegmentChanged(_ sender: NSSegmentedControl) {
+        if sender.selectedSegment == 1 {
+            chooseFreehandTool()
+        } else {
+            chooseSelectTool()
+        }
+    }
+
     @objc private func chooseSelectTool() {
         store.setEditTool(.select)
         updateToolbarState()
+        focusPrimaryCanvasIfEditing()
     }
 
     @objc private func chooseFreehandTool() {
         store.setEditTool(.freehand)
         updateToolbarState()
+        focusPrimaryCanvasIfEditing()
     }
 
     @objc private func toolbarCopy() {

@@ -58,7 +58,7 @@ enum Keychain {
     }
 }
 
-@MainActor final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuDelegate {
+@MainActor final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuDelegate, NSMenuItemValidation {
     // App-owned connection and delivery state is shared by every native surface.
     private let defaults = UserDefaults.standard
     private let updater = AppUpdater()
@@ -120,9 +120,7 @@ enum Keychain {
     private let noticeVisibility = TempoNoticeVisibility()
     private var noticeOptions: TempoNoticeMenu?
     private var companionViewMenuItem: NSMenuItem?
-    private var editInkViewMenuItem: NSMenuItem?
-    private var copyInkViewMenuItem: NSMenuItem?
-    private var clearInkViewMenuItem: NSMenuItem?
+    private let editInkMenuItems = NSHashTable<NSMenuItem>.weakObjects()
     private lazy var inkOverlay = InkOverlayController()
     private var hostInkBridge: HostInkBridge?
     private weak var hostInkClient: HostClient?
@@ -133,6 +131,8 @@ enum Keychain {
     private let pttHotkeys = GlobalHotkeyManager()
     private let pushToTalkShortcutMenuItems = NSHashTable<NSMenuItem>.weakObjects()
     private var pushToTalkShortcutFailures: [String: HotkeyRegistrationError] = [:]
+    private var shortcutsWindow: GlobalShortcutsWindow?
+    private var shortcutRecordingSuspended = false
     private var bubblesOpen = false
     private var companionToggleTitle: String {
         defaults.bool(forKey: "hideTempo") ? "Show Desktop Companion" : "Hide Desktop Companion"
@@ -338,16 +338,14 @@ enum Keychain {
         companionViewMenuItem = companionToggle
         view.addItem(withTitle: "Customize Companion…", action: #selector(showCompanionSettings), keyEquivalent: "").target = self
         view.addItem(.separator())
-        let editInk = view.addItem(withTitle: editInkToggleTitle, action: #selector(toggleEditInk), keyEquivalent: "i")
-        editInk.keyEquivalentModifierMask = [.control, .option]
+        let editInk = view.addItem(withTitle: editInkToggleTitle, action: #selector(toggleEditInk), keyEquivalent: "")
+        applyMenuShortcut(for: .toggleEditInk, to: editInk)
         editInk.target = self
-        editInkViewMenuItem = editInk
+        editInkMenuItems.add(editInk)
         let copyInk = view.addItem(withTitle: "Copy Ink", action: #selector(copyInkOverlay), keyEquivalent: "")
         copyInk.target = self
-        copyInkViewMenuItem = copyInk
         let clearInk = view.addItem(withTitle: "Clear Ink Overlay", action: #selector(clearInkOverlay), keyEquivalent: "")
         clearInk.target = self
-        clearInkViewMenuItem = clearInk
         addGlobalInkShortcutItem(to: view)
         let window = section("Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -897,8 +895,8 @@ enum Keychain {
         }
         menu.addItem(withTitle: companionToggleTitle, action: #selector(toggleTempo), keyEquivalent: "").target = self
         companionViewMenuItem?.title = companionToggleTitle
-        let editInkMenuItem = menu.addItem(withTitle: editInkToggleTitle, action: #selector(toggleEditInk), keyEquivalent: "i")
-        editInkMenuItem.keyEquivalentModifierMask = [.control, .option]
+        let editInkMenuItem = menu.addItem(withTitle: editInkToggleTitle, action: #selector(toggleEditInk), keyEquivalent: "")
+        applyMenuShortcut(for: .toggleEditInk, to: editInkMenuItem)
         editInkMenuItem.target = self
         editInkMenuItem.isEnabled = !inkOverlay.store.controlLeaseActive
         let hasInk = !inkOverlay.store.items.isEmpty
@@ -907,10 +905,7 @@ enum Keychain {
         let clearInkMenuItem = menu.addItem(withTitle: "Clear Ink Overlay", action: #selector(clearInkOverlay), keyEquivalent: "")
         clearInkMenuItem.target = self; clearInkMenuItem.isEnabled = hasInk
         addGlobalInkShortcutItem(to: menu)
-        editInkViewMenuItem?.title = editInkToggleTitle
-        editInkViewMenuItem?.isEnabled = !inkOverlay.store.controlLeaseActive
-        copyInkViewMenuItem?.isEnabled = hasInk
-        clearInkViewMenuItem?.isEnabled = hasInk
+        refreshInkMenuItems()
         item.button?.title = ""; menuAttention.isHidden = unread == 0; item.button?.toolTip = localStatus
         savedMessagesMenu.removeAllItems(); savedMessagesMenu.autoenablesItems = false
         let pending = journal.replies.filter { $0.status != "accepted" }
@@ -950,13 +945,15 @@ enum Keychain {
             self?.allSettings.forEach { $0.updateNoticeVisibility() }
             self?.preferenceChanged("noticeVisibility")
         }
-        let editInk = menu.addItem(withTitle: "Edit Ink Overlay", action: #selector(toggleEditInk), keyEquivalent: "i")
-        editInk.keyEquivalentModifierMask = [.control, .option]
+        let editInk = menu.addItem(withTitle: editInkToggleTitle, action: #selector(toggleEditInk), keyEquivalent: "")
+        applyMenuShortcut(for: .toggleEditInk, to: editInk)
         editInk.image = NSImage(systemSymbolName: "pencil.and.outline", accessibilityDescription: nil); editInk.target = self
+        editInkMenuItems.add(editInk)
         let copyInk = menu.addItem(withTitle: "Copy Ink", action: #selector(copyInkOverlay), keyEquivalent: "")
         copyInk.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil); copyInk.target = self
         let clearInk = menu.addItem(withTitle: "Clear Ink Overlay", action: #selector(clearInkOverlay), keyEquivalent: "")
         clearInk.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil); clearInk.target = self
+        refreshInkMenuItems()
         addGlobalInkShortcutItem(to: menu)
         menu.addItem(.separator())
         let settings = menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
@@ -1780,6 +1777,36 @@ enum Keychain {
     @objc private func clearInkOverlay() {
         inkOverlay.clearAll()
     }
+    private func refreshInkMenuItems() {
+        let canEdit = !inkOverlay.store.controlLeaseActive
+        for item in editInkMenuItems.allObjects {
+            item.title = editInkToggleTitle
+            item.isEnabled = canEdit
+            applyMenuShortcut(for: .toggleEditInk, to: item)
+        }
+    }
+    @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(toggleEditInk):
+            menuItem.title = editInkToggleTitle
+            applyMenuShortcut(for: .toggleEditInk, to: menuItem)
+            return !inkOverlay.store.controlLeaseActive
+        case #selector(copyInkOverlay), #selector(clearInkOverlay):
+            return !inkOverlay.store.items.isEmpty
+        default:
+            return true
+        }
+    }
+    private func applyMenuShortcut(for action: InkHotkeyAction, to item: NSMenuItem) {
+        let combo = GlobalHotkeyManager.combo(for: action, in: defaults)
+        if let eq = combo.menuKeyEquivalent {
+            item.keyEquivalent = eq.key
+            item.keyEquivalentModifierMask = eq.modifiers
+        } else {
+            item.keyEquivalent = ""
+            item.keyEquivalentModifierMask = []
+        }
+    }
     private func addGlobalInkShortcutItem(to menu: NSMenu) {
         let toggle = menu.addItem(withTitle: "", action: #selector(toggleGlobalInkShortcuts), keyEquivalent: "")
         toggle.target = self
@@ -1789,41 +1816,52 @@ enum Keychain {
         ptt.target = self
         pushToTalkShortcutMenuItems.add(ptt)
         refreshPushToTalkShortcutItems()
+        let configure = menu.addItem(withTitle: "Configure Global Shortcuts…", action: #selector(showGlobalShortcuts), keyEquivalent: "")
+        configure.target = self
     }
     private func refreshGlobalInkShortcutItems() {
         let enabled = GlobalHotkeyManager.inkShortcutsEnabled(in: defaults)
         let conflict = !inkShortcutFailures.isEmpty
+        let quick = GlobalHotkeyManager.combo(for: .quickInvoke, in: defaults).displayString
+        let edit = GlobalHotkeyManager.combo(for: .toggleEditInk, in: defaults).displayString
         let detail = conflict
             ? "Global shortcuts unavailable: " + inkShortcutFailures.sorted { $0.key < $1.key }
-                .map { "\($0.key): \($0.value)" }.joined(separator: "; ")
-            : "Option-Space: Quick Message; Control-Option-I: Edit Ink. App menu shortcuts always remain available."
+                .map { "\(InkHotkeyAction(rawValue: $0.key)?.displayTitle ?? $0.key): \($0.value.userDescription)" }
+                .joined(separator: "; ")
+            : "\(quick): Quick Message; \(edit): Edit Ink. App menu shortcuts always remain available."
         for toggle in globalInkShortcutMenuItems.allObjects {
-            toggle.title = "Enable Global Ink Shortcuts" + (conflict ? " — Unavailable (Conflict)" : "")
+            toggle.title = "Enable Global Ink Shortcuts (\(quick), \(edit))" + (conflict ? " — Unavailable (Conflict)" : "")
             toggle.state = enabled ? .on : .off
             toggle.toolTip = detail
         }
+        refreshInkMenuItems()
     }
     private func configureGlobalInkShortcuts() {
+        let enabled = !shortcutRecordingSuspended && GlobalHotkeyManager.inkShortcutsEnabled(in: defaults)
         inkShortcutFailures = hotkeys.configureInkShortcuts(
-            enabled: GlobalHotkeyManager.inkShortcutsEnabled(in: defaults),
+            enabled: enabled,
             quickInvoke: { [weak self] in self?.newQuickMessage() },
-            toggleEditInk: { [weak self] in self?.toggleEditInk() })
+            toggleEditInk: { [weak self] in self?.toggleEditInk() },
+            combos: GlobalHotkeyManager.resolvedCombos(in: defaults))
         refreshGlobalInkShortcutItems()
     }
     @objc private func toggleGlobalInkShortcuts() {
         defaults.set(!GlobalHotkeyManager.inkShortcutsEnabled(in: defaults), forKey: GlobalHotkeyManager.inkPreferenceKey)
         configureGlobalInkShortcuts() // Disabling unregisters immediately.
+        shortcutsWindow?.refresh()
         rebuildMenu()
     }
     private func refreshPushToTalkShortcutItems() {
         let enabled = GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults)
         let conflict = !pushToTalkShortcutFailures.isEmpty
+        let pttCombo = GlobalHotkeyManager.combo(for: .pushToTalk, in: defaults).displayString
         let detail = conflict
             ? "Push-to-talk shortcut unavailable: " + pushToTalkShortcutFailures.sorted { $0.key < $1.key }
-                .map { "\($0.key): \($0.value)" }.joined(separator: "; ")
-            : "Hold Option-Shift-Space during a push-to-talk voice call in an open local workspace on this Mac. Release to send."
+                .map { "\(InkHotkeyAction(rawValue: $0.key)?.displayTitle ?? $0.key): \($0.value.userDescription)" }
+                .joined(separator: "; ")
+            : "Hold \(pttCombo) during a push-to-talk voice call in an open local workspace on this Mac. Release to send."
         for toggle in pushToTalkShortcutMenuItems.allObjects {
-            toggle.title = "Enable Push-to-Talk Shortcut (⌥⇧Space)" + (conflict ? " — Unavailable (Conflict)" : "")
+            toggle.title = "Enable Push-to-Talk Shortcut (\(pttCombo))" + (conflict ? " — Unavailable (Conflict)" : "")
             toggle.state = enabled ? .on : .off
             toggle.toolTip = detail
         }
@@ -1838,16 +1876,43 @@ enum Keychain {
         pttHotkeys.onCancel = { [weak self] action in
             if action == .pushToTalk { self?.workspaces.dispatchVoicePTT(.cancel) }
         }
+        let enabled = !shortcutRecordingSuspended && GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults)
         pushToTalkShortcutFailures = pttHotkeys.configure(
-            enabled: GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults),
-            registerInkShortcuts: false, registerPushToTalk: true)
+            enabled: enabled,
+            registerInkShortcuts: false, registerPushToTalk: true,
+            combos: GlobalHotkeyManager.resolvedCombos(in: defaults))
         refreshPushToTalkShortcutItems()
     }
     @objc private func togglePushToTalkShortcut() {
         defaults.set(!GlobalHotkeyManager.pushToTalkShortcutEnabled(in: defaults),
                      forKey: GlobalHotkeyManager.pushToTalkPreferenceKey)
         configurePushToTalkShortcut() // Disabling while held sends cancel, not commit.
+        shortcutsWindow?.refresh()
         rebuildMenu()
+    }
+    @objc private func showGlobalShortcuts() {
+        if shortcutsWindow == nil {
+            shortcutsWindow = GlobalShortcutsWindow(
+                defaults: defaults,
+                onChanged: { [weak self] in
+                    guard let self else { return }
+                    self.configureGlobalInkShortcuts()
+                    self.configurePushToTalkShortcut()
+                    self.rebuildMenu()
+                },
+                onRecordingChanged: { [weak self] suspended in
+                    guard let self else { return }
+                    self.shortcutRecordingSuspended = suspended
+                    self.configureGlobalInkShortcuts()
+                    self.configurePushToTalkShortcut()
+                },
+                currentFailures: { [weak self] in
+                    guard let self else { return [:] }
+                    return self.inkShortcutFailures.merging(self.pushToTalkShortcutFailures) { _, rhs in rhs }
+                }
+            )
+        }
+        shortcutsWindow?.present()
     }
     @objc private func toggleTempo() {
         composer?.close()

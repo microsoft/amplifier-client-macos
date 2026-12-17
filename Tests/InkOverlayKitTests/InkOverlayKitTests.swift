@@ -1472,8 +1472,22 @@ final class InkOverlayKitTests: XCTestCase {
         XCTAssertNotEqual(InkHotkeyAction.pushToTalk.combo, InkHotkeyAction.quickInvoke.combo)
         XCTAssertNotEqual(InkHotkeyAction.pushToTalk.combo, InkHotkeyAction.toggleEditInk.combo)
         XCTAssertEqual(Set(InkHotkeyAction.allCases.map(\.combo)).count, 3)
-        XCTAssertEqual(HotkeyCombo.pushToTalk.keyCode, UInt32(kVK_Space))
-        XCTAssertEqual(HotkeyCombo.pushToTalk.modifiers, UInt32(optionKey | shiftKey))
+        XCTAssertEqual(HotkeyCombo.quickInvoke.keyCode, UInt32(kVK_ANSI_A))
+        XCTAssertEqual(HotkeyCombo.quickInvoke.modifiers, UInt32(controlKey | optionKey | shiftKey))
+        XCTAssertEqual(HotkeyCombo.toggleEditInk.keyCode, UInt32(kVK_ANSI_I))
+        XCTAssertEqual(HotkeyCombo.toggleEditInk.modifiers, UInt32(controlKey | optionKey | shiftKey))
+        XCTAssertEqual(HotkeyCombo.pushToTalk.keyCode, UInt32(kVK_ANSI_T))
+        XCTAssertEqual(HotkeyCombo.pushToTalk.modifiers, UInt32(controlKey | optionKey | shiftKey))
+        // Default shortcuts must avoid common desktop assistant defaults (⌥Space, ⌥⇧Space, ⌃⌥I).
+        let commonAssistantDefaults: Set<HotkeyCombo> = [
+            HotkeyCombo(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey)),
+            HotkeyCombo(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey | shiftKey)),
+            HotkeyCombo(keyCode: UInt32(kVK_ANSI_I), modifiers: UInt32(controlKey | optionKey))
+        ]
+        for action in InkHotkeyAction.allCases {
+            XCTAssertFalse(commonAssistantDefaults.contains(action.combo),
+                           "\(action.rawValue) default must not collide with common assistant defaults")
+        }
         let suite = "PTTShortcutTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1780,6 +1794,245 @@ final class InkOverlayKitTests: XCTestCase {
             // it must fail gracefully without crashing and leave registeredIDs empty.
             XCTAssertTrue(manager.registeredIDs.isEmpty)
         }
+    }
+
+    @MainActor
+    func testCustomShortcutCombosPersistValidateDetectDuplicatesAndReset() {
+        let suite = "CustomShortcutTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(GlobalHotkeyManager.combo(for: .quickInvoke, in: defaults), .quickInvoke)
+        XCTAssertEqual(GlobalHotkeyManager.combo(for: .toggleEditInk, in: defaults), .toggleEditInk)
+        XCTAssertEqual(GlobalHotkeyManager.combo(for: .pushToTalk, in: defaults), .pushToTalk)
+        XCTAssertEqual(HotkeyCombo.quickInvoke.displayString, "⌃⌥⇧A")
+        XCTAssertEqual(HotkeyCombo.toggleEditInk.displayString, "⌃⌥⇧I")
+        XCTAssertEqual(HotkeyCombo.pushToTalk.displayString, "⌃⌥⇧T")
+
+        // Bare key, Shift-only, single-Option letter, or reserved system/menu chords must be rejected.
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_ANSI_A), modifierFlags: []))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_ANSI_A), modifierFlags: [.shift]))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_Command), modifierFlags: [.command]))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_ANSI_A), modifierFlags: [.option]))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_ANSI_Q), modifierFlags: [.command]))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_ANSI_W), modifierFlags: [.command]))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_ANSI_C), modifierFlags: [.command]))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_ANSI_V), modifierFlags: [.command]))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_Space), modifierFlags: [.command]))
+        XCTAssertNil(HotkeyCombo.from(keyCode: UInt16(kVK_ANSI_D), modifierFlags: [.option, .command]))
+
+        // Non-ASCII keys (arrows, delete, escape, function keys) must not emit bogus menu keyEquivalents.
+        XCTAssertNil(HotkeyCombo(keyCode: UInt32(kVK_LeftArrow), modifiers: UInt32(controlKey | optionKey)).menuKeyEquivalent)
+        XCTAssertNil(HotkeyCombo(keyCode: UInt32(kVK_Delete), modifiers: UInt32(controlKey | optionKey)).menuKeyEquivalent)
+        XCTAssertNil(HotkeyCombo(keyCode: UInt32(kVK_Escape), modifiers: UInt32(controlKey | optionKey)).menuKeyEquivalent)
+        XCTAssertNil(HotkeyCombo(keyCode: UInt32(kVK_F13), modifiers: UInt32(controlKey | optionKey)).menuKeyEquivalent)
+        XCTAssertEqual(HotkeyCombo.toggleEditInk.menuKeyEquivalent?.key, "i")
+        XCTAssertEqual(HotkeyCombo.toggleEditInk.menuKeyEquivalent?.modifiers, [.control, .option, .shift])
+
+        let customPTT = HotkeyCombo(keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(controlKey | optionKey))
+        XCTAssertEqual(customPTT.displayString, "⌃⌥V")
+        XCTAssertEqual(GlobalHotkeyManager.setCombo(customPTT, for: .pushToTalk, in: defaults), .saved(customPTT))
+        XCTAssertEqual(GlobalHotkeyManager.combo(for: .pushToTalk, in: defaults), customPTT)
+
+        // Assigning the same combo to another action must be rejected as a conflict.
+        XCTAssertEqual(
+            GlobalHotkeyManager.setCombo(customPTT, for: .quickInvoke, in: defaults),
+            .conflictsWith(.pushToTalk)
+        )
+        XCTAssertEqual(GlobalHotkeyManager.combo(for: .quickInvoke, in: defaults), .quickInvoke)
+
+        // Reset restores all defaults cleanly.
+        GlobalHotkeyManager.resetCombos(in: defaults)
+        XCTAssertEqual(GlobalHotkeyManager.combo(for: .pushToTalk, in: defaults), .pushToTalk)
+    }
+
+    @MainActor
+    func testConfigureRegistersCustomCombosFromDefaults() throws {
+        let suite = "CustomCarbonShortcutTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let customPTT = HotkeyCombo(keyCode: UInt32(kVK_F14), modifiers: UInt32(controlKey | optionKey | shiftKey))
+        XCTAssertEqual(GlobalHotkeyManager.setCombo(customPTT, for: .pushToTalk, in: defaults), .saved(customPTT))
+
+        let manager = GlobalHotkeyManager()
+        defer { manager.unregisterAll() }
+        var triggered: [InkHotkeyAction] = []
+        manager.onTrigger = { triggered.append($0) }
+        manager.onRelease = { _ in }
+        manager.onCancel = { _ in }
+
+        let failures = manager.configure(
+            enabled: true,
+            registerInkShortcuts: false,
+            registerPushToTalk: true,
+            combos: GlobalHotkeyManager.resolvedCombos(in: defaults)
+        )
+        if !failures.isEmpty {
+            throw XCTSkip("Carbon global hotkeys unavailable in this session")
+        }
+        let id = try XCTUnwrap(manager.numericID(for: InkHotkeyAction.pushToTalk.rawValue))
+        XCTAssertEqual(try sendCarbonHotkey(id: id, kind: kEventHotKeyPressed), noErr)
+        XCTAssertEqual(triggered, [.pushToTalk])
+    }
+
+    @MainActor
+    func testEditInkUsesNonZeroBackdropForHitTestingAndRestoresClearOnExit() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+
+        for panel in controller.overlayPanels.values {
+            XCTAssertEqual(panel.backgroundColor.alphaComponent, 0.0, accuracy: 0.0001)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+        }
+
+        XCTAssertTrue(controller.setMode(.editInk))
+        for panel in controller.overlayPanels.values {
+            XCTAssertGreaterThan(panel.backgroundColor.alphaComponent, 0.0,
+                                 "Edit mode needs non-zero alpha so macOS WindowServer delivers clicks")
+            XCTAssertFalse(panel.ignoresMouseEvents)
+        }
+        for canvas in controller.canvasViews.values {
+            XCTAssertTrue(canvas.acceptsFirstMouse(for: nil))
+        }
+
+        // Control lease immediately restores click-through and clear backdrop.
+        controller.setControlLeaseActive(true)
+        for panel in controller.overlayPanels.values {
+            XCTAssertEqual(panel.backgroundColor.alphaComponent, 0.0, accuracy: 0.0001)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+        }
+    }
+
+    @MainActor
+    func testSelectToolSelectsMovesAndDeletesDrawnFreehandStrokeViaNSEvent() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        XCTAssertTrue(controller.setMode(.editInk))
+        let panel = try XCTUnwrap(controller.overlayPanels.values.first)
+        let canvas = try XCTUnwrap(controller.canvasViews.values.first)
+        let store = controller.store
+
+        func makeMouse(_ type: NSEvent.EventType, atFlipped pt: CGPoint) throws -> NSEvent {
+            // Canvas is flipped (top-left origin); NSWindow coordinates are bottom-left.
+            let winPt = canvas.convert(pt, to: nil)
+            return try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: winPt, modifierFlags: [], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+        }
+
+        // 1. Draw a freehand stroke via real mouseDown -> mouseDragged -> mouseUp.
+        store.setEditTool(.freehand)
+        canvas.mouseDown(with: try makeMouse(.leftMouseDown, atFlipped: CGPoint(x: 100, y: 100)))
+        canvas.mouseDragged(with: try makeMouse(.leftMouseDragged, atFlipped: CGPoint(x: 180, y: 140)))
+        canvas.mouseDragged(with: try makeMouse(.leftMouseDragged, atFlipped: CGPoint(x: 220, y: 180)))
+        canvas.mouseUp(with: try makeMouse(.leftMouseUp, atFlipped: CGPoint(x: 220, y: 180)))
+
+        XCTAssertEqual(store.items.count, 1)
+        let stroke = try XCTUnwrap(store.items.first)
+        let origBounds = stroke.bounds
+
+        // 2. Switch to Select tool, deselect, then click & drag the stroke via real NSEvents.
+        store.setEditTool(.select)
+        store.select(id: nil)
+        XCTAssertNil(store.selectedItemID)
+
+        canvas.mouseDown(with: try makeMouse(.leftMouseDown, atFlipped: CGPoint(x: 160, y: 140)))
+        XCTAssertEqual(store.selectedItemID, stroke.id, "Select mouseDown must select the drawn stroke")
+        canvas.mouseDragged(with: try makeMouse(.leftMouseDragged, atFlipped: CGPoint(x: 210, y: 115)))
+        canvas.mouseUp(with: try makeMouse(.leftMouseUp, atFlipped: CGPoint(x: 210, y: 115)))
+
+        let moved = try XCTUnwrap(store.item(id: stroke.id))
+        XCTAssertEqual(moved.bounds.x, origBounds.x + 50, accuracy: 0.5)
+        XCTAssertEqual(moved.bounds.y, origBounds.y - 25, accuracy: 0.5)
+
+        // 3. Delete the selected stroke via real Backspace NSEvent.
+        let deleteEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: panel.windowNumber, context: nil,
+            characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}",
+            isARepeat: false, keyCode: UInt16(kVK_Delete)
+        ))
+        canvas.keyDown(with: deleteEvent)
+        XCTAssertNil(store.item(id: stroke.id))
+        XCTAssertNil(store.selectedItemID)
+    }
+
+    @MainActor
+    func testGlobalShortcutsWindowCancelsOnResignKeyIgnoresOtherWindowsAndCleansUpOnDeinit() throws {
+        let suite = "RecorderWindowTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var suspendedStates: [Bool] = []
+        var changedCount = 0
+        weak var weakController: GlobalShortcutsWindow?
+        try autoreleasepool {
+            var controller: GlobalShortcutsWindow? = GlobalShortcutsWindow(
+                defaults: defaults,
+                onChanged: { changedCount += 1 },
+                onRecordingChanged: { suspendedStates.append($0) },
+                currentFailures: { [:] }
+            )
+            weakController = controller
+            let panel = try XCTUnwrap(controller?.window)
+            XCTAssertFalse(panel.hidesOnDeactivate)
+
+            // Start recording -> suspends global hotkeys.
+            controller?.startRecording(for: .quickInvoke)
+            XCTAssertEqual(controller?.recordingAction, .quickInvoke)
+            XCTAssertEqual(suspendedStates, [true])
+
+            // Event addressed to a different window must NOT be swallowed or saved, and must cancel recording.
+            let otherWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+                                       styleMask: [.titled], backing: .buffered, defer: false)
+            let otherEvent = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+                windowNumber: otherWindow.windowNumber, context: nil,
+                characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: UInt16(kVK_ANSI_V)
+            ))
+            XCTAssertNotNil(controller?.handleRecordedKeyEvent(otherEvent))
+            XCTAssertNil(controller?.recordingAction)
+            XCTAssertEqual(suspendedStates, [true, false])
+            XCTAssertEqual(GlobalHotkeyManager.combo(for: .quickInvoke, in: defaults), .quickInvoke)
+
+            // Reserved system chord (⌘Q) addressed to the panel must be rejected without saving.
+            controller?.startRecording(for: .quickInvoke)
+            let reservedEvent = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil,
+                characters: "q", charactersIgnoringModifiers: "q", isARepeat: false, keyCode: UInt16(kVK_ANSI_Q)
+            ))
+            XCTAssertNil(controller?.handleRecordedKeyEvent(reservedEvent))
+            XCTAssertEqual(controller?.recordingAction, .quickInvoke)
+            XCTAssertEqual(GlobalHotkeyManager.combo(for: .quickInvoke, in: defaults), .quickInvoke)
+
+            // Losing key status immediately cancels recording and restores global hotkeys.
+            controller?.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: panel))
+            XCTAssertNil(controller?.recordingAction)
+            XCTAssertEqual(suspendedStates, [true, false, true, false])
+            XCTAssertEqual(changedCount, 0)
+
+            // Valid custom shortcut (⌃⌥V) addressed to the panel is saved, ends recording, and notifies.
+            controller?.startRecording(for: .quickInvoke)
+            let validEvent = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.control, .option], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil,
+                characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: UInt16(kVK_ANSI_V)
+            ))
+            XCTAssertNil(controller?.handleRecordedKeyEvent(validEvent))
+            XCTAssertNil(controller?.recordingAction)
+            XCTAssertEqual(changedCount, 1)
+            XCTAssertEqual(GlobalHotkeyManager.combo(for: .quickInvoke, in: defaults),
+                           HotkeyCombo(keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(controlKey | optionKey)))
+
+            // Deinitializing while recording cleans up monitor and restores global hotkeys.
+            controller?.startRecording(for: .pushToTalk)
+            controller = nil
+        }
+        XCTAssertNil(weakController, "GlobalShortcutsWindow must not leak on deinit")
+        XCTAssertEqual(suspendedStates, [true, false, true, false, true, false, true, false])
     }
     #endif
 }
