@@ -764,7 +764,9 @@ public final class InkStore {
     }
 
     /// Samples the midpoint cubic strokes used by both the canvas and the eraser.
-    /// The derivative bound keeps curved segments at most six points apart.
+    /// Keeps curved segments within six points for ordinary strokes while capping
+    /// per-segment samples at 128 (even, so t = 0.5 is always sampled) to bound
+    /// worst-case memory and CPU on extreme wire coordinates.
     public static func flattenedCurvePoints(_ points: [InkPoint]) -> [InkPoint] {
         guard points.count >= 3, points.allSatisfy(\.isValid) else { return points }
         var result = [points[0]]
@@ -774,8 +776,8 @@ public final class InkStore {
                                y: (control.y + points[i + 1].y) / 2)
             let reach = max(hypot(control.x - start.x, control.y - start.y),
                             hypot(end.x - control.x, end.y - control.y))
-            // Always include t = 0.5, even for a sparse sharp bend.
-            let steps = max(2, Int(ceil(3 * reach / 6 / 2)) * 2)
+            // Always include t = 0.5, even for a sparse sharp bend; cap at 128 steps per segment.
+            let steps = min(128, max(2, Int(ceil(3 * reach / 6 / 2)) * 2))
             for step in 1...steps {
                 let t = Double(step) / Double(steps), u = 1 - t
                 result.append(InkPoint(x: u * u * u * start.x + 3 * u * t * control.x + t * t * t * end.x,

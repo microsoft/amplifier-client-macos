@@ -138,6 +138,16 @@ final class InkOverlayKitTests: XCTestCase {
         }
     }
 
+    func testFlattenedCurvePointsCapsSamplesForExtremeWireCoordinates() {
+        let extreme = (0..<1_024).map { idx in
+            idx.isMultiple(of: 2) ? InkPoint(x: -32_768, y: -32_768) : InkPoint(x: 32_768, y: 32_768)
+        }
+        let flattened = InkStore.flattenedCurvePoints(extreme)
+        XCTAssertLessThanOrEqual(flattened.count, 1 + 128 * (extreme.count - 2) + 1)
+        XCTAssertEqual(flattened.first, extreme.first)
+        XCTAssertEqual(flattened.last, extreme.last)
+    }
+
     func testEraseDropsSubPointFragmentsButRetainsStandaloneDabsAndOriginalIdentity() throws {
         for marker in [false, true] {
             let store = InkStore()
