@@ -1,3 +1,17 @@
+# Amplifier for Mac 0.1.36
+
+Adds rich native screen-ink editing and multi-display polish: a translucent
+flat-cap **Marker** highlighter kind matching Amplifier 0.145.10, an upgraded
+Edit Ink toolbar with **Select / Pen / Marker / Eraser** tools and five color
+swatches, active-display cursor targeting with secondary-display Copy (`⌘C`)
+without needing a single-item selection first, higher-contrast callout platters,
+and a stroke-splitting eraser that cleanly removes swept curve segments while
+preserving neighboring items and control-lease click-through safety.
+
+Includes the updated Amplifier 0.145.10 bootstrap with spoken voice pause,
+inline side-task, resume, and cancel/discard continuity. Your existing chats,
+settings and saved connections stay in place.
+
 # Amplifier for Mac 0.1.35
 
 Restores your last-open workspace windows when you reopen Amplifier (including
