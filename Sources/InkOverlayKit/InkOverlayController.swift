@@ -77,6 +77,7 @@ public final class InkOverlayController {
     public private(set) var canvasViews: [UInt32: InkCanvasView] = [:]
     public private(set) var toolbarPanel: NSPanel?
     public private(set) var statusPillPanel: NSPanel?
+    public private(set) var activeDisplayID: UInt32?
 
     public var onModeChanged: ((InkControlMode) -> Void)?
     public var onStoreChanged: (() -> Void)?
@@ -103,6 +104,8 @@ public final class InkOverlayController {
 
     private var selectButton: NSButton?
     private var drawButton: NSButton?
+    private var markerButton: NSButton?
+    private var swatchButtons: [NSButton] = []
     private var copyButton: NSButton?
     private var eraseButton: NSButton?
     private var clearButton: NSButton?
@@ -167,6 +170,11 @@ public final class InkOverlayController {
             }
         }
 
+        syncScreens(displays: desired)
+    }
+
+    /// Shared by real screen discovery and offscreen multi-display checks.
+    func syncScreens(displays desired: [(displayID: UInt32, frame: NSRect, isPrimary: Bool)]) {
         let activeIDs = Set(desired.map(\.displayID))
         for existingID in Array(overlayPanels.keys) where !activeIDs.contains(existingID) {
             overlayPanels.removeValue(forKey: existingID)?.orderOut(nil)
@@ -175,7 +183,7 @@ public final class InkOverlayController {
 
         for entry in desired {
             let globalFrame = InkCanvasView.globalFrame(
-                screenFrame: entry.frame, primaryHeight: screens.first?.frame.height ?? entry.frame.height)
+                screenFrame: entry.frame, primaryHeight: desired.first(where: \.isPrimary)?.frame.height ?? entry.frame.height)
             if let panel = overlayPanels[entry.displayID], let canvas = canvasViews[entry.displayID] {
                 panel.setFrame(entry.frame, display: false)
                 canvas.frame = NSRect(origin: .zero, size: entry.frame.size)
@@ -195,6 +203,10 @@ public final class InkOverlayController {
                 canvas.onRequestExitEditMode = { [weak self] in
                     _ = self?.setMode(.clickThrough)
                 }
+                canvas.onActivateDisplay = { [weak self] id in self?.activateDisplay(id) }
+                canvas.onRequestCopy = { [weak self] itemID, displayID in
+                    self?.copyInk(itemID: itemID, displayID: displayID) ?? false
+                }
                 panel.onEscape = { [weak self] in
                     _ = self?.setMode(.clickThrough)
                 }
@@ -204,8 +216,9 @@ public final class InkOverlayController {
             }
         }
         // Keep a user-dragged toolbar unless the display change made it unreachable.
-        if let toolbarPanel, !screens.contains(where: { $0.visibleFrame.contains(toolbarPanel.frame) }) {
-            positionToolbarPanel()
+        if let activeDisplayID, !activeIDs.contains(activeDisplayID) { self.activeDisplayID = nil }
+        if let toolbarPanel, !desired.contains(where: { $0.frame.contains(toolbarPanel.frame) }) {
+            positionToolbarPanel(forDisplayID: activeDisplayID)
         }
         positionStatusPillPanel()
     }
@@ -247,13 +260,22 @@ public final class InkOverlayController {
     }
 
     @discardableResult
-    public func copyInk(itemID: String? = nil, pasteboard: NSPasteboard = .general) -> Bool {
+    public func copyInk(itemID: String? = nil, displayID: UInt32? = nil,
+                        pasteboard: NSPasteboard = .general) -> Bool {
         let targetID = itemID ?? store.selectedItemID
-        let selectedCanvas = targetID.flatMap { id in
-            canvasViews.values.first { $0.visibleItems.contains(where: { $0.id == id }) }
+        let ordered = canvasViews.keys.sorted().compactMap { canvasViews[$0] }
+        if let targetID {
+            let canvas = activeDisplayID.flatMap { canvasViews[$0] }.flatMap {
+                $0.visibleItems.contains(where: { $0.id == targetID }) ? $0 : nil
+            } ?? ordered.first { $0.visibleItems.contains(where: { $0.id == targetID }) }
+            return canvas?.copyToPasteboard(itemID: targetID, pasteboard: pasteboard) ?? false
         }
-        guard let canvas = selectedCanvas ?? primaryCanvas() else { return false }
-        return canvas.copyToPasteboard(itemID: targetID, pasteboard: pasteboard)
+        let explicit = displayID.flatMap { canvasViews[$0] }
+        let active = activeDisplayID.flatMap { canvasViews[$0] }.flatMap { $0.visibleItems.isEmpty ? nil : $0 }
+        let cursor = displayUnderCursor().flatMap { canvasViews[$0] }.flatMap { $0.visibleItems.isEmpty ? nil : $0 }
+        guard let canvas = explicit ?? active ?? cursor ?? ordered.first(where: { !$0.visibleItems.isEmpty })
+                ?? primaryCanvas() else { return false }
+        return canvas.copyToPasteboard(pasteboard: pasteboard)
     }
 
     public func shutdown() {
@@ -266,6 +288,7 @@ public final class InkOverlayController {
         }
         overlayPanels.removeAll()
         canvasViews.removeAll()
+        activeDisplayID = nil
         toolbarPanel?.orderOut(nil)
         toolbarPanel?.close()
         toolbarPanel = nil
@@ -294,6 +317,7 @@ public final class InkOverlayController {
                 overlayPanel.acceptsKeyInEditMode = isEditing
             }
             canvasViews[displayID]?.needsDisplay = true
+            if !isEditing { canvasViews[displayID]?.cancelInteraction() }
 
             if presentsPanels && (isEditing || hasItems) {
                 if !panel.isVisible {
@@ -307,14 +331,12 @@ public final class InkOverlayController {
         if isEditing {
             ensureToolbarPanel()
             updateToolbarState()
-            if enteringEdit { positionToolbarPanel() }
-            if presentsPanels { toolbarPanel?.orderFrontRegardless() }
-            if enteringEdit, presentsPanels, let primary = primaryPanel() {
-                primary.makeKey()
-                if let canvas = primary.contentView {
-                    primary.makeFirstResponder(canvas)
-                }
+            if enteringEdit {
+                activeDisplayID = displayUnderCursor() ?? primaryCanvas()?.displayID
+                positionToolbarPanel(forDisplayID: activeDisplayID)
             }
+            if presentsPanels { toolbarPanel?.orderFrontRegardless() }
+            if enteringEdit { focusActiveCanvasIfEditing() }
         } else {
             toolbarPanel?.orderOut(nil)
             if lastMode == .editInk {
@@ -385,12 +407,13 @@ public final class InkOverlayController {
         panel.hidesOnDeactivate = false
         panel.sharingType = .none
         panel.ignoresMouseEvents = true
+        panel.acceptsMouseMovedEvents = true
         return panel
     }
 
     private func ensureToolbarPanel() {
         guard toolbarPanel == nil else { return }
-        let frame = NSRect(x: 0, y: 0, width: 226, height: 40)
+        let frame = NSRect(x: 0, y: 0, width: 480, height: 40)
         let panel = InkOverlayPanel(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -474,11 +497,13 @@ public final class InkOverlayController {
         let select = makeIconButton("cursorarrow", tooltip: "Select & move ink",
                                     accessibility: "Select", action: #selector(chooseSelectTool))
         let draw = makeIconButton("pencil.tip", tooltip: "Draw freehand ink",
-                                  accessibility: "Draw", action: #selector(chooseFreehandTool))
+                                  accessibility: "Pen", action: #selector(chooseFreehandTool))
+        let marker = makeIconButton("highlighter", tooltip: "Highlight with translucent ink",
+                                    accessibility: "Marker", action: #selector(chooseMarkerTool))
         let copy = makeIconButton("doc.on.doc", tooltip: "Copy ink (⌘C)",
                                   accessibility: "Copy Ink", action: #selector(toolbarCopy))
-        let erase = makeIconButton("trash", tooltip: "Erase selected item (⌫)",
-                                   accessibility: "Erase Selected", action: #selector(toolbarEraseSelected))
+        let erase = makeIconButton("eraser", tooltip: "Erase strokes or items",
+                                   accessibility: "Eraser", action: #selector(chooseEraserTool))
         let clear = makeIconButton("xmark.bin", tooltip: "Clear all ink",
                                    accessibility: "Clear All Ink", action: #selector(toolbarClearAll))
         let done = makeIconButton("checkmark", tooltip: "Done editing ink (Esc)",
@@ -487,6 +512,7 @@ public final class InkOverlayController {
 
         selectButton = select
         drawButton = draw
+        markerButton = marker
         copyButton = copy
         eraseButton = erase
         clearButton = clear
@@ -494,14 +520,37 @@ public final class InkOverlayController {
 
         stack.addArrangedSubview(select)
         stack.addArrangedSubview(draw)
+        stack.addArrangedSubview(marker)
+        stack.addArrangedSubview(erase)
+        stack.addArrangedSubview(makeDivider())
+        let colorNames = ["Cyan", "Yellow", "Red", "Green", "White"]
+        for (index, hex) in InkStore.colorPalette.enumerated() {
+            let swatch = NSButton()
+            swatch.title = ""
+            swatch.isBordered = false
+            swatch.wantsLayer = true
+            swatch.layer?.cornerRadius = 12
+            swatch.layer?.backgroundColor = InkCanvasView.color(fromHex: hex).cgColor
+            swatch.tag = index
+            swatch.target = self
+            swatch.action = #selector(chooseColor(_:))
+            swatch.setAccessibilityLabel(colorNames[index])
+            swatch.toolTip = colorNames[index]
+            swatch.translatesAutoresizingMaskIntoConstraints = false
+            swatch.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            swatch.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            swatchButtons.append(swatch)
+            stack.addArrangedSubview(swatch)
+        }
         stack.addArrangedSubview(makeDivider())
         stack.addArrangedSubview(copy)
-        stack.addArrangedSubview(erase)
         stack.addArrangedSubview(clear)
         stack.addArrangedSubview(makeDivider())
         stack.addArrangedSubview(done)
 
         panel.contentView = effect
+        panel.setContentSize(NSSize(width: stack.fittingSize.width, height: 40))
+        effect.frame = NSRect(origin: .zero, size: panel.frame.size)
         toolbarPanel = panel
     }
 
@@ -549,15 +598,26 @@ public final class InkOverlayController {
         let hasItems = !store.items.isEmpty
         styleIconButton(selectButton, active: store.editTool == .select, enabled: hasItems)
         styleIconButton(drawButton, active: store.editTool == .freehand, enabled: true)
+        styleIconButton(markerButton, active: store.editTool == .marker, enabled: true)
         styleIconButton(copyButton, active: false, enabled: hasItems)
-        styleIconButton(eraseButton, active: false, enabled: store.selectedItemID != nil)
+        styleIconButton(eraseButton, active: store.editTool == .eraser, enabled: true)
+        for (index, swatch) in swatchButtons.enumerated() {
+            let active = store.activeColorHex.uppercased() == InkStore.colorPalette[index]
+            swatch.layer?.borderWidth = active ? 3 : 1
+            swatch.layer?.borderColor = (active ? NSColor.controlAccentColor : NSColor.black.withAlphaComponent(0.5)).cgColor
+            swatch.state = active ? .on : .off
+            swatch.setAccessibilityValue(active ? 1 : 0)
+        }
         styleIconButton(clearButton, active: false, enabled: hasItems)
         doneButton?.isEnabled = true
     }
 
-    private func positionToolbarPanel() {
+    public func positionToolbarPanel(forDisplayID displayID: UInt32? = nil) {
         guard let toolbarPanel else { return }
-        let visible = NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let id = displayID ?? activeDisplayID
+        let screen = NSScreen.screens.first { Self.displayID(for: $0) == id }
+        let visible = screen?.visibleFrame ?? id.flatMap { overlayPanels[$0]?.frame }
+            ?? NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         // Sit below the top-center Voice HUD pill (maxY - 48) so both can coexist without overlap.
         let origin = NSPoint(
             x: visible.midX - toolbarPanel.frame.width / 2.0,
@@ -577,17 +637,12 @@ public final class InkOverlayController {
     }
 
     private func primaryPanel() -> NSPanel? {
-        if let main = NSScreen.screens.first, let panel = overlayPanels[Self.displayID(for: main)] {
-            return panel
-        }
-        return overlayPanels.values.first
+        primaryCanvas().flatMap { overlayPanels[$0.displayID] }
     }
 
     private func primaryCanvas() -> InkCanvasView? {
-        if let main = NSScreen.screens.first, let canvas = canvasViews[Self.displayID(for: main)] {
-            return canvas
-        }
-        return canvasViews.values.first
+        canvasViews.values.first(where: \.isPrimaryDisplay)
+            ?? canvasViews.keys.sorted().first.flatMap { canvasViews[$0] }
     }
 
     private static func displayID(for screen: NSScreen) -> UInt32 {
@@ -596,9 +651,22 @@ public final class InkOverlayController {
 
     // MARK: - Toolbar Actions
 
-    private func focusPrimaryCanvasIfEditing() {
+    private func displayUnderCursor() -> UInt32? {
+        overlayPanels.keys.sorted().first { overlayPanels[$0]?.frame.contains(NSEvent.mouseLocation) == true }
+    }
+
+    private func activateDisplay(_ id: UInt32) {
+        guard store.mode == .editInk, canvasViews[id] != nil else { return }
+        if activeDisplayID != id {
+            activeDisplayID = id
+            positionToolbarPanel(forDisplayID: id)
+            focusActiveCanvasIfEditing()
+        }
+    }
+
+    private func focusActiveCanvasIfEditing() {
         guard presentsPanels, store.mode == .editInk, !store.controlLeaseActive,
-              let primary = primaryPanel() else { return }
+              let primary = activeDisplayID.flatMap({ overlayPanels[$0] }) ?? primaryPanel() else { return }
         primary.makeKey()
         if let canvas = primary.contentView {
             primary.makeFirstResponder(canvas)
@@ -609,13 +677,30 @@ public final class InkOverlayController {
         guard !store.items.isEmpty else { return }
         store.setEditTool(.select)
         updateToolbarState()
-        focusPrimaryCanvasIfEditing()
+        focusActiveCanvasIfEditing()
     }
 
     @objc private func chooseFreehandTool() {
         store.setEditTool(.freehand)
         updateToolbarState()
-        focusPrimaryCanvasIfEditing()
+        focusActiveCanvasIfEditing()
+    }
+
+    @objc private func chooseMarkerTool() {
+        store.setEditTool(.marker)
+        focusActiveCanvasIfEditing()
+    }
+
+    @objc private func chooseEraserTool() {
+        store.select(id: nil)
+        store.setEditTool(.eraser)
+        focusActiveCanvasIfEditing()
+    }
+
+    @objc private func chooseColor(_ sender: NSButton) {
+        guard InkStore.colorPalette.indices.contains(sender.tag) else { return }
+        store.setActiveColorHex(InkStore.colorPalette[sender.tag])
+        focusActiveCanvasIfEditing()
     }
 
     @objc private func toolbarCopy() {

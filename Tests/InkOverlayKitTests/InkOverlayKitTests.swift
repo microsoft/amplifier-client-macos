@@ -9,6 +9,182 @@ import Network
 
 @MainActor
 final class InkOverlayKitTests: XCTestCase {
+    // MARK: - Marker, color tools and geometric erasing
+
+    func testMarkerWireRoundTripOptionalOpacityAndValidation() throws {
+        let points = [InkPoint(x: 20, y: 30), InkPoint(x: 100, y: 40)]
+        for opacity: Double? in [nil, 0.42, 1] {
+            let kind = InkKind.marker(points: points, opacity: opacity)
+            let encoded = try InkCodec.makeEncoder().encode(kind)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            XCTAssertEqual(body["type"] as? String, "marker")
+            XCTAssertEqual(body["opacity"] as? Double, opacity)
+            XCTAssertEqual(body.keys.contains("opacity"), opacity != nil)
+            XCTAssertEqual(try InkCodec.makeDecoder().decode(InkKind.self, from: encoded), kind)
+        }
+        let legacy = Data(#"{"type":"marker","points":[{"x":20,"y":30},{"x":100,"y":40}]}"#.utf8)
+        XCTAssertEqual(try InkCodec.makeDecoder().decode(InkKind.self, from: legacy), .marker(points: points))
+        let store = InkStore()
+        for opacity in [0, -0.1, 1.1, Double.nan, .infinity] {
+            XCTAssertNil(store.addMarker(points: points, displayID: 2, opacity: opacity))
+        }
+        for point in [InkPoint(x: .nan, y: 1), InkPoint(x: 1, y: .infinity), InkPoint(x: 32_769, y: 0)] {
+            XCTAssertNil(store.addMarker(points: [point], displayID: 2))
+        }
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertNil(store.addMarker(points: [], displayID: 2))
+    }
+
+    func testMarkerBoundsTranslationRescaleAndSummary() throws {
+        let store = InkStore()
+        let item = try XCTUnwrap(store.addMarker(id: "highlight",
+            points: [InkPoint(x: 20, y: 30), InkPoint(x: 100, y: 40)], displayID: 2))
+        XCTAssertEqual(item.colorHex, "#FACC15")
+        XCTAssertEqual(item.strokeWidth, 18)
+        XCTAssertEqual(item.bounds, InkRect(x: 6.5, y: 16.5, width: 107, height: 37))
+        XCTAssertEqual(item.anchor, .display(displayID: 2))
+        XCTAssertTrue(store.move(id: item.id, dx: 5, dy: -10))
+        let moved = try XCTUnwrap(store.item(id: item.id))
+        XCTAssertEqual(moved.kind, .marker(points: [InkPoint(x: 25, y: 20), InkPoint(x: 105, y: 30)], opacity: 0.42))
+        XCTAssertTrue(store.resize(id: item.id, to: InkRect(x: 0, y: 0, width: 214, height: 74)))
+        let resized = try XCTUnwrap(store.item(id: item.id))
+        XCTAssertEqual(resized.kind, .marker(points: [InkPoint(x: 27, y: 27), InkPoint(x: 187, y: 47)], opacity: 0.42))
+        XCTAssertEqual(store.exportCopyPayload(id: item.id)?.summaryText, "Marker (highlight): 2 points")
+        var stale = resized
+        stale.anchorStatus = .stale
+        store.upsert(stale)
+        XCTAssertEqual(store.exportCopyPayload(id: item.id)?.summaryText, "Marker (highlight) [anchor moved]: 2 points")
+    }
+
+    func testToolColorsAreIndependentAndRetainPenCompatibility() {
+        let store = InkStore()
+        XCTAssertEqual(store.penColorHex, "#F59E0B")
+        XCTAssertEqual(store.markerColorHex, "#FACC15")
+        XCTAssertEqual(InkStore.colorPalette, ["#38BDF8", "#FACC15", "#EF4444", "#22C55E", "#FFFFFF"])
+        store.setMode(.editInk)
+        store.setActiveColorHex("#EF4444")
+        XCTAssertEqual(store.penColorHex, "#EF4444")
+        store.setEditTool(.marker)
+        XCTAssertEqual(store.editTool, .marker)
+        XCTAssertEqual(store.activeColorHex, "#FACC15")
+        store.setActiveColorHex("#22C55E")
+        XCTAssertEqual(store.markerColorHex, "#22C55E")
+        store.setEditTool(.eraser)
+        XCTAssertEqual(store.editTool, .eraser)
+        XCTAssertEqual(store.activeColorHex, "#EF4444")
+        store.setEditTool(.freehand)
+        XCTAssertEqual(store.activeColorHex, "#EF4444")
+    }
+
+    func testExactSegmentCircleSplitsHorizontalDiagonalAndCurvedPolylines() throws {
+        let horizontal = [InkPoint(x: 0, y: 0), InkPoint(x: 100, y: 0)]
+        let split = InkStore.splitStrokePoints(horizontal, erasingAt: InkPoint(x: 50, y: 0), radius: 10)
+        XCTAssertEqual(split, [[InkPoint(x: 0, y: 0), InkPoint(x: 40, y: 0)],
+                               [InkPoint(x: 60, y: 0), InkPoint(x: 100, y: 0)]])
+        let diagonal = InkStore.splitStrokePoints([InkPoint(x: 0, y: 0), InkPoint(x: 100, y: 100)],
+                                                  erasingAt: InkPoint(x: 50, y: 50), radius: 10)
+        XCTAssertEqual(diagonal.count, 2)
+        XCTAssertEqual(try XCTUnwrap(diagonal.first?.last).x, 50 - 10 / sqrt(2), accuracy: 1e-8)
+        XCTAssertEqual(try XCTUnwrap(diagonal.last?.first).y, 50 + 10 / sqrt(2), accuracy: 1e-8)
+        let curve = [InkPoint(x: 0, y: 0), InkPoint(x: 25, y: 20), InkPoint(x: 50, y: 25),
+                     InkPoint(x: 75, y: 20), InkPoint(x: 100, y: 0)]
+        let curved = InkStore.splitStrokePoints(curve, erasingAt: InkPoint(x: 50, y: 25), radius: 12)
+        XCTAssertEqual(curved.count, 2)
+        XCTAssertEqual(curved.first?.first, curve.first)
+        XCTAssertEqual(curved.last?.last, curve.last)
+        for point in curved.flatMap({ $0 }) { XCTAssertGreaterThanOrEqual(hypot(point.x - 50, point.y - 25), 12 - 1e-8) }
+    }
+
+    func testStrokeSplittingNoOpTangencyDabsRepeatedPointsAndFullErase() {
+        let p = InkPoint(x: 30, y: 30), q = InkPoint(x: 70, y: 30)
+        XCTAssertEqual(InkStore.splitStrokePoints([], erasingAt: p, radius: 10), [])
+        XCTAssertEqual(InkStore.splitStrokePoints([p], erasingAt: p, radius: 10), [])
+        XCTAssertEqual(InkStore.splitStrokePoints([p, p], erasingAt: p, radius: 10), [])
+        XCTAssertEqual(InkStore.splitStrokePoints([p, p, q], erasingAt: .init(x: 0, y: 0), radius: 10), [[p, p, q]])
+        XCTAssertEqual(InkStore.splitStrokePoints([p, q], erasingAt: .init(x: 50, y: 40), radius: 10), [[p, q]])
+        XCTAssertEqual(InkStore.splitStrokePoints([p, q], erasingAt: .init(x: 50, y: 30), radius: 100), [])
+        XCTAssertEqual(InkStore.splitStrokePoints([p, q], erasingAt: p, radius: .nan), [[p, q]])
+    }
+
+    func testEraseSplitsBothStrokeKindsPreservingIdentityMetadataAndOrder() throws {
+        let paths = [
+            [InkPoint(x: 10, y: 40), InkPoint(x: 110, y: 40)],
+            [InkPoint(x: 10, y: 10), InkPoint(x: 110, y: 110)],
+            [InkPoint(x: 10, y: 10), InkPoint(x: 35, y: 45), InkPoint(x: 60, y: 60),
+             InkPoint(x: 85, y: 45), InkPoint(x: 110, y: 10)]
+        ]
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        for marker in [false, true] {
+            for points in paths {
+                let store = InkStore()
+                let original = try XCTUnwrap(marker
+                    ? store.addMarker(id: "stroke", points: points, displayID: 2, opacity: 0.7, now: timestamp)
+                    : store.addFreehand(id: "stroke", points: points, displayID: 2, now: timestamp))
+                store.select(id: original.id)
+                let center = points.count == 2
+                    ? InkPoint(x: 60, y: (points[0].y + points[1].y) / 2) : points[2]
+                XCTAssertFalse(store.erase(at: center, displayID: 1))
+                XCTAssertTrue(store.erase(at: center, displayID: 2, now: timestamp.addingTimeInterval(10)))
+                XCTAssertEqual(store.items.count, 2)
+                XCTAssertEqual(store.items.first?.id, original.id)
+                XCTAssertNotEqual(store.items.last?.id, original.id)
+                XCTAssertEqual(store.selectedItemID, original.id)
+                for item in store.items {
+                    XCTAssertEqual(item.colorHex, original.colorHex)
+                    XCTAssertEqual(item.anchor, original.anchor)
+                    XCTAssertEqual(item.createdAt, timestamp)
+                    XCTAssertEqual(item.updatedAt, timestamp.addingTimeInterval(10))
+                    XCTAssertTrue(item.isValid)
+                    if marker, case .marker(_, let opacity) = item.kind { XCTAssertEqual(opacity, 0.7) }
+                }
+                XCTAssertTrue(store.erase(at: center, radius: 200, displayID: 2))
+                XCTAssertTrue(store.items.isEmpty)
+                XCTAssertNil(store.selectedItemID)
+            }
+        }
+    }
+
+    func testEraseShortensOnePieceKeepsIDAndUsesWideStrokeRadius() throws {
+        let store = InkStore()
+        store.addMarker(id: "wide", points: [.init(x: 20, y: 30), .init(x: 120, y: 30)],
+                        displayID: 2, strokeWidth: 60)
+        XCTAssertTrue(store.erase(at: .init(x: 20, y: 30), radius: 2, displayID: 2))
+        XCTAssertEqual(store.items.map(\.id), ["wide"])
+        guard case .marker(let points, _) = try XCTUnwrap(store.items.first).kind else { return XCTFail() }
+        XCTAssertEqual(points.first?.x, 53)
+    }
+
+    func testSelectivePlatterAndArrowEraseLeavesNeighborsUntouched() {
+        let store = InkStore()
+        let neighbor = InkItem(id: "neighbor", kind: .box(label: nil),
+                               bounds: .init(x: 300, y: 300, width: 40, height: 40))
+        store.upsert(neighbor)
+        store.upsert(InkItem(id: "card", kind: .callout(text: "Erase me"),
+                             bounds: .init(x: 20, y: 20, width: 100, height: 50)))
+        XCTAssertTrue(store.erase(at: .init(x: 15, y: 30), radius: 6))
+        XCTAssertEqual(store.items, [neighbor])
+        store.upsert(InkItem(id: "arrow", kind: .arrow(from: .init(x: 0, y: 0),
+            to: .init(x: 100, y: 100), label: nil), bounds: .init(x: 0, y: 0, width: 100, height: 100)))
+        XCTAssertFalse(store.erase(at: .init(x: 10, y: 90), radius: 5))
+        XCTAssertTrue(store.erase(at: .init(x: 50, y: 50), radius: 5))
+        XCTAssertEqual(store.items, [neighbor])
+    }
+
+    func testWindowAnchoredStrokeEraseProjectsLocalPointIntoGlobalCoordinates() throws {
+        for marker in [false, true] {
+            let store = InkStore()
+            let points = [InkPoint(x: -1100, y: -700), InkPoint(x: -900, y: -700)]
+            let anchor = InkAnchor.window(windowID: 1, pid: 1,
+                originBounds: .init(x: -1200, y: -800, width: 800, height: 600), spaceVisible: true)
+            store.upsert(InkItem(id: "window", kind: marker ? .marker(points: points) : .freehand(points: points),
+                bounds: .init(x: -1110, y: -710, width: 220, height: 20), anchor: anchor))
+            XCTAssertTrue(store.erase(at: .init(x: 200, y: 100), displayID: 2,
+                displayGlobalFrame: .init(x: -1200, y: -800, width: 1200, height: 800)))
+            XCTAssertEqual(store.items.count, 2)
+            XCTAssertTrue(store.items.allSatisfy { $0.anchor == anchor && $0.bounds.x < 0 })
+        }
+    }
+
     // MARK: - Persistence & Transient Status Invariants
 
     func testPersistentInkSurvivesTransientStatusExpiryAndEphemeralClear() {
@@ -965,6 +1141,175 @@ final class InkOverlayKitTests: XCTestCase {
         let configuration = LiveStateStreamClient.sessionConfiguration()
         configuration.protocolClasses = [HostInkProtocol.self]
         return HostInkFixture(url: url, session: URLSession(configuration: configuration))
+    }
+
+    func testMarkerRetinaPNGUsesUniformGroupOpacityIncludingSelfOverlapAndDabs() throws {
+        let store = InkStore()
+        let canvas = InkCanvasView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), displayID: 2, store: store)
+        let paths = [
+            [InkPoint(x: 50, y: 50), InkPoint(x: 200, y: 50), InkPoint(x: 50, y: 50)],
+            [InkPoint(x: 80, y: 80)]
+        ]
+        for points in paths {
+            let item = try XCTUnwrap(store.addMarker(id: "render", points: points, displayID: 2, opacity: nil))
+            let image = try XCTUnwrap(canvas.renderItemImage(id: item.id))
+            let bitmap = try XCTUnwrap(image.representations.first as? NSBitmapImageRep)
+            XCTAssertEqual(bitmap.pixelsWide, Int(image.size.width * 2))
+            XCTAssertEqual(bitmap.pixelsHigh, Int(image.size.height * 2))
+            var maxAlpha: CGFloat = 0
+            var painted = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    let alpha = bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0
+                    maxAlpha = max(maxAlpha, alpha)
+                    if alpha > 0.05 { painted += 1 }
+                }
+            }
+            XCTAssertGreaterThan(painted, 100)
+            XCTAssertEqual(maxAlpha, 0.42, accuracy: 0.015)
+        }
+    }
+
+    func testToolbarToolsColorSwatchesLayoutAndLegacyPenColorAlias() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        controller.setMode(.editInk)
+        let toolbar = try XCTUnwrap(controller.toolbarPanel)
+        let root = try XCTUnwrap(toolbar.contentView)
+        func buttons(_ view: NSView) -> [NSButton] {
+            (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons)
+        }
+        let all = buttons(root)
+        func button(_ label: String) throws -> NSButton {
+            try XCTUnwrap(all.first { $0.accessibilityLabel() == label })
+        }
+        let canvas = try XCTUnwrap(controller.canvasViews.values.first)
+        canvas.defaultFreehandColorHex = "#FFFFFF"
+        XCTAssertEqual(controller.store.penColorHex, "#FFFFFF")
+        controller.store.penColorHex = "#EF4444"
+        XCTAssertEqual(canvas.defaultFreehandColorHex, "#EF4444")
+        try button("Marker").performClick(nil)
+        XCTAssertEqual(controller.store.editTool, .marker)
+        try button("Green").performClick(nil)
+        XCTAssertEqual(controller.store.markerColorHex, "#22C55E")
+        XCTAssertEqual(try button("Green").state, .on)
+        try button("Pen").performClick(nil)
+        XCTAssertEqual(controller.store.editTool, .freehand)
+        XCTAssertEqual(controller.store.penColorHex, "#EF4444")
+        XCTAssertEqual(try button("Red").state, .on)
+        try button("Eraser").performClick(nil)
+        XCTAssertEqual(controller.store.editTool, .eraser)
+        XCTAssertEqual(try button("Eraser").state, .on)
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(all.count, 12)
+        for button in all {
+            let frame = root.convert(button.bounds, from: button)
+            XCTAssertGreaterThanOrEqual(frame.minX, 0)
+            XCTAssertLessThanOrEqual(frame.maxX, root.bounds.maxX + 0.5)
+            XCTAssertGreaterThanOrEqual(frame.minY, 0)
+            XCTAssertLessThanOrEqual(frame.maxY, root.bounds.maxY + 0.5)
+        }
+        XCTAssertEqual(toolbar.sharingType, .none)
+        XCTAssertTrue(toolbar.isMovableByWindowBackground)
+        XCTAssertTrue(controller.overlayWindowIDs.contains(toolbar.windowNumber))
+    }
+
+    func testControllerDualDisplayCopyFallbackActiveTargetAndSecondaryCommandC() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        controller.syncScreens(displays: [
+            (1, NSRect(x: 0, y: 0, width: 1000, height: 800), true),
+            (2, NSRect(x: -1000, y: 0, width: 1000, height: 800), false)
+        ])
+        let store = controller.store
+        let secondary = try XCTUnwrap(controller.canvasViews[2])
+        store.addMarker(id: "secondary", points: [.init(x: 20, y: 30), .init(x: 100, y: 30)], displayID: 2)
+        let pb = NSPasteboard(name: NSPasteboard.Name("DualDisplayInk-\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        XCTAssertNil(store.selectedItemID)
+        XCTAssertTrue(controller.copyInk(pasteboard: pb))
+        XCTAssertTrue(pb.string(forType: .string)?.contains("secondary") == true)
+        let previous = pb.string(forType: .string)
+        XCTAssertFalse(controller.copyInk(displayID: 1, pasteboard: pb))
+        XCTAssertEqual(pb.string(forType: .string), previous)
+        controller.setMode(.editInk)
+        let move = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved,
+            location: secondary.convert(CGPoint(x: 60, y: 30), to: nil), modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
+        secondary.mouseMoved(with: move)
+        XCTAssertEqual(controller.activeDisplayID, 2)
+        XCTAssertLessThan(try XCTUnwrap(controller.toolbarPanel).frame.midX, 0)
+        secondary.onRequestCopy = { id, display in controller.copyInk(itemID: id, displayID: display, pasteboard: pb) }
+        let commandC = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+            timestamp: 0, windowNumber: 0, context: nil, characters: "c", charactersIgnoringModifiers: "c",
+            isARepeat: false, keyCode: UInt16(kVK_ANSI_C)))
+        XCTAssertTrue(secondary.performKeyEquivalent(with: commandC))
+        secondary.keyDown(with: commandC)
+        let json = try XCTUnwrap(pb.string(forType: InkCanvasView.copyJSONPasteboardType))
+        XCTAssertEqual(try InkCodec.makeDecoder().decode([InkItem].self, from: Data(json.utf8)).map(\.id), ["secondary"])
+        XCTAssertNotNil(pb.data(forType: .png))
+        // A selection on another display wins over an explicit display argument.
+        store.upsert(InkItem(id: "primary", kind: .box(label: "Selected primary"),
+            bounds: .init(x: 20, y: 20, width: 100, height: 50), anchor: .display(displayID: 1)))
+        store.select(id: "primary")
+        XCTAssertTrue(controller.copyInk(displayID: 2, pasteboard: pb))
+        XCTAssertTrue(pb.string(forType: .string)?.contains("Selected primary") == true)
+        secondary.onRequestCopy = nil
+    }
+
+    func testCanvasMarkerDrawingAndFastEraserSweepNeverSkipThinStrokes() throws {
+        let store = InkStore()
+        let canvas = InkCanvasView(frame: CGRect(x: 0, y: 0, width: 500, height: 400), displayID: 2, store: store)
+        store.setMode(.editInk)
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: canvas.convert(CGPoint(x: x, y: y), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        store.setEditTool(.marker)
+        store.markerColorHex = "#EF4444"
+        canvas.mouseDown(with: try mouse(.leftMouseDown, 20, 80))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, 220, 80))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, 240, 80))
+        let item = try XCTUnwrap(store.items.first)
+        XCTAssertEqual(item.kind, .marker(points: [.init(x: 20, y: 80), .init(x: 220, y: 80), .init(x: 240, y: 80)], opacity: 0.42))
+        XCTAssertEqual(item.colorHex, "#EF4444")
+        XCTAssertEqual(item.strokeWidth, 18)
+        store.addFreehand(id: "thin", points: [.init(x: 100, y: 160), .init(x: 100, y: 300)], displayID: 2)
+        store.setEditTool(.eraser)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, 0, 200))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, 300, 200))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, 300, 200))
+        XCTAssertEqual(store.items.count, 3) // Marker untouched, thin stroke split into two.
+        XCTAssertEqual(store.item(id: item.id), item)
+        XCTAssertEqual(store.editTool, .eraser)
+        // Erasing the final item must not unexpectedly switch from Eraser to Pen.
+        store.clearAll()
+        store.addMarker(id: "dab", points: [.init(x: 50, y: 50)], displayID: 2)
+        store.setEditTool(.eraser)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, 50, 50))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, 50, 50))
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertEqual(store.editTool, .eraser)
+    }
+
+    func testControlLeaseCancelsUncommittedMarkerGestureAcrossReentry() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        controller.setMode(.editInk)
+        let canvas = try XCTUnwrap(controller.canvasViews.values.first)
+        XCTAssertTrue(try XCTUnwrap(controller.overlayPanels[canvas.displayID]).acceptsMouseMovedEvents)
+        controller.store.setEditTool(.marker)
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: canvas.convert(CGPoint(x: x, y: 80), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        canvas.mouseDown(with: try mouse(.leftMouseDown, 20))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, 200))
+        controller.setControlLeaseActive(true)
+        controller.setControlLeaseActive(false)
+        controller.setMode(.editInk)
+        canvas.mouseUp(with: try mouse(.leftMouseUp, 200))
+        XCTAssertTrue(controller.store.items.isEmpty)
     }
 
     @MainActor
@@ -2057,7 +2402,7 @@ final class InkOverlayKitTests: XCTestCase {
         }
 
         let selectBtn = try XCTUnwrap(findButton(label: "Select"))
-        let drawBtn = try XCTUnwrap(findButton(label: "Draw"))
+        let drawBtn = try XCTUnwrap(findButton(label: "Pen"))
         XCTAssertFalse(selectBtn.isEnabled)
         XCTAssertTrue(drawBtn.isEnabled)
         XCTAssertTrue(selectBtn.title.isEmpty, "Icon toolbar buttons should not show word labels")

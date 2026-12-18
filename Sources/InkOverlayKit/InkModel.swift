@@ -119,10 +119,11 @@ public enum InkKind: Codable, Equatable, Hashable, Sendable {
     case box(label: String?)
     case arrow(from: InkPoint, to: InkPoint, label: String?)
     case freehand(points: [InkPoint])
+    case marker(points: [InkPoint], opacity: Double? = nil)
     case diagram(title: String?, nodes: [InkDiagramNode], edges: [InkDiagramEdge])
 
     private enum CodingKeys: String, CodingKey {
-        case type, text, label, from, to, points, title, nodes, edges
+        case type, text, label, from, to, points, opacity, title, nodes, edges
     }
 
     public init(from decoder: Decoder) throws {
@@ -141,6 +142,9 @@ public enum InkKind: Codable, Equatable, Hashable, Sendable {
             )
         case "freehand":
             self = .freehand(points: try container.decode([InkPoint].self, forKey: .points))
+        case "marker":
+            self = .marker(points: try container.decode([InkPoint].self, forKey: .points),
+                           opacity: try container.decodeIfPresent(Double.self, forKey: .opacity))
         case "diagram":
             self = .diagram(
                 title: try container.decodeIfPresent(String.self, forKey: .title),
@@ -169,6 +173,10 @@ public enum InkKind: Codable, Equatable, Hashable, Sendable {
         case .freehand(let points):
             try container.encode("freehand", forKey: .type)
             try container.encode(points, forKey: .points)
+        case .marker(let points, let opacity):
+            try container.encode("marker", forKey: .type)
+            try container.encode(points, forKey: .points)
+            try container.encodeIfPresent(opacity, forKey: .opacity)
         case .diagram(let title, let nodes, let edges):
             try container.encode("diagram", forKey: .type)
             try container.encodeIfPresent(title, forKey: .title)
@@ -268,6 +276,8 @@ public struct InkItem: Identifiable, Codable, Equatable, Hashable, Sendable {
         switch kind {
         case .arrow(let from, let to, _): return from.isValid && to.isValid
         case .freehand(let points): return points.allSatisfy(\.isValid)
+        case .marker(let points, let opacity):
+            return points.allSatisfy(\.isValid) && (opacity.map { $0.isFinite && $0 > 0 && $0 <= 1 } ?? true)
         case .diagram(_, let nodes, _): return nodes.allSatisfy { $0.frame.isValid }
         case .box, .callout: return true
         }
@@ -323,6 +333,8 @@ public struct InkItem: Identifiable, Codable, Equatable, Hashable, Sendable {
             kind = .arrow(from: from.offsetBy(dx: dx, dy: dy), to: to.offsetBy(dx: dx, dy: dy), label: label)
         case .freehand(let points):
             kind = .freehand(points: points.map { $0.offsetBy(dx: dx, dy: dy) })
+        case .marker(let points, let opacity):
+            kind = .marker(points: points.map { $0.offsetBy(dx: dx, dy: dy) }, opacity: opacity)
         case .callout, .box, .diagram:
             break
         }
@@ -351,6 +363,8 @@ public struct InkItem: Identifiable, Codable, Equatable, Hashable, Sendable {
             kind = .arrow(from: mapPoint(from), to: mapPoint(to), label: label)
         case .freehand(let points):
             kind = .freehand(points: points.map(mapPoint))
+        case .marker(let points, let opacity):
+            kind = .marker(points: points.map(mapPoint), opacity: opacity)
         case .diagram(let title, let nodes, let edges):
             let scaledNodes = nodes.map { node in
                 InkDiagramNode(
@@ -401,6 +415,8 @@ public enum InkControlMode: String, Codable, Equatable, Hashable, Sendable {
 public enum InkEditTool: String, Codable, Equatable, Hashable, Sendable {
     case select
     case freehand
+    case marker
+    case eraser
 }
 
 public struct InkCopyPayload: Codable, Equatable, Sendable {
@@ -524,6 +540,18 @@ public final class InkStore {
     public private(set) var selectedItemID: String?
     public private(set) var controlLeaseActive: Bool = false
     public var onChange: (() -> Void)?
+    public static let colorPalette = ["#38BDF8", "#FACC15", "#EF4444", "#22C55E", "#FFFFFF"]
+    public var penColorHex = "#F59E0B" {
+        didSet { if oldValue != penColorHex { onChange?() } }
+    }
+    public var markerColorHex = "#FACC15" {
+        didSet { if oldValue != markerColorHex { onChange?() } }
+    }
+    public var activeColorHex: String { editTool == .marker ? markerColorHex : penColorHex }
+
+    public func setActiveColorHex(_ color: String) {
+        if editTool == .marker { markerColorHex = color } else { penColorHex = color }
+    }
 
     public init() {}
 
@@ -705,6 +733,142 @@ public final class InkStore {
         return upsert(item) ? item : nil
     }
 
+    @discardableResult
+    public func addMarker(
+        id: String = UUID().uuidString, points: [InkPoint], displayID: UInt32,
+        colorHex: String = "#FACC15", strokeWidth: Double = 18.0,
+        opacity: Double? = 0.42, now: Date = Date()
+    ) -> InkItem? {
+        guard let bounds = Self.strokeBounds(points, pad: max(8, strokeWidth * 0.75)) else { return nil }
+        let item = InkItem(id: id, kind: .marker(points: points, opacity: opacity), bounds: bounds,
+                           colorHex: colorHex, strokeWidth: strokeWidth, anchor: .display(displayID: displayID),
+                           createdAt: now, updatedAt: now)
+        return upsert(item) ? item : nil
+    }
+
+    private static func strokeBounds(_ points: [InkPoint], pad: Double) -> InkRect? {
+        guard let first = points.first, points.allSatisfy(\.isValid) else { return nil }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in points.dropFirst() {
+            minX = min(minX, p.x); maxX = max(maxX, p.x)
+            minY = min(minY, p.y); maxY = max(maxY, p.y)
+        }
+        return InkRect(x: minX - pad, y: minY - pad,
+                       width: maxX - minX + 2 * pad, height: maxY - minY + 2 * pad)
+    }
+
+    /// Clips a polyline against a circle, retaining outside intervals in order.
+    /// Intersections are calculated even when both segment vertices are outside.
+    public static func splitStrokePoints(
+        _ points: [InkPoint], erasingAt center: InkPoint, radius: Double
+    ) -> [[InkPoint]] {
+        guard !points.isEmpty else { return [] }
+        guard center.isValid, radius.isFinite, radius > 0, points.allSatisfy(\.isValid) else { return [points] }
+        func outside(_ p: InkPoint) -> Bool { hypot(p.x - center.x, p.y - center.y) >= radius }
+        if points.count == 1 { return outside(points[0]) ? [points] : [] }
+        var pieces: [[InkPoint]] = [], current: [InkPoint] = []
+        var removed = points.contains { !outside($0) }
+        func flush() {
+            if !current.isEmpty { pieces.append(current); current = [] }
+        }
+        for (a, b) in zip(points, points.dropFirst()) {
+            let dx = b.x - a.x, dy = b.y - a.y
+            let aa = dx * dx + dy * dy
+            if aa < 1e-18 {
+                if !outside(a) { flush() }
+                continue
+            }
+            let ox = a.x - center.x, oy = a.y - center.y
+            let bb = 2 * (ox * dx + oy * dy)
+            let cc = ox * ox + oy * oy - radius * radius
+            let discriminant = bb * bb - 4 * aa * cc
+            var cuts = [0.0, 1.0]
+            if discriminant > 0 {
+                let root = sqrt(discriminant)
+                for t in [(-bb - root) / (2 * aa), (-bb + root) / (2 * aa)] where t > 0 && t < 1 {
+                    cuts.append(t)
+                }
+            }
+            cuts.sort()
+            func point(_ t: Double) -> InkPoint {
+                if t == 0 { return a }
+                if t == 1 { return b }
+                return InkPoint(x: a.x + t * dx, y: a.y + t * dy)
+            }
+            for (lo, hi) in zip(cuts, cuts.dropFirst()) {
+                if outside(point((lo + hi) / 2)) {
+                    let start = point(lo), end = point(hi)
+                    if current.last != start { current.append(start) }
+                    if current.last != end { current.append(end) }
+                } else { removed = true; flush() }
+            }
+        }
+        flush()
+        return removed ? pieces : [points]
+    }
+
+    /// `point` is display-local when a frame is supplied; window ink is stored globally.
+    /// The canvas supplies `isPrimaryDisplay` to resolve legacy display-0 anchors.
+    @discardableResult
+    public func erase(
+        at point: InkPoint, radius: Double = 14, displayID: UInt32? = nil,
+        displayGlobalFrame: InkRect? = nil, isPrimaryDisplay: Bool = false, now: Date = Date()
+    ) -> Bool {
+        guard point.isValid, radius.isFinite, radius > 0 else { return false }
+        var changed = false
+        for idx in items.indices.reversed() {
+            let item = items[idx]
+            var center = point
+            switch item.anchor {
+            case .display(let id):
+                if let displayID, id != displayID && !(id == 0 && isPrimaryDisplay) { continue }
+            case .window:
+                if let frame = displayGlobalFrame {
+                    center = point.offsetBy(dx: frame.x, dy: frame.y)
+                    guard frame.maxX >= item.bounds.minX, frame.minX <= item.bounds.maxX,
+                          frame.maxY >= item.bounds.minY, frame.minY <= item.bounds.maxY else { continue }
+                }
+            }
+            switch item.kind {
+            case .freehand(let points), .marker(let points, _):
+                let pieces = Self.splitStrokePoints(points, erasingAt: center,
+                                                     radius: max(radius, item.strokeWidth * 0.55))
+                guard pieces != [points] else { continue }
+                let replacements = pieces.enumerated().compactMap { index, points -> InkItem? in
+                    var piece = item
+                    if index > 0 { piece.id = UUID().uuidString }
+                    if case .marker(_, let opacity) = item.kind {
+                        piece.kind = .marker(points: points, opacity: opacity)
+                    } else { piece.kind = .freehand(points: points) }
+                    let factor: Double
+                    if case .marker = item.kind { factor = 0.75 } else { factor = 2 }
+                    let pad = max(8, item.strokeWidth * factor)
+                    guard let bounds = Self.strokeBounds(points, pad: pad) else { return nil }
+                    piece.bounds = bounds
+                    piece.updatedAt = now
+                    return piece
+                }
+                items.replaceSubrange(idx...idx, with: replacements)
+                changed = true
+            case .arrow(let from, let to, _):
+                let pieces = Self.splitStrokePoints([from, to], erasingAt: center,
+                                                     radius: max(radius, item.strokeWidth * 0.55))
+                if pieces != [[from, to]] { items.remove(at: idx); changed = true }
+            case .callout, .box, .diagram:
+                let x = max(item.bounds.minX, min(center.x, item.bounds.maxX))
+                let y = max(item.bounds.minY, min(center.y, item.bounds.maxY))
+                if hypot(center.x - x, center.y - y) <= radius {
+                    items.remove(at: idx); changed = true
+                }
+            }
+        }
+        if changed {
+            if let id = selectedItemID, !items.contains(where: { $0.id == id }) { selectedItemID = nil }
+            onChange?()
+        }
+        return changed
+    }
+
     /// Reconciles window-anchored items against newly observed window geometry.
     /// - Same-size, visible, un-scrolled translation: updates rendered bounds cleanly.
     /// - Closed, off-Space, resized, or scrolled: marks `anchorStatus = .stale` without deleting.
@@ -842,6 +1006,8 @@ public final class InkStore {
             return "Arrow (\(item.id))\(staleTag): \(coords)"
         case .freehand(let points):
             return "Freehand (\(item.id))\(staleTag): \(points.count) points"
+        case .marker(let points, _):
+            return "Marker (\(item.id))\(staleTag): \(points.count) points"
         case .diagram(let title, let nodes, let edges):
             let header = title.map { "Diagram (\(item.id))\(staleTag): \($0)" } ?? "Diagram (\(item.id))\(staleTag)"
             let nodeLabels = nodes.map(\.label).joined(separator: ", ")

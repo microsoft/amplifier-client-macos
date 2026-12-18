@@ -13,8 +13,13 @@ public final class InkCanvasView: NSView {
     /// CoreGraphics/Reach global top-left points (not AppKit's bottom-left screen frame).
     public var displayGlobalFrame: CGRect
     public let store: InkStore
-    public var defaultFreehandColorHex: String = "#F59E0B"
+    public var defaultFreehandColorHex: String {
+        get { store.penColorHex }
+        set { store.penColorHex = newValue }
+    }
     public var onRequestExitEditMode: (() -> Void)?
+    public var onActivateDisplay: ((UInt32) -> Void)?
+    public var onRequestCopy: ((String?, UInt32) -> Bool)?
 
     private enum ResizeHandle: CaseIterable {
         case topLeft, topRight, bottomLeft, bottomRight
@@ -24,7 +29,8 @@ public final class InkCanvasView: NSView {
         case none
         case moving(itemID: String, lastPoint: CGPoint)
         case resizing(itemID: String, handle: ResizeHandle)
-        case drawingFreehand(points: [InkPoint])
+        case drawing(points: [InkPoint], marker: Bool)
+        case erasing(lastPoint: CGPoint)
     }
 
     private var interaction: Interaction = .none
@@ -56,6 +62,11 @@ public final class InkCanvasView: NSView {
 
     public var visibleItems: [InkItem] {
         store.items.filter { itemBelongsToDisplay($0) }
+    }
+
+    func cancelInteraction() {
+        interaction = .none
+        hoveredItemID = nil
     }
 
     private func itemBelongsToDisplay(_ item: InkItem) -> Bool {
@@ -114,9 +125,22 @@ public final class InkCanvasView: NSView {
         }
         drawItems(visibleItems, in: context, includeEditChrome: store.mode == .editInk)
 
-        if case let .drawingFreehand(points) = interaction, !points.isEmpty {
-            let color = Self.color(fromHex: defaultFreehandColorHex)
-            drawFreehandPath(points: points, color: color, strokeWidth: 3.0)
+        if store.mode == .editInk, case let .drawing(points, marker) = interaction, !points.isEmpty {
+            if marker {
+                drawMarkerPath(points: points, color: Self.color(fromHex: store.markerColorHex),
+                               strokeWidth: 18, opacity: 0.42, in: context)
+            } else {
+                drawFreehandPath(points: points, color: Self.color(fromHex: store.penColorHex), strokeWidth: 3)
+            }
+        }
+        if store.mode == .editInk, case let .erasing(point) = interaction {
+            let ring = NSBezierPath(ovalIn: CGRect(x: point.x - 14, y: point.y - 14, width: 28, height: 28))
+            NSColor.white.withAlphaComponent(0.12).setFill()
+            ring.fill()
+            NSColor.labelColor.withAlphaComponent(0.6).setStroke()
+            ring.lineWidth = 1
+            ring.setLineDash([3, 3], count: 2, phase: 0)
+            ring.stroke()
         }
     }
 
@@ -153,6 +177,9 @@ public final class InkCanvasView: NSView {
             drawArrow(from: from.cgPoint, to: to.cgPoint, label: label, accent: accent, strokeWidth: stroke)
         case .freehand(let points):
             drawFreehandPath(points: points, color: accent, strokeWidth: stroke)
+        case .marker(let points, let opacity):
+            drawMarkerPath(points: points, color: accent, strokeWidth: stroke,
+                           opacity: (opacity ?? 0.42) * (item.isStale ? 0.4 : 1), in: context)
         case .diagram(let title, let nodes, let edges):
             drawDiagram(title: title, nodes: nodes, edges: edges, in: rect, accent: accent, strokeWidth: stroke)
         }
@@ -161,6 +188,16 @@ public final class InkCanvasView: NSView {
     private func drawCallout(text: String, in rect: CGRect, accent: NSColor, strokeWidth: CGFloat) {
         let radius: CGFloat = 10
         let card = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.5)
+        shadow.shadowBlurRadius = 4
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.set()
+        NSColor.white.withAlphaComponent(0.65).setStroke()
+        card.lineWidth = strokeWidth + 2
+        card.stroke()
+        NSGraphicsContext.restoreGraphicsState()
         NSColor(calibratedWhite: 0.08, alpha: 0.88).setFill()
         card.fill()
 
@@ -238,10 +275,39 @@ public final class InkCanvasView: NSView {
             return
         }
 
-        let path = NSBezierPath()
+        let path = smoothedPath(points: points)
         path.lineWidth = strokeWidth
         path.lineCapStyle = .round
+        color.setStroke()
+        path.stroke()
+    }
+
+    private func drawMarkerPath(points: [InkPoint], color: NSColor, strokeWidth: CGFloat,
+                                opacity: Double, in context: CGContext) {
+        guard let first = points.first else { return }
+        context.saveGState()
+        context.setAlpha(CGFloat(min(1, max(0.05, opacity.isFinite ? opacity : 0.42))))
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+        color.withAlphaComponent(1).set()
+        if points.count == 1 {
+            let dab = NSBezierPath(roundedRect: CGRect(x: first.x - strokeWidth / 2,
+                y: first.y - strokeWidth / 2, width: strokeWidth, height: strokeWidth),
+                xRadius: 2, yRadius: 2)
+            dab.fill()
+        } else {
+            let path = smoothedPath(points: points)
+            path.lineWidth = strokeWidth
+            path.lineCapStyle = .butt
+            path.stroke()
+        }
+        context.endTransparencyLayer()
+        context.restoreGState()
+    }
+
+    private func smoothedPath(points: [InkPoint]) -> NSBezierPath {
+        let path = NSBezierPath()
         path.lineJoinStyle = .round
+        guard let first = points.first else { return path }
         path.move(to: first.cgPoint)
 
         if points.count == 2 {
@@ -257,8 +323,7 @@ public final class InkCanvasView: NSView {
                 path.line(to: last.cgPoint)
             }
         }
-        color.setStroke()
-        path.stroke()
+        return path
     }
 
     private func drawDiagram(
@@ -425,13 +490,13 @@ public final class InkCanvasView: NSView {
         case .moving:
             NSCursor.closedHand.set()
             return
-        case .resizing, .drawingFreehand:
+        case .resizing, .drawing, .erasing:
             NSCursor.crosshair.set()
             return
         case .none:
             break
         }
-        if store.editTool == .freehand {
+        if store.editTool != .select {
             NSCursor.crosshair.set()
             return
         }
@@ -448,6 +513,7 @@ public final class InkCanvasView: NSView {
 
     override public func mouseMoved(with event: NSEvent) {
         guard store.mode == .editInk else { return }
+        onActivateDisplay?(displayID)
         let point = convert(event.locationInWindow, from: nil)
         let hitID = hitTestItem(at: point)?.id
         if hitID != hoveredItemID {
@@ -455,6 +521,12 @@ public final class InkCanvasView: NSView {
             needsDisplay = true
         }
         updateCursor(for: point)
+    }
+
+    override public func mouseEntered(with event: NSEvent) {
+        guard store.mode == .editInk else { return }
+        onActivateDisplay?(displayID)
+        updateCursor(for: convert(event.locationInWindow, from: nil))
     }
 
     override public func mouseExited(with event: NSEvent) {
@@ -466,12 +538,20 @@ public final class InkCanvasView: NSView {
 
     override public func mouseDown(with event: NSEvent) {
         guard store.mode == .editInk else { return }
+        onActivateDisplay?(displayID)
         window?.makeKey()
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
 
-        if store.editTool == .freehand {
-            interaction = .drawingFreehand(points: [InkPoint(point)])
+        if store.editTool == .eraser {
+            store.select(id: nil)
+            erase(from: point, to: point)
+            interaction = .erasing(lastPoint: point)
+            needsDisplay = true
+            return
+        }
+        if store.editTool == .freehand || store.editTool == .marker {
+            interaction = .drawing(points: [InkPoint(point)], marker: store.editTool == .marker)
             updateCursor(for: point)
             needsDisplay = true
             return
@@ -514,13 +594,17 @@ public final class InkCanvasView: NSView {
             let resized = resizedRect(from: item.bounds, handle: handle, dragPoint: itemPoint(fromLocal: point, item: item))
             store.resize(id: itemID, to: resized)
             needsDisplay = true
-        case .drawingFreehand(var points):
+        case .erasing(let lastPoint):
+            erase(from: lastPoint, to: point)
+            interaction = .erasing(lastPoint: point)
+            needsDisplay = true
+        case .drawing(var points, let marker):
             let next = InkPoint(point)
             if let last = points.last {
                 let dist = hypot(next.x - last.x, next.y - last.y)
                 if dist >= 1.5 {
                     points.append(next)
-                    interaction = .drawingFreehand(points: points)
+                    interaction = .drawing(points: points, marker: marker)
                     needsDisplay = true
                 }
             }
@@ -532,13 +616,32 @@ public final class InkCanvasView: NSView {
             interaction = .none
             return
         }
-        if case let .drawingFreehand(points) = interaction, !points.isEmpty {
-            let added = store.addFreehand(points: points, displayID: displayID, colorHex: defaultFreehandColorHex)
+        let point = convert(event.locationInWindow, from: nil)
+        if case let .erasing(lastPoint) = interaction { erase(from: lastPoint, to: point) }
+        if case let .drawing(points, marker) = interaction, !points.isEmpty {
+            var finalPoints = points
+            if let last = points.last, hypot(point.x - last.x, point.y - last.y) >= 1.5 {
+                finalPoints.append(InkPoint(point))
+            }
+            let added = marker
+                ? store.addMarker(points: finalPoints, displayID: displayID, colorHex: store.markerColorHex)
+                : store.addFreehand(points: finalPoints, displayID: displayID, colorHex: store.penColorHex)
             store.select(id: added?.id)
         }
         interaction = .none
         updateCursor(for: convert(event.locationInWindow, from: nil))
         needsDisplay = true
+    }
+
+    private func erase(from start: CGPoint, to end: CGPoint) {
+        let count = max(1, Int(ceil(hypot(end.x - start.x, end.y - start.y) / 7)))
+        for step in 0...count {
+            let t = Double(step) / Double(count)
+            store.erase(at: InkPoint(x: start.x + (end.x - start.x) * t,
+                                     y: start.y + (end.y - start.y) * t),
+                        displayID: displayID, displayGlobalFrame: InkRect(displayGlobalFrame),
+                        isPrimaryDisplay: isPrimaryDisplay)
+        }
     }
 
     override public func keyDown(with event: NSEvent) {
@@ -559,7 +662,7 @@ public final class InkCanvasView: NSView {
             return
         }
         if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" {
-            _ = copyToPasteboard(itemID: store.selectedItemID)
+            _ = copyCurrentInk()
             return
         }
         super.keyDown(with: event)
@@ -568,9 +671,15 @@ public final class InkCanvasView: NSView {
     override public func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard store.mode == .editInk else { return false }
         if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" {
-            return copyToPasteboard(itemID: store.selectedItemID)
+            return copyCurrentInk()
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    private func copyCurrentInk() -> Bool {
+        onActivateDisplay?(displayID)
+        return onRequestCopy?(store.selectedItemID, displayID)
+            ?? copyToPasteboard(itemID: store.selectedItemID)
     }
 
     private func resizedRect(from rect: InkRect, handle: ResizeHandle, dragPoint: InkPoint) -> InkRect {
