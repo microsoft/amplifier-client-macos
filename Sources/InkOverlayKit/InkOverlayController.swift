@@ -292,9 +292,18 @@ public final class InkOverlayController {
         toolbarPanel?.orderOut(nil)
         toolbarPanel?.close()
         toolbarPanel = nil
+        selectButton = nil
+        drawButton = nil
+        markerButton = nil
+        swatchButtons.removeAll()
+        copyButton = nil
+        eraseButton = nil
+        clearButton = nil
+        doneButton = nil
         statusPillPanel?.orderOut(nil)
         statusPillPanel?.close()
         statusPillPanel = nil
+        statusPillView = nil
     }
 
     // MARK: - Presentation Sync
@@ -705,12 +714,6 @@ public final class InkOverlayController {
 
     @objc private func toolbarCopy() {
         _ = copyInk(itemID: store.selectedItemID)
-    }
-
-    @objc private func toolbarEraseSelected() {
-        if let id = store.selectedItemID {
-            store.remove(id: id)
-        }
     }
 
     @objc private func toolbarClearAll() {

@@ -266,6 +266,9 @@ public struct InkItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var createdAt: Date
     public var updatedAt: Date
     public var ephemeral: Bool
+    /// Split fragments already contain rendered geometry; do not smooth them again.
+    /// Absent on existing/native-host items, preserving their midpoint curves.
+    public var strokeIsPolyline: Bool?
 
     public var isStale: Bool { anchorStatus == .stale }
 
@@ -293,7 +296,8 @@ public struct InkItem: Identifiable, Codable, Equatable, Hashable, Sendable {
         anchorStatus: InkAnchorStatus = .active,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
-        ephemeral: Bool = false
+        ephemeral: Bool = false,
+        strokeIsPolyline: Bool? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -305,10 +309,11 @@ public struct InkItem: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.ephemeral = ephemeral
+        self.strokeIsPolyline = strokeIsPolyline
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, bounds, colorHex, strokeWidth, anchor, anchorStatus, createdAt, updatedAt, ephemeral
+        case id, kind, bounds, colorHex, strokeWidth, anchor, anchorStatus, createdAt, updatedAt, ephemeral, strokeIsPolyline
     }
 
     public init(from decoder: Decoder) throws {
@@ -324,6 +329,7 @@ public struct InkItem: Identifiable, Codable, Equatable, Hashable, Sendable {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? now
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
         ephemeral = try c.decodeIfPresent(Bool.self, forKey: .ephemeral) ?? false
+        strokeIsPolyline = try c.decodeIfPresent(Bool.self, forKey: .strokeIsPolyline)
     }
 
     mutating func translate(dx: Double, dy: Double) {
@@ -578,7 +584,7 @@ public final class InkStore {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
         items.remove(at: idx)
         if selectedItemID == id { selectedItemID = nil }
-        if mode == .editInk && items.isEmpty { editTool = .freehand }
+        if mode == .editInk && items.isEmpty && editTool == .select { editTool = .freehand }
         onChange?()
         return true
     }
@@ -587,7 +593,7 @@ public final class InkStore {
         guard !items.isEmpty || selectedItemID != nil else { return }
         items.removeAll()
         selectedItemID = nil
-        if mode == .editInk { editTool = .freehand }
+        if mode == .editInk && editTool == .select { editTool = .freehand }
         onChange?()
     }
 
@@ -598,7 +604,7 @@ public final class InkStore {
         if let selectedItemID, !items.contains(where: { $0.id == selectedItemID }) {
             self.selectedItemID = nil
         }
-        if mode == .editInk && items.isEmpty { editTool = .freehand }
+        if mode == .editInk && items.isEmpty && editTool == .select { editTool = .freehand }
         if items.count != before { onChange?() }
     }
 
@@ -757,14 +763,41 @@ public final class InkStore {
                        width: maxX - minX + 2 * pad, height: maxY - minY + 2 * pad)
     }
 
-    /// Clips a polyline against a circle, retaining outside intervals in order.
+    /// Samples the midpoint cubic strokes used by both the canvas and the eraser.
+    /// The derivative bound keeps curved segments at most six points apart.
+    public static func flattenedCurvePoints(_ points: [InkPoint]) -> [InkPoint] {
+        guard points.count >= 3, points.allSatisfy(\.isValid) else { return points }
+        var result = [points[0]]
+        for i in 1..<(points.count - 1) {
+            let start = result[result.count - 1], control = points[i]
+            let end = InkPoint(x: (control.x + points[i + 1].x) / 2,
+                               y: (control.y + points[i + 1].y) / 2)
+            let reach = max(hypot(control.x - start.x, control.y - start.y),
+                            hypot(end.x - control.x, end.y - control.y))
+            // Always include t = 0.5, even for a sparse sharp bend.
+            let steps = max(2, Int(ceil(3 * reach / 6 / 2)) * 2)
+            for step in 1...steps {
+                let t = Double(step) / Double(steps), u = 1 - t
+                result.append(InkPoint(x: u * u * u * start.x + 3 * u * t * control.x + t * t * t * end.x,
+                                       y: u * u * u * start.y + 3 * u * t * control.y + t * t * t * end.y))
+            }
+        }
+        if let last = points.last, result.last != last { result.append(last) }
+        return result
+    }
+
+    /// Clips the rendered stroke against a circle, retaining outside intervals in order.
     /// Intersections are calculated even when both segment vertices are outside.
     public static func splitStrokePoints(
-        _ points: [InkPoint], erasingAt center: InkPoint, radius: Double
+        _ points: [InkPoint], erasingAt center: InkPoint, radius: Double, isPolyline: Bool = false
     ) -> [[InkPoint]] {
         guard !points.isEmpty else { return [] }
         guard center.isValid, radius.isFinite, radius > 0, points.allSatisfy(\.isValid) else { return [points] }
-        func outside(_ p: InkPoint) -> Bool { hypot(p.x - center.x, p.y - center.y) >= radius }
+        let original = points
+        let points = isPolyline ? points : flattenedCurvePoints(points)
+        // Analytic intersections can round a few ulps inside the ring. Treat
+        // boundary points as outside so repeated erasing is an exact no-op.
+        func outside(_ p: InkPoint) -> Bool { hypot(p.x - center.x, p.y - center.y) >= radius - 1e-9 }
         if points.count == 1 { return outside(points[0]) ? [points] : [] }
         var pieces: [[InkPoint]] = [], current: [InkPoint] = []
         var removed = points.contains { !outside($0) }
@@ -804,7 +837,7 @@ public final class InkStore {
             }
         }
         flush()
-        return removed ? pieces : [points]
+        return removed ? pieces : [original]
     }
 
     /// `point` is display-local when a frame is supplied; window ink is stored globally.
@@ -831,22 +864,33 @@ public final class InkStore {
             }
             switch item.kind {
             case .freehand(let points), .marker(let points, _):
+                // Keep the crisp ring-sized gap for thin pens; account for the
+                // extra half-width when the ring grazes a broad marker.
                 let pieces = Self.splitStrokePoints(points, erasingAt: center,
-                                                     radius: max(radius, item.strokeWidth * 0.55))
+                    radius: radius + max(0, (item.strokeWidth - 4) * 0.5),
+                    isPolyline: item.strokeIsPolyline == true)
                 guard pieces != [points] else { continue }
-                let replacements = pieces.enumerated().compactMap { index, points -> InkItem? in
+                var replacements: [InkItem] = []
+                for fragment in pieces {
+                    if points.count > 1 {
+                        let length = zip(fragment, fragment.dropFirst()).reduce(0.0) {
+                            $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y)
+                        }
+                        guard length >= 1 else { continue }
+                    }
                     var piece = item
-                    if index > 0 { piece.id = UUID().uuidString }
+                    if !replacements.isEmpty { piece.id = UUID().uuidString }
                     if case .marker(_, let opacity) = item.kind {
-                        piece.kind = .marker(points: points, opacity: opacity)
-                    } else { piece.kind = .freehand(points: points) }
+                        piece.kind = .marker(points: fragment, opacity: opacity)
+                    } else { piece.kind = .freehand(points: fragment) }
                     let factor: Double
                     if case .marker = item.kind { factor = 0.75 } else { factor = 2 }
                     let pad = max(8, item.strokeWidth * factor)
-                    guard let bounds = Self.strokeBounds(points, pad: pad) else { return nil }
+                    guard let bounds = Self.strokeBounds(fragment, pad: pad) else { continue }
                     piece.bounds = bounds
                     piece.updatedAt = now
-                    return piece
+                    piece.strokeIsPolyline = true
+                    if piece.isValid { replacements.append(piece) }
                 }
                 items.replaceSubrange(idx...idx, with: replacements)
                 changed = true

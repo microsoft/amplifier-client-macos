@@ -176,10 +176,12 @@ public final class InkCanvasView: NSView {
         case .arrow(let from, let to, let label):
             drawArrow(from: from.cgPoint, to: to.cgPoint, label: label, accent: accent, strokeWidth: stroke)
         case .freehand(let points):
-            drawFreehandPath(points: points, color: accent, strokeWidth: stroke)
+            drawFreehandPath(points: points, color: accent, strokeWidth: stroke,
+                             isPolyline: item.strokeIsPolyline == true)
         case .marker(let points, let opacity):
             drawMarkerPath(points: points, color: accent, strokeWidth: stroke,
-                           opacity: (opacity ?? 0.42) * (item.isStale ? 0.4 : 1), in: context)
+                           opacity: (opacity ?? 0.42) * (item.isStale ? 0.4 : 1), in: context,
+                           isPolyline: item.strokeIsPolyline == true)
         case .diagram(let title, let nodes, let edges):
             drawDiagram(title: title, nodes: nodes, edges: edges, in: rect, accent: accent, strokeWidth: stroke)
         }
@@ -265,7 +267,8 @@ public final class InkCanvasView: NSView {
         }
     }
 
-    private func drawFreehandPath(points: [InkPoint], color: NSColor, strokeWidth: CGFloat) {
+    private func drawFreehandPath(points: [InkPoint], color: NSColor, strokeWidth: CGFloat,
+                                  isPolyline: Bool = false) {
         guard let first = points.first else { return }
         if points.count == 1 {
             let r = max(2.0, strokeWidth / 2.0)
@@ -275,7 +278,7 @@ public final class InkCanvasView: NSView {
             return
         }
 
-        let path = smoothedPath(points: points)
+        let path = smoothedPath(points: points, isPolyline: isPolyline)
         path.lineWidth = strokeWidth
         path.lineCapStyle = .round
         color.setStroke()
@@ -283,11 +286,14 @@ public final class InkCanvasView: NSView {
     }
 
     private func drawMarkerPath(points: [InkPoint], color: NSColor, strokeWidth: CGFloat,
-                                opacity: Double, in context: CGContext) {
+                                opacity: Double, in context: CGContext, isPolyline: Bool = false) {
         guard let first = points.first else { return }
         context.saveGState()
-        context.setAlpha(CGFloat(min(1, max(0.05, opacity.isFinite ? opacity : 0.42))))
-        context.beginTransparencyLayer(auxiliaryInfo: nil)
+        context.setAlpha(CGFloat(opacity.isFinite && opacity > 0 ? min(1, opacity) : 0.42))
+        let layerRect = points.reduce(CGRect(origin: first.cgPoint, size: .zero)) {
+            $0.union(CGRect(origin: $1.cgPoint, size: .zero))
+        }.insetBy(dx: -strokeWidth / 2 - 1, dy: -strokeWidth / 2 - 1)
+        context.beginTransparencyLayer(in: layerRect, auxiliaryInfo: nil)
         color.withAlphaComponent(1).set()
         if points.count == 1 {
             let dab = NSBezierPath(roundedRect: CGRect(x: first.x - strokeWidth / 2,
@@ -295,7 +301,7 @@ public final class InkCanvasView: NSView {
                 xRadius: 2, yRadius: 2)
             dab.fill()
         } else {
-            let path = smoothedPath(points: points)
+            let path = smoothedPath(points: points, isPolyline: isPolyline)
             path.lineWidth = strokeWidth
             path.lineCapStyle = .butt
             path.stroke()
@@ -304,25 +310,13 @@ public final class InkCanvasView: NSView {
         context.restoreGState()
     }
 
-    private func smoothedPath(points: [InkPoint]) -> NSBezierPath {
+    private func smoothedPath(points: [InkPoint], isPolyline: Bool) -> NSBezierPath {
         let path = NSBezierPath()
         path.lineJoinStyle = .round
+        let points = isPolyline ? points : InkStore.flattenedCurvePoints(points)
         guard let first = points.first else { return path }
         path.move(to: first.cgPoint)
-
-        if points.count == 2 {
-            path.line(to: points[1].cgPoint)
-        } else {
-            for i in 1..<(points.count - 1) {
-                let current = points[i].cgPoint
-                let next = points[i + 1].cgPoint
-                let mid = CGPoint(x: (current.x + next.x) / 2.0, y: (current.y + next.y) / 2.0)
-                path.curve(to: mid, controlPoint1: current, controlPoint2: current)
-            }
-            if let last = points.last {
-                path.line(to: last.cgPoint)
-            }
-        }
+        for point in points.dropFirst() { path.line(to: point.cgPoint) }
         return path
     }
 

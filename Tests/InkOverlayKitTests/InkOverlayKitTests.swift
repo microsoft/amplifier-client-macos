@@ -76,6 +76,120 @@ final class InkOverlayKitTests: XCTestCase {
         XCTAssertEqual(store.activeColorHex, "#EF4444")
     }
 
+    func testEmptyingCanvasPreservesDrawingToolsAndFallsBackOnlyFromSelect() {
+        for operation in ["remove", "clearAll", "clearEphemeral"] {
+            for tool in [InkEditTool.marker, .eraser, .freehand, .select] {
+                let store = InkStore()
+                store.upsert(InkItem(id: "only", kind: .box(label: nil),
+                    bounds: .init(x: 20, y: 20, width: 40, height: 40), ephemeral: true))
+                store.setMode(.editInk)
+                store.setEditTool(tool)
+                store.select(id: "only")
+                switch operation {
+                case "remove": XCTAssertTrue(store.remove(id: "only"))
+                case "clearAll": store.clearAll()
+                default: store.clearEphemeral()
+                }
+                XCTAssertTrue(store.items.isEmpty, "\(operation), \(tool)")
+                XCTAssertNil(store.selectedItemID)
+                XCTAssertEqual(store.editTool, tool == .select ? .freehand : tool, "\(operation), \(tool)")
+            }
+        }
+    }
+
+    func testSparseSharpBendErasesTheRenderedCurveForBothStrokeKinds() throws {
+        let points = [InkPoint(x: 0, y: 0), InkPoint(x: 400, y: 0), InkPoint(x: 400, y: 800)]
+        let center = InkPoint(x: 350, y: 50) // Cubic midpoint, far from the control polygon.
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertTrue(InkStore.flattenedCurvePoints(points).contains(center))
+        for marker in [false, true] {
+            let store = InkStore()
+            let original = try XCTUnwrap(marker
+                ? store.addMarker(id: "bend", points: points, displayID: 2, now: timestamp)
+                : store.addFreehand(id: "bend", points: points, displayID: 2, now: timestamp))
+            XCTAssertNil(original.strokeIsPolyline)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(
+                with: InkCodec.makeEncoder().encode(original)) as? [String: Any])
+            XCTAssertNil(body["strokeIsPolyline"], "Existing wire items must stay unchanged")
+            XCTAssertFalse(store.erase(at: .init(x: 1000, y: 1000), displayID: 2))
+            XCTAssertEqual(store.items, [original], "A miss must not rewrite stroke geometry")
+            XCTAssertTrue(store.erase(at: center, radius: 14, displayID: 2, now: timestamp))
+            XCTAssertEqual(store.items.count, 2)
+            XCTAssertEqual(store.items.first?.id, "bend")
+            for piece in store.items {
+                XCTAssertTrue(piece.isValid)
+                XCTAssertEqual(piece.strokeIsPolyline, true)
+                XCTAssertEqual(try InkCodec.makeDecoder().decode(InkItem.self,
+                    from: InkCodec.makeEncoder().encode(piece)), piece)
+                let fragment: [InkPoint]
+                switch piece.kind {
+                case .marker(let points, _), .freehand(let points): fragment = points
+                default: return XCTFail("Expected a stroke")
+                }
+                XCTAssertGreaterThan(fragment.count, 1)
+                for p in fragment {
+                    XCTAssertGreaterThanOrEqual(hypot(p.x - center.x, p.y - center.y), 14 - 1e-8)
+                }
+            }
+            let pieces = store.items
+            XCTAssertFalse(store.erase(at: center, radius: 14, displayID: 2),
+                           "Repeating the same erase must not resmooth or grow the fragments")
+            XCTAssertEqual(store.items, pieces)
+        }
+    }
+
+    func testEraseDropsSubPointFragmentsButRetainsStandaloneDabsAndOriginalIdentity() throws {
+        for marker in [false, true] {
+            let store = InkStore()
+            // The first surviving fragment would be only 0.25 points long.
+            let points = [InkPoint(x: 0, y: 0), InkPoint(x: 100, y: 0)]
+            if marker {
+                store.addMarker(id: "line", points: points, displayID: 2, strokeWidth: 3)
+            } else {
+                store.addFreehand(id: "line", points: points, displayID: 2)
+            }
+            XCTAssertTrue(store.erase(at: .init(x: 14.25, y: 0), radius: 14, displayID: 2))
+            XCTAssertEqual(store.items.map(\.id), ["line"])
+            switch try XCTUnwrap(store.items.first).kind {
+            case .marker(let points, _), .freehand(let points):
+                XCTAssertEqual(try XCTUnwrap(points.first).x, 28.25, accuracy: 1e-8)
+            default: XCTFail("Expected the substantial surviving stroke")
+            }
+            store.addFreehand(id: "dab", points: [.init(x: 200, y: 200)], displayID: 2)
+            XCTAssertTrue(store.erase(at: .init(x: 80, y: 0), displayID: 2))
+            XCTAssertNotNil(store.item(id: "dab"))
+            XCTAssertTrue(store.items.allSatisfy(\.isValid))
+        }
+    }
+
+    func testEraserGrazesWideMarkersWhileThinPensRetainRingSizedGap() throws {
+        for marker in [false, true] {
+            let store = InkStore()
+            let points = [InkPoint(x: 0, y: 0), InkPoint(x: 100, y: 0)]
+            if marker {
+                store.addMarker(id: "stroke", points: points, displayID: 2)
+                XCTAssertTrue(store.erase(at: .init(x: 50, y: 20), radius: 14, displayID: 2))
+                XCTAssertEqual(store.items.count, 2)
+            } else {
+                store.addFreehand(id: "stroke", points: points, displayID: 2)
+                XCTAssertTrue(store.erase(at: .init(x: 50, y: 0), radius: 14, displayID: 2))
+                guard case .freehand(let points) = try XCTUnwrap(store.items.first).kind else { return XCTFail() }
+                XCTAssertEqual(try XCTUnwrap(points.last).x, 36, accuracy: 1e-8)
+            }
+        }
+    }
+
+    func testEraseNeverInsertsPaddedFragmentsOutsideCoordinateDomain() {
+        let store = InkStore()
+        XCTAssertTrue(store.upsert(InkItem(id: "edge",
+            kind: .freehand(points: [.init(x: -32_768, y: 0), .init(x: 0, y: 0)]),
+            bounds: .init(x: -32_768, y: -8, width: 32_768, height: 16))))
+        XCTAssertTrue(store.erase(at: .init(x: -16_000, y: 0)))
+        XCTAssertEqual(store.items.count, 1, "Drop the fragment whose padding would make its bounds invalid")
+        XCTAssertEqual(store.items.first?.id, "edge")
+        XCTAssertTrue(store.items.allSatisfy(\.isValid))
+    }
+
     func testExactSegmentCircleSplitsHorizontalDiagonalAndCurvedPolylines() throws {
         let horizontal = [InkPoint(x: 0, y: 0), InkPoint(x: 100, y: 0)]
         let split = InkStore.splitStrokePoints(horizontal, erasingAt: InkPoint(x: 50, y: 0), radius: 10)
@@ -151,7 +265,7 @@ final class InkOverlayKitTests: XCTestCase {
         XCTAssertTrue(store.erase(at: .init(x: 20, y: 30), radius: 2, displayID: 2))
         XCTAssertEqual(store.items.map(\.id), ["wide"])
         guard case .marker(let points, _) = try XCTUnwrap(store.items.first).kind else { return XCTFail() }
-        XCTAssertEqual(points.first?.x, 53)
+        XCTAssertEqual(points.first?.x, 50) // 20 + radius 2 + extra half-width (60 - 4) / 2.
     }
 
     func testSelectivePlatterAndArrowEraseLeavesNeighborsUntouched() {
@@ -1167,6 +1281,80 @@ final class InkOverlayKitTests: XCTestCase {
             }
             XCTAssertGreaterThan(painted, 100)
             XCTAssertEqual(maxAlpha, 0.42, accuracy: 0.015)
+        }
+    }
+
+    func testLowMarkerOpacityIsRenderedWithoutAFivePercentFloor() throws {
+        let store = InkStore()
+        let canvas = InkCanvasView(frame: CGRect(x: 0, y: 0, width: 300, height: 200), displayID: 2, store: store)
+        for points in [[InkPoint(x: 40, y: 40), InkPoint(x: 120, y: 40)], [InkPoint(x: 80, y: 80)]] {
+            var alphas: [CGFloat] = []
+            for opacity: Double? in [0.01, nil] {
+                let item = try XCTUnwrap(store.addMarker(id: "opacity", points: points, displayID: 2, opacity: opacity))
+                let image = try XCTUnwrap(canvas.renderItemImage(id: item.id))
+                let bitmap = try XCTUnwrap(image.representations.first as? NSBitmapImageRep)
+                var maxAlpha: CGFloat = 0
+                for y in 0..<bitmap.pixelsHigh {
+                    for x in 0..<bitmap.pixelsWide {
+                        maxAlpha = max(maxAlpha, bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0)
+                    }
+                }
+                alphas.append(maxAlpha)
+            }
+            XCTAssertGreaterThan(alphas[0], 0)
+            XCTAssertEqual(alphas[0], 0.01, accuracy: 1.0 / 255)
+            XCTAssertLessThan(alphas[0], 0.02, "Explicitly reject the old 0.05 floor")
+            XCTAssertEqual(alphas[1], 0.42, accuracy: 0.015)
+            XCTAssertLessThan(alphas[0], alphas[1])
+        }
+    }
+
+    func testSparseCurveRenderingUsesExactlyTheSharedEraserGeometry() throws {
+        let points = [InkPoint(x: 0, y: 0), InkPoint(x: 400, y: 0), InkPoint(x: 400, y: 800)]
+        let flattened = InkStore.flattenedCurvePoints(points)
+        for marker in [false, true] {
+            let store = InkStore()
+            let canvas = InkCanvasView(frame: CGRect(x: 0, y: 0, width: 500, height: 900),
+                                       displayID: 2, store: store)
+            var item = try XCTUnwrap(marker
+                ? store.addMarker(id: "curve", points: points, displayID: 2)
+                : store.addFreehand(id: "curve", points: points, displayID: 2))
+            func pixels() throws -> Data {
+                let image = try XCTUnwrap(canvas.renderItemImage(id: item.id, scale: 1))
+                let bitmap = try XCTUnwrap(image.representations.first as? NSBitmapImageRep)
+                return Data(bytes: try XCTUnwrap(bitmap.bitmapData), count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+            }
+            let curvedPixels = try pixels()
+            item.kind = marker ? .marker(points: flattened, opacity: 0.42) : .freehand(points: flattened)
+            item.strokeIsPolyline = true
+            XCTAssertTrue(store.upsert(item))
+            XCTAssertEqual(try pixels(), curvedPixels,
+                           "The canvas must paint exactly the polyline clipped by the eraser")
+        }
+    }
+
+    func testToolbarRebuildAfterShutdownClearsOldButtonsAndSwatches() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        XCTAssertTrue(controller.setMode(.editInk))
+        func buttons(_ view: NSView) -> [NSButton] {
+            (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons)
+        }
+        for _ in 0..<3 {
+            let oldPanel = try XCTUnwrap(controller.toolbarPanel)
+            controller.shutdown()
+            XCTAssertNil(controller.toolbarPanel)
+            // The normal store callback rebuilds the toolbar while edit mode is still active.
+            controller.store.markerColorHex = UUID().uuidString
+            XCTAssertFalse(controller.toolbarPanel === oldPanel)
+            let rebuilt = buttons(try XCTUnwrap(controller.toolbarPanel?.contentView))
+            XCTAssertEqual(rebuilt.count, 12)
+            let marker = try XCTUnwrap(rebuilt.first { $0.accessibilityLabel() == "Marker" })
+            marker.performClick(nil)
+            let green = try XCTUnwrap(rebuilt.first { $0.accessibilityLabel() == "Green" })
+            green.performClick(nil)
+            XCTAssertEqual(controller.store.markerColorHex, "#22C55E")
+            XCTAssertEqual(green.state, .on)
         }
     }
 
