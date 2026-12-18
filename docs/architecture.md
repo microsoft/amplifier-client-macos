@@ -472,9 +472,13 @@ The journal retains original command IDs before sending; reconnect never replays
 old uncertain replies automatically. The host owns command admission and receipts.
 
 `companion-v1` grants compact reads, bounded previews, managed-chat creation and
-sending messages plus exact-state display dismissal. It does not grant settings changes, approvals, arbitrary
-filesystem access, device administration or local browser control. Native client
-IDs are separate from credentials and are bound to the approving device.
+sending messages plus exact-state display dismissal. The loopback native overlay
+can also answer ordinary tool approvals through `POST /api/ink/approval-respond`
+with a required `expectedRequestHash` and, when supplied, `expectedApprovalScope`.
+`capability:` / `external:` approvals still require Amplifier UI; non-loopback
+companions are refused. This does not grant settings changes, arbitrary filesystem
+access, device administration or local browser control. Native client IDs are
+separate from credentials and are bound to the approving device.
 
 ## Local identity and storage
 

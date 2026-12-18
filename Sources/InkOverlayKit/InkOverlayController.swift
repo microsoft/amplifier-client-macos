@@ -80,6 +80,7 @@ public final class InkOverlayController {
     public private(set) var pendingApproval: InkApprovalPrompt?
     public private(set) var approvalPanel: NSPanel?
     private(set) var approvalRevision: UInt64 = 0
+    public var approvalArmingDelay: TimeInterval = 0.6
     public private(set) var activeDisplayID: UInt32?
 
     public var onRespondApproval: ((_ approval: InkApprovalPrompt, _ decision: String) -> Void)?
@@ -108,6 +109,11 @@ public final class InkOverlayController {
     private var approvalOpenButton: NSButton?
     private var approvalSubmitting = false
     private var approvalError: String?
+    private var approvalResponseBlocked = false
+    private var approvalArmingTask: Task<Void, Never>?
+    private var approvalArmingGeneration: UInt64 = 0
+    private var approvalArmed = false
+    private var approvalPresentationVisible = false
     private let presentsPanels: Bool
     private var lastMode: InkControlMode = .clickThrough
     private struct MenuState: Equatable {
@@ -142,6 +148,7 @@ public final class InkOverlayController {
         syncScreens()
         ensureToolbarPanel()
         ensureStatusPillPanel()
+        ensureApprovalPanel()
         syncPresentation()
 
         screenObservation.token = NotificationCenter.default.addObserver(
@@ -157,6 +164,7 @@ public final class InkOverlayController {
     }
 
     deinit {
+        approvalArmingTask?.cancel()
         screenObservation.cancel()
         activeObservation.cancel()
         inactiveObservation.cancel()
@@ -278,10 +286,12 @@ public final class InkOverlayController {
             let valid = prompt.flatMap { $0.isValid ? $0 : nil }
             // Replaying an unchanged frame must not unlock an in-flight decision.
             if valid != pendingApproval {
+                cancelApprovalArming()
                 approvalRevision &+= 1
                 pendingApproval = valid
                 approvalSubmitting = false
                 approvalError = nil
+                approvalResponseBlocked = false
             }
         } else {
             store.applyWireEvent(event)
@@ -289,10 +299,12 @@ public final class InkOverlayController {
         syncPresentation()
     }
 
-    public func setApprovalSubmissionState(requestID: String, submitting: Bool, errorMessage: String? = nil) {
+    public func setApprovalSubmissionState(requestID: String, submitting: Bool, errorMessage: String? = nil,
+                                           responseBlocked: Bool = false) {
         guard pendingApproval?.id == requestID else { return }
         approvalSubmitting = submitting
         approvalError = errorMessage
+        approvalResponseBlocked = responseBlocked
         syncApprovalPresentation()
     }
 
@@ -326,6 +338,7 @@ public final class InkOverlayController {
     }
 
     public func shutdown() {
+        cancelApprovalArming()
         statusExpiryTimer?.invalidate()
         statusExpiryTimer = nil
         screenObservation.cancel()
@@ -367,7 +380,10 @@ public final class InkOverlayController {
         approvalOpenButton = nil
         approvalSubmitting = false
         approvalError = nil
+        approvalResponseBlocked = false
         onRespondApproval = nil
+        onOpenAmplifier = { NSApp?.activate(ignoringOtherApps: true) }
+        isApplicationActive = { NSApp?.isActive ?? false }
     }
 
     // MARK: - Presentation Sync
@@ -470,12 +486,49 @@ public final class InkOverlayController {
         pendingApproval != nil && !isApplicationActive() && !store.controlLeaseActive
     }
 
+    private func cancelApprovalArming() {
+        approvalArmingTask?.cancel()
+        approvalArmingTask = nil
+        approvalArmingGeneration &+= 1
+        approvalArmed = false
+        approvalPresentationVisible = false
+    }
+
+    private func armApproval() {
+        cancelApprovalArming()
+        approvalPresentationVisible = true
+        let delay = approvalArmingDelay.isFinite ? max(0, approvalArmingDelay) : 0.6
+        guard delay > 0 else { approvalArmed = true; return }
+        let generation = approvalArmingGeneration
+        let revision = approvalRevision
+        approvalArmingTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            guard let self, !Task.isCancelled,
+                  self.approvalArmingGeneration == generation,
+                  self.approvalRevision == revision,
+                  self.shouldShowApprovalPanel else { return }
+            self.approvalArmingTask = nil
+            self.approvalArmed = true
+            self.syncApprovalPresentation()
+        }
+    }
+
     private func syncApprovalPresentation() {
         if pendingApproval != nil { ensureApprovalPanel() }
         guard let panel = approvalPanel else { return }
         panel.sharingType = .none
+        let showing = shouldShowApprovalPanel
+        if showing {
+            if !approvalPresentationVisible || (presentsPanels && !panel.isVisible) { armApproval() }
+        } else {
+            cancelApprovalArming()
+        }
         // Synchronous with lease application, before the bridge acknowledges it.
-        panel.ignoresMouseEvents = !shouldShowApprovalPanel
+        panel.ignoresMouseEvents = !showing
+        let canRespond = showing && approvalArmed && !approvalSubmitting && !approvalResponseBlocked
+        approvalAllowButton?.isEnabled = canRespond && pendingApproval?.options.contains("allow") == true
+        approvalDenyButton?.isEnabled = canRespond && pendingApproval?.options.contains("deny") == true
         if let approval = pendingApproval {
             approvalTitle?.stringValue = String(approval.title.prefix(160))
             approvalTool?.stringValue = String((approval.tool ?? "").prefix(64))
@@ -483,10 +536,8 @@ public final class InkOverlayController {
             approvalSummary?.stringValue = String(approval.prompt.prefix(800))
             approvalStatus?.stringValue = approvalSubmitting ? "Sending decision…" : (approvalError ?? "")
             approvalStatus?.textColor = approvalError == nil ? .secondaryLabelColor : .systemOrange
-            approvalAllowButton?.isEnabled = !approvalSubmitting && approval.options.contains("allow")
-            approvalDenyButton?.isEnabled = !approvalSubmitting && approval.options.contains("deny")
         }
-        if shouldShowApprovalPanel {
+        if showing {
             if !panel.isVisible { positionApprovalPanel() }
             if presentsPanels { panel.orderFrontRegardless() }
         } else {
@@ -613,7 +664,8 @@ public final class InkOverlayController {
     }
 
     private func respondApproval(_ decision: String) {
-        guard shouldShowApprovalPanel, !approvalSubmitting, let approval = pendingApproval,
+        guard shouldShowApprovalPanel, approvalArmed, !approvalSubmitting, !approvalResponseBlocked,
+              let approval = pendingApproval,
               approval.options.contains(decision), let onRespondApproval else { return }
         setApprovalSubmissionState(requestID: approval.id, submitting: true)
         onRespondApproval(approval, decision)

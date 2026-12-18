@@ -446,9 +446,11 @@ public struct InkApprovalPrompt: Codable, Equatable, Sendable {
     public var tool: String?
     public var options: [String]
     public var requestHash: String?
+    public var approvalScope: String?
 
     public init(sessionId: String, id: String, title: String, prompt: String,
-                tool: String? = nil, options: [String], requestHash: String? = nil) {
+                tool: String? = nil, options: [String], requestHash: String? = nil,
+                approvalScope: String? = nil) {
         self.sessionId = sessionId
         self.id = id
         self.title = title
@@ -456,6 +458,7 @@ public struct InkApprovalPrompt: Codable, Equatable, Sendable {
         self.tool = tool
         self.options = options
         self.requestHash = requestHash
+        self.approvalScope = approvalScope
     }
 
     public var isValid: Bool {

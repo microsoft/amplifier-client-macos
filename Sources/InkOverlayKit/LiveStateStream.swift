@@ -103,7 +103,8 @@ public struct SSEParser: Sendable {
             // including id-only blocks. A dropped/incomplete block cannot skip replay.
             if let currentID { lastEventID = currentID }
             if let currentRetry { lastRetryMilliseconds = currentRetry }
-            guard !currentDataLines.isEmpty else { return nil }
+            // Even a data-less approval replacement must retire stale buttons.
+            guard !currentDataLines.isEmpty || currentEvent == "ink.approval" else { return nil }
             return SSEMessage(id: lastEventID, event: currentEvent,
                               data: currentDataLines.joined(separator: "\n"),
                               retryMilliseconds: currentRetry)
@@ -152,6 +153,20 @@ public enum LiveStreamEvent: Equatable, Sendable {
 
     public static func decode(from message: SSEMessage) -> LiveStreamEvent {
         let decoder = InkCodec.makeDecoder()
+        if message.event == "ink.approval" {
+            // The named approval event is authoritative, including malformed
+            // replacements. Never retain a previous actionable prompt on failure.
+            if let data = message.data.data(using: .utf8),
+               var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               object["type"] == nil || object["type"] as? String == "ink.approval" {
+                object["type"] = "ink.approval"
+                if let injected = try? JSONSerialization.data(withJSONObject: object),
+                   let event = try? decoder.decode(InkEvent.self, from: injected) {
+                    return .ink(event, id: message.id)
+                }
+            }
+            return .ink(.approval(nil), id: message.id)
+        }
         if let data = message.data.data(using: .utf8) {
             // Includes ink.approval (and its explicit null clear). Unknown future
             // frames still fall through to stateUpdate without breaking the stream.

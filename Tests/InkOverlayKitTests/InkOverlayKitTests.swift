@@ -9,10 +9,11 @@ import Network
 
 @MainActor
 final class InkOverlayKitTests: XCTestCase {
-    private func approvalPrompt(id: String = "approval-1", hash: String? = "synthetic-hash") -> InkApprovalPrompt {
+    private func approvalPrompt(id: String = "approval-1", hash: String? = "synthetic-hash",
+                                scope: String? = nil) -> InkApprovalPrompt {
         InkApprovalPrompt(sessionId: "session-1", id: id, title: "Run this tool?",
                           prompt: "Approve the requested action in the synthetic workspace.",
-                          tool: "example.tool", options: ["allow", "deny"], requestHash: hash)
+                          tool: "example.tool", options: ["allow", "deny"], requestHash: hash, approvalScope: scope)
     }
 
     func testApprovalPromptValidationAndCodableRoundTrip() throws {
@@ -47,6 +48,16 @@ final class InkOverlayKitTests: XCTestCase {
             XCTAssertEqual(try InkCodec.makeDecoder().decode(InkEvent.self, from: encoded), event)
             XCTAssertFalse(InkStore().applyWireEvent(event), "Approval is not ink or control authority")
         }
+    }
+
+    func testApprovalScopeRoundTripsAndOlderUnscopedPayloadStillDecodes() throws {
+        let prompt = approvalPrompt(scope: "session")
+        let encoded = try InkCodec.makeEncoder().encode(prompt)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(object["approvalScope"] as? String, "session")
+        XCTAssertEqual(try InkCodec.makeDecoder().decode(InkApprovalPrompt.self, from: encoded), prompt)
+        let legacy = try InkCodec.makeEncoder().encode(approvalPrompt())
+        XCTAssertNil(try InkCodec.makeDecoder().decode(InkApprovalPrompt.self, from: legacy).approvalScope)
     }
 
     func testApprovalSSEFramesDecodeNamedAndTypedEventsAndSkipFutureFrames() throws {
@@ -942,6 +953,13 @@ final class InkOverlayKitTests: XCTestCase {
     #if os(macOS)
     // MARK: - Native approval (offscreen; never activates or changes the user's host)
 
+    private func makeApprovalController() -> InkOverlayController {
+        let controller = InkOverlayController(presentsPanels: false)
+        controller.approvalArmingDelay = 0
+        controller.isApplicationActive = { false }
+        return controller
+    }
+
     private func approvalButton(_ title: String, controller: InkOverlayController) throws -> NSButton {
         try XCTUnwrap(approvalSubviews(controller).compactMap { $0 as? NSButton }.first { $0.title == title })
     }
@@ -960,6 +978,116 @@ final class InkOverlayKitTests: XCTestCase {
         approvalSubviews(controller).compactMap { $0 as? NSTextField }.first {
             $0.accessibilityIdentifier() == "approval-status"
         }?.stringValue
+    }
+
+    func testMalformedNamedApprovalSSEClearsPriorActionableRequest() throws {
+        let controller = makeApprovalController()
+        defer { controller.shutdown() }
+        for body in ["", "not json", "[]", #""bad""#, "null", #"{"type":"ink.clear"}"#] {
+            controller.apply(event: .approval(approvalPrompt()))
+            XCTAssertTrue(try approvalButton("Allow", controller: controller).isEnabled)
+            var parser = SSEParser()
+            let message = try XCTUnwrap(parser.feed("id: malformed\nevent: ink.approval\ndata: \(body)\n\n").first)
+            let decoded = LiveStreamEvent.decode(from: message)
+            XCTAssertEqual(decoded, .ink(.approval(nil), id: "malformed"))
+            if case .ink(let event, _) = decoded { controller.apply(event: event) }
+            XCTAssertNil(controller.pendingApproval, body)
+            XCTAssertFalse(try approvalButton("Allow", controller: controller).isEnabled)
+            XCTAssertFalse(try approvalButton("Deny", controller: controller).isEnabled)
+        }
+        var parser = SSEParser()
+        let noData = try XCTUnwrap(parser.feed("event: ink.approval\n\n").first)
+        XCTAssertEqual(LiveStreamEvent.decode(from: noData), .ink(.approval(nil), id: nil))
+    }
+
+    func testApprovalPanelRegisteredBeforeFirstPrompt() throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        let panel = try XCTUnwrap(controller.approvalPanel)
+        XCTAssertNil(controller.pendingApproval)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertGreaterThan(panel.windowNumber, 0)
+        XCTAssertTrue(controller.overlayWindowIDs.contains(panel.windowNumber))
+        XCTAssertEqual(panel.sharingType, .none)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+
+    func testApprovalArmingBlocksFirstAppearanceAndPromptSwapIncludingDirectActions() async throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        XCTAssertEqual(controller.approvalArmingDelay, 0.6)
+        controller.approvalArmingDelay = 0.05
+        controller.isApplicationActive = { false }
+        var decisions: [String] = []
+        controller.onRespondApproval = { prompt, decision in decisions.append("\(prompt.id):\(decision)") }
+        for (id, decision) in [("first", "Allow"), ("second", "Deny")] {
+            controller.apply(event: .approval(approvalPrompt(id: id)))
+            let allow = try approvalButton("Allow", controller: controller)
+            let deny = try approvalButton("Deny", controller: controller)
+            XCTAssertFalse(allow.isEnabled)
+            XCTAssertFalse(deny.isEnabled)
+            for button in [allow, deny] {
+                _ = button.sendAction(button.action, to: button.target)
+            }
+            XCTAssertEqual(decisions.count, id == "first" ? 0 : 1, "Handler must also reject unarmed actions")
+            try await waitForInk { allow.isEnabled && deny.isEnabled }
+            try approvalButton(decision, controller: controller).performClick(nil)
+        }
+        XCTAssertEqual(decisions, ["first:allow", "second:deny"])
+    }
+
+    func testApprovalArmingIgnoresOldPromptTimersAndRearmsAfterHideAndClear() async throws {
+        let controller = InkOverlayController(presentsPanels: false)
+        defer { controller.shutdown() }
+        controller.isApplicationActive = { false }
+        controller.approvalArmingDelay = 0.02
+        controller.apply(event: .approval(approvalPrompt(id: "first")))
+        await Task.yield() // Start the old timer before swapping to a slower one.
+        controller.approvalArmingDelay = 0.15
+        let second = approvalPrompt(id: "second")
+        controller.apply(event: .approval(second))
+        let allow = try approvalButton("Allow", controller: controller)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertFalse(allow.isEnabled, "An earlier prompt's timer cannot arm its replacement")
+        try await waitForInk { allow.isEnabled }
+        controller.approvalArmingDelay = 0.05
+        for hide in ["foreground", "lease", "clear"] {
+            switch hide {
+            case "foreground": controller.isApplicationActive = { true }
+            case "lease": controller.setControlLeaseActive(true)
+            default: controller.apply(event: .approval(nil))
+            }
+            XCTAssertFalse(allow.isEnabled)
+            try await Task.sleep(for: .milliseconds(70))
+            XCTAssertFalse(allow.isEnabled, "A hidden/cleared panel must stay disarmed")
+            switch hide {
+            case "foreground": controller.isApplicationActive = { false }
+            case "lease": controller.setControlLeaseActive(false)
+            default: controller.apply(event: .approval(second))
+            }
+            XCTAssertFalse(allow.isEnabled, "Reappearance must arm again even with the same ID")
+            try await waitForInk { allow.isEnabled }
+        }
+        controller.apply(event: .approval(approvalPrompt(id: "shutdown")))
+        controller.shutdown()
+        try await Task.sleep(for: .milliseconds(70))
+        XCTAssertNil(controller.approvalPanel)
+        XCTAssertFalse(allow.isEnabled)
+    }
+
+    func testApprovalShutdownReleasesCallbackOwnersAndRestoresSafeDefaults() throws {
+        let controller = makeApprovalController()
+        defer { controller.shutdown() }
+        var owner: NSObject? = NSObject()
+        weak var retainedOwner = owner
+        controller.onOpenAmplifier = { [owner] in _ = owner }
+        controller.isApplicationActive = { [owner] in owner == nil }
+        owner = nil
+        XCTAssertNotNil(retainedOwner)
+        controller.shutdown()
+        XCTAssertNil(retainedOwner, "Shutdown must release both captured callback owners")
+        XCTAssertNotNil(controller.onOpenAmplifier, "Restore the default Open action, not a stale owner")
+        XCTAssertEqual(controller.isApplicationActive(), NSApp?.isActive ?? false)
     }
 
     func testApprovalPanelVisibilityPrivacyAndLeaseGate() async throws {
@@ -1003,7 +1131,7 @@ final class InkOverlayKitTests: XCTestCase {
     }
 
     func testApprovalButtonsSingleSubmitReplayAndExactRequestState() throws {
-        let controller = InkOverlayController(presentsPanels: false)
+        let controller = makeApprovalController()
         defer { controller.shutdown() }
         controller.isApplicationActive = { false }
         var decisions: [String] = []
@@ -1033,7 +1161,7 @@ final class InkOverlayKitTests: XCTestCase {
     }
 
     func testApprovalInvalidUnsupportedOptionsAndLeaseCannotSubmit() throws {
-        let controller = InkOverlayController(presentsPanels: false)
+        let controller = makeApprovalController()
         defer { controller.shutdown() }
         controller.isApplicationActive = { false }
         var decisions: [String] = []
@@ -1070,17 +1198,18 @@ final class InkOverlayKitTests: XCTestCase {
         await Task.yield()
         XCTAssertNil(controller.approvalPanel, "Retired observers must not rebuild a stale panel")
         controller.syncScreens()
+        controller.isApplicationActive = { false }
         controller.apply(event: .approval(approvalPrompt(id: "rebuilt")))
         XCTAssertFalse(controller.approvalPanel === oldPanel)
         XCTAssertTrue(controller.shouldShowApprovalPanel)
         XCTAssertEqual(approvalSubviews(controller).compactMap { $0 as? NSButton }.count, 3)
     }
 
-    func testHostInkBridgeApprovalPostsExactDecisionAndClearsOnSuccessOrConflict() async throws {
-        for (status, decision, hash) in [(200, "Allow", "synthetic-hash" as String?),
-                                         (204, "Deny", nil), (409, "Allow", "changed")] {
+    func testHostInkBridgeApprovalPostsExactDecisionScopeAndClearsOnSuccess() async throws {
+        for (status, decision, hash, scope) in [(200, "Allow", "synthetic-hash" as String?, "session" as String?),
+                                                (204, "Deny", nil, nil)] {
             let fixture = makeHostInkFixture()
-            let controller = InkOverlayController(presentsPanels: false)
+            let controller = makeApprovalController()
             controller.isApplicationActive = { false }
             let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
                                        controller: controller, session: fixture.session)
@@ -1088,7 +1217,7 @@ final class InkOverlayKitTests: XCTestCase {
             bridge.start()
             try await waitForInk { bridge.isConnected && bridge.lastConfirmedWindowIDs != nil }
             fixture.setApprovalResponse(status: status)
-            let prompt = approvalPrompt(hash: hash)
+            let prompt = approvalPrompt(hash: hash, scope: scope)
             try fixture.send(.approval(prompt))
             try await waitForInk { controller.pendingApproval == prompt }
             try await waitForInk { bridge.lastConfirmedWindowIDs == controller.overlayWindowIDs }
@@ -1103,6 +1232,7 @@ final class InkOverlayKitTests: XCTestCase {
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: String])
             var expected = ["sessionId": prompt.sessionId, "id": prompt.id, "decision": decision.lowercased()]
             if let hash { expected["expectedRequestHash"] = hash }
+            if let scope { expected["expectedApprovalScope"] = scope }
             XCTAssertEqual(body, expected)
             try await Task.sleep(for: .milliseconds(100))
             XCTAssertEqual(fixture.approvalResponses.count, 1, "Decisions must never auto-retry")
@@ -1110,9 +1240,10 @@ final class InkOverlayKitTests: XCTestCase {
     }
 
     func testHostInkBridgeApprovalFailureReenablesExplicitRetryWithoutAutomaticReplay() async throws {
-        for (status, error) in [(500, nil), (200, URLError.Code.networkConnectionLost)] {
+        for (status, error) in [(400, nil), (401, nil), (403, nil), (404, nil), (500, nil),
+                                 (200, URLError.Code.networkConnectionLost)] {
             let fixture = makeHostInkFixture()
-            let controller = InkOverlayController(presentsPanels: false)
+            let controller = makeApprovalController()
             controller.isApplicationActive = { false }
             let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
                                        controller: controller, session: fixture.session)
@@ -1126,7 +1257,9 @@ final class InkOverlayKitTests: XCTestCase {
             allow.performClick(nil)
             XCTAssertFalse(allow.isEnabled)
             try await waitForInk { allow.isEnabled && fixture.approvalResponses.count == 1 }
-            XCTAssertEqual(approvalStatusText(controller), "Could not reach Amplifier — retry or open Amplifier")
+            XCTAssertEqual(approvalStatusText(controller), error != nil
+                ? "Could not reach Amplifier — retry or open Amplifier"
+                : "Amplifier rejected the response (HTTP \(status)) — open Amplifier")
             XCTAssertNotNil(controller.pendingApproval)
             try await Task.sleep(for: .milliseconds(150))
             XCTAssertEqual(fixture.approvalResponses.count, 1)
@@ -1134,6 +1267,41 @@ final class InkOverlayKitTests: XCTestCase {
             allow.performClick(nil) // Only a fresh human click may retry.
             try await waitForInk { controller.pendingApproval == nil && fixture.approvalResponses.count == 2 }
         }
+    }
+
+    func testHostInkBridgeApprovalConflictDisablesDecisionsUntilSSEClearButKeepsOpenAvailable() async throws {
+        let fixture = makeHostInkFixture()
+        let controller = makeApprovalController()
+        let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                   controller: controller, session: fixture.session)
+        defer { bridge.stop(); controller.shutdown(); fixture.close() }
+        var opened = 0
+        controller.onOpenAmplifier = { opened += 1 }
+        bridge.start()
+        try await waitForInk { bridge.isConnected }
+        fixture.setApprovalResponse(status: 409)
+        let prompt = approvalPrompt()
+        try fixture.send(.approval(prompt))
+        try await waitForInk { controller.pendingApproval != nil }
+        try approvalButton("Allow", controller: controller).performClick(nil)
+        let message = "Request changed or already handled — check Amplifier"
+        try await waitForInk { self.approvalStatusText(controller) == message }
+        XCTAssertEqual(controller.pendingApproval, prompt, "A conflict must never look like confirmed delivery")
+        try fixture.send(.approval(prompt)) // Replaying the old frame must not unlock its buttons.
+        try fixture.send(.status(.init(id: "replayed", text: "Replayed")))
+        try await waitForInk { controller.store.transientStatus?.id == "replayed" }
+        for title in ["Allow", "Deny"] {
+            let button = try approvalButton(title, controller: controller)
+            XCTAssertFalse(button.isEnabled)
+            _ = button.sendAction(button.action, to: button.target)
+        }
+        let open = try approvalButton("Open Amplifier", controller: controller)
+        XCTAssertTrue(open.isEnabled)
+        open.performClick(nil)
+        XCTAssertEqual(opened, 1)
+        XCTAssertEqual(fixture.approvalResponses.count, 1)
+        try fixture.send(.approval(nil))
+        try await waitForInk { controller.pendingApproval == nil }
     }
 
     func testHostInkBridgeApprovalRedirectNeverForwardsHostHeadersWithOwnedOrInjectedSession() async throws {
@@ -1160,7 +1328,7 @@ final class InkOverlayKitTests: XCTestCase {
         let injected = URLSession(configuration: .ephemeral) // Deliberately no redirect delegate.
         defer { injected.invalidateAndCancel() }
         for (index, session) in [nil, injected].enumerated() {
-            let controller = InkOverlayController(presentsPanels: false)
+            let controller = makeApprovalController()
             controller.isApplicationActive = { false }
             let bridge = HostInkBridge(configuration: .init(baseURL: baseURL,
                 headers: ["Authorization": "Bearer synthetic-test-token", "X-Amplifier-Client": "native-test-client"]),
@@ -1172,7 +1340,7 @@ final class InkOverlayKitTests: XCTestCase {
             button.performClick(nil)
             try await waitForInk { posts.value == index + 1 && button.isEnabled }
             XCTAssertNotNil(controller.pendingApproval, "A redirect is not confirmed delivery")
-            XCTAssertEqual(approvalStatusText(controller), "Could not reach Amplifier — retry or open Amplifier")
+            XCTAssertEqual(approvalStatusText(controller), "Amplifier rejected the response (HTTP 307) — open Amplifier")
             try await Task.sleep(for: .milliseconds(150))
             XCTAssertEqual(redirected.value, 0, "No decision or credentials may reach the redirect destination")
             XCTAssertEqual(posts.value, index + 1, "No automatic replay")
@@ -1181,7 +1349,7 @@ final class InkOverlayKitTests: XCTestCase {
 
     func testHostInkBridgeApprovalStaleResponseCannotClearChangedRequest() async throws {
         let fixture = makeHostInkFixture()
-        let controller = InkOverlayController(presentsPanels: false)
+        let controller = makeApprovalController()
         controller.isApplicationActive = { false }
         let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
                                    controller: controller, session: fixture.session)
@@ -1196,11 +1364,70 @@ final class InkOverlayKitTests: XCTestCase {
         let changed = approvalPrompt(hash: "new-request-hash")
         try fixture.send(.approval(changed))
         try await waitForInk { controller.pendingApproval == changed }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(fixture.cancelledPaths.contains("/api/ink/approval-respond"),
+                       "An SSE replacement retires presentation, not a sent decision")
         try fixture.completeApprovalResponse(status: 200)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(controller.pendingApproval, changed)
         XCTAssertTrue(try approvalButton("Allow", controller: controller).isEnabled)
         XCTAssertEqual(fixture.approvalResponses.count, 1)
+    }
+
+    func testHostInkBridgeSSEClearDoesNotCancelInFlightDecisionOrBlockNextPrompt() async throws {
+        let fixture = makeHostInkFixture()
+        let controller = makeApprovalController()
+        let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                   controller: controller, session: fixture.session)
+        defer { bridge.stop(); controller.shutdown(); fixture.close() }
+        bridge.start()
+        try await waitForInk { bridge.isConnected }
+        fixture.setApprovalResponse(status: 200, hold: true)
+        try fixture.send(.approval(approvalPrompt()))
+        try await waitForInk { controller.pendingApproval != nil }
+        try approvalButton("Allow", controller: controller).performClick(nil)
+        try await waitForInk { fixture.approvalResponses.count == 1 }
+        let originalResponse = try XCTUnwrap(HostInkProtocol.state.approvalResponse(fixture.url))
+        try fixture.send(.approval(nil))
+        try await waitForInk { controller.pendingApproval == nil }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(fixture.cancelledPaths.contains("/api/ink/approval-respond"))
+        let next = approvalPrompt(id: "next")
+        try fixture.send(.approval(next))
+        try await waitForInk { controller.pendingApproval == next }
+        try approvalButton("Deny", controller: controller).performClick(nil)
+        try await waitForInk { fixture.approvalResponses.count == 2 }
+        originalResponse.completeRegistration(status: 200)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(controller.pendingApproval, next)
+        XCTAssertFalse(try approvalButton("Allow", controller: controller).isEnabled,
+                       "An old completion cannot unlock or clear a newer in-flight response")
+        try fixture.completeApprovalResponse(status: 200)
+        try await waitForInk { controller.pendingApproval == nil && fixture.approvalResponses.count == 2 }
+    }
+
+    func testHostInkBridgeStopAndDisconnectStillCancelSupersededDecisionTasks() async throws {
+        for disconnect in [false, true] {
+            let fixture = makeHostInkFixture()
+            let controller = makeApprovalController()
+            let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
+                                       controller: controller, session: fixture.session)
+            defer { bridge.stop(); controller.shutdown(); fixture.close() }
+            bridge.start()
+            try await waitForInk { bridge.isConnected }
+            fixture.setApprovalResponse(status: 200, hold: true)
+            try fixture.send(.approval(approvalPrompt()))
+            try await waitForInk { controller.pendingApproval != nil }
+            try approvalButton("Allow", controller: controller).performClick(nil)
+            try await waitForInk { fixture.approvalResponses.count == 1 }
+            try fixture.send(.approval(nil))
+            try await waitForInk { controller.pendingApproval == nil }
+            XCTAssertFalse(fixture.cancelledPaths.contains("/api/ink/approval-respond"))
+            if disconnect { fixture.finishStream() }
+            else { bridge.stop() }
+            try await waitForInk { fixture.cancelledPaths.contains("/api/ink/approval-respond") }
+            XCTAssertNil(controller.pendingApproval)
+        }
     }
 
     func testHostInkBridgeStopAndDisconnectClearPendingApprovalWithoutReleaseOfLease() async throws {
@@ -1230,7 +1457,7 @@ final class InkOverlayKitTests: XCTestCase {
 
     func testHostInkBridgeStopRetiresInFlightApprovalAndReplayedRequestNeedsFreshClick() async throws {
         let fixture = makeHostInkFixture()
-        let controller = InkOverlayController(presentsPanels: false)
+        let controller = makeApprovalController()
         controller.isApplicationActive = { false }
         let bridge = HostInkBridge(configuration: .init(baseURL: fixture.url, headers: fixture.headers),
                                    controller: controller, session: fixture.session)
@@ -1245,6 +1472,7 @@ final class InkOverlayKitTests: XCTestCase {
         try await waitForInk { fixture.approvalResponses.count == 1 }
         bridge.stop()
         XCTAssertNil(controller.pendingApproval)
+        try await waitForInk { fixture.cancelledPaths.contains("/api/ink/approval-respond") }
         try fixture.completeApprovalResponse(status: 200)
         bridge.start()
         try await waitForInk { bridge.isConnected }
