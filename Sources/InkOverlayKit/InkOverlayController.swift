@@ -77,8 +77,18 @@ public final class InkOverlayController {
     public private(set) var canvasViews: [UInt32: InkCanvasView] = [:]
     public private(set) var toolbarPanel: NSPanel?
     public private(set) var statusPillPanel: NSPanel?
+    public private(set) var pendingApproval: InkApprovalPrompt?
+    public private(set) var approvalPanel: NSPanel?
+    private(set) var approvalRevision: UInt64 = 0
     public private(set) var activeDisplayID: UInt32?
 
+    public var onRespondApproval: ((_ approval: InkApprovalPrompt, _ decision: String) -> Void)?
+    public var onOpenAmplifier: (() -> Void)? = {
+        NSApp?.activate(ignoringOtherApps: true)
+    }
+    public var isApplicationActive: () -> Bool = { NSApp?.isActive ?? false } {
+        didSet { syncApprovalPresentation() }
+    }
     public var onModeChanged: ((InkControlMode) -> Void)?
     public var onStoreChanged: (() -> Void)?
     public var onMenuStateChanged: (() -> Void)?
@@ -87,6 +97,17 @@ public final class InkOverlayController {
     private var statusPillView: StatusPillView?
     private var statusExpiryTimer: Timer?
     private let screenObservation = ScreenObservation()
+    private let activeObservation = ScreenObservation()
+    private let inactiveObservation = ScreenObservation()
+    private var approvalTitle: NSTextField?
+    private var approvalTool: NSTextField?
+    private var approvalSummary: NSTextField?
+    private var approvalStatus: NSTextField?
+    private var approvalAllowButton: NSButton?
+    private var approvalDenyButton: NSButton?
+    private var approvalOpenButton: NSButton?
+    private var approvalSubmitting = false
+    private var approvalError: String?
     private let presentsPanels: Bool
     private var lastMode: InkControlMode = .clickThrough
     private struct MenuState: Equatable {
@@ -135,7 +156,11 @@ public final class InkOverlayController {
         }
     }
 
-    deinit { screenObservation.cancel() }
+    deinit {
+        screenObservation.cancel()
+        activeObservation.cancel()
+        inactiveObservation.cancel()
+    }
 
     /// Returns every active overlay, toolbar, and status pill window ID so Reach's
     /// `SCContentFilter(display:excludingWindows:)` can exclude them reliably.
@@ -149,6 +174,9 @@ public final class InkOverlayController {
         }
         if let statusPillPanel, statusPillPanel.windowNumber > 0 {
             ids.insert(statusPillPanel.windowNumber)
+        }
+        if let approvalPanel, approvalPanel.windowNumber > 0 {
+            ids.insert(approvalPanel.windowNumber)
         }
         if let extra = additionalOverlayWindowIDs?() {
             for id in extra where id > 0 { ids.insert(id) }
@@ -221,6 +249,7 @@ public final class InkOverlayController {
             positionToolbarPanel(forDisplayID: activeDisplayID)
         }
         positionStatusPillPanel()
+        positionApprovalPanel()
     }
 
     @discardableResult
@@ -245,8 +274,26 @@ public final class InkOverlayController {
     }
 
     public func apply(event: InkEvent) {
-        store.applyWireEvent(event)
+        if case .approval(let prompt) = event {
+            let valid = prompt.flatMap { $0.isValid ? $0 : nil }
+            // Replaying an unchanged frame must not unlock an in-flight decision.
+            if valid != pendingApproval {
+                approvalRevision &+= 1
+                pendingApproval = valid
+                approvalSubmitting = false
+                approvalError = nil
+            }
+        } else {
+            store.applyWireEvent(event)
+        }
         syncPresentation()
+    }
+
+    public func setApprovalSubmissionState(requestID: String, submitting: Bool, errorMessage: String? = nil) {
+        guard pendingApproval?.id == requestID else { return }
+        approvalSubmitting = submitting
+        approvalError = errorMessage
+        syncApprovalPresentation()
     }
 
     public func apply(eventData: Data) throws {
@@ -304,6 +351,23 @@ public final class InkOverlayController {
         statusPillPanel?.close()
         statusPillPanel = nil
         statusPillView = nil
+        activeObservation.cancel()
+        inactiveObservation.cancel()
+        approvalPanel?.orderOut(nil)
+        approvalPanel?.close()
+        approvalPanel = nil
+        pendingApproval = nil
+        approvalRevision &+= 1
+        approvalTitle = nil
+        approvalTool = nil
+        approvalSummary = nil
+        approvalStatus = nil
+        approvalAllowButton = nil
+        approvalDenyButton = nil
+        approvalOpenButton = nil
+        approvalSubmitting = false
+        approvalError = nil
+        onRespondApproval = nil
     }
 
     // MARK: - Presentation Sync
@@ -354,6 +418,7 @@ public final class InkOverlayController {
         }
 
         syncStatusPill()
+        syncApprovalPresentation()
 
         if lastMode != store.mode {
             lastMode = store.mode
@@ -396,6 +461,169 @@ public final class InkOverlayController {
                 }
             }
         }
+    }
+
+    // MARK: - Background approval
+
+    /// Kept separate from window ordering so offscreen tests exercise the same gate.
+    var shouldShowApprovalPanel: Bool {
+        pendingApproval != nil && !isApplicationActive() && !store.controlLeaseActive
+    }
+
+    private func syncApprovalPresentation() {
+        if pendingApproval != nil { ensureApprovalPanel() }
+        guard let panel = approvalPanel else { return }
+        panel.sharingType = .none
+        // Synchronous with lease application, before the bridge acknowledges it.
+        panel.ignoresMouseEvents = !shouldShowApprovalPanel
+        if let approval = pendingApproval {
+            approvalTitle?.stringValue = String(approval.title.prefix(160))
+            approvalTool?.stringValue = String((approval.tool ?? "").prefix(64))
+            approvalTool?.isHidden = approval.tool?.isEmpty != false
+            approvalSummary?.stringValue = String(approval.prompt.prefix(800))
+            approvalStatus?.stringValue = approvalSubmitting ? "Sending decision…" : (approvalError ?? "")
+            approvalStatus?.textColor = approvalError == nil ? .secondaryLabelColor : .systemOrange
+            approvalAllowButton?.isEnabled = !approvalSubmitting && approval.options.contains("allow")
+            approvalDenyButton?.isEnabled = !approvalSubmitting && approval.options.contains("deny")
+        }
+        if shouldShowApprovalPanel {
+            if !panel.isVisible { positionApprovalPanel() }
+            if presentsPanels { panel.orderFrontRegardless() }
+        } else {
+            panel.orderOut(nil)
+        }
+    }
+
+    private func positionApprovalPanel() {
+        guard let panel = approvalPanel else { return }
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+            ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2,
+                                     y: max(visible.minY, visible.maxY - 64 - panel.frame.height)))
+    }
+
+    private func ensureApprovalPanel() {
+        guard approvalPanel == nil else { return }
+        let frame = NSRect(x: 0, y: 0, width: 380, height: 206)
+        let panel = InkOverlayPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                                    backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.sharingType = .none
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.isMovableByWindowBackground = true
+        panel.isReleasedWhenClosed = false
+        panel.setAccessibilityLabel("Amplifier approval")
+
+        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 16
+        effect.layer?.masksToBounds = true
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        effect.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -16),
+            stack.topAnchor.constraint(equalTo: effect.topAnchor, constant: 16),
+            stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -16)
+        ])
+
+        let badge = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.shield.fill",
+                                              accessibilityDescription: "Decision required") ?? NSImage())
+        badge.contentTintColor = .systemOrange
+        badge.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let title = NSTextField(labelWithString: "")
+        title.font = .systemFont(ofSize: 14, weight: .bold)
+        title.textColor = .labelColor
+        title.lineBreakMode = .byTruncatingTail
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let tool = NSTextField(labelWithString: "")
+        tool.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        tool.textColor = .secondaryLabelColor
+        tool.lineBreakMode = .byTruncatingTail
+        tool.wantsLayer = true
+        tool.layer?.cornerRadius = 4
+        tool.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+        tool.widthAnchor.constraint(lessThanOrEqualToConstant: 100).isActive = true
+        let header = NSStackView(views: [badge, title, tool])
+        header.spacing = 8
+        header.alignment = .centerY
+
+        let summary = NSTextField(wrappingLabelWithString: "")
+        summary.font = .systemFont(ofSize: 13)
+        summary.textColor = .labelColor
+        summary.maximumNumberOfLines = 4
+        summary.lineBreakMode = .byTruncatingTail
+        let status = NSTextField(wrappingLabelWithString: "")
+        status.font = .systemFont(ofSize: 11)
+        status.maximumNumberOfLines = 2
+        status.lineBreakMode = .byTruncatingTail
+        status.setAccessibilityIdentifier("approval-status")
+        let allow = NSButton(title: "Allow", target: self, action: #selector(allowApproval))
+        allow.bezelStyle = .rounded
+        allow.bezelColor = .controlAccentColor
+        let deny = NSButton(title: "Deny", target: self, action: #selector(denyApproval))
+        deny.bezelStyle = .rounded
+        let open = NSButton(title: "Open Amplifier", target: self, action: #selector(openAmplifier))
+        open.isBordered = false
+        open.contentTintColor = .linkColor
+        open.font = .systemFont(ofSize: 11)
+        let actions = NSStackView(views: [allow, deny, NSView(), open])
+        actions.spacing = 8
+        actions.alignment = .centerY
+        for row in [header, summary, status, actions] {
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        header.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        summary.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        status.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        actions.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        panel.contentView = effect
+        approvalTitle = title
+        approvalTool = tool
+        approvalSummary = summary
+        approvalStatus = status
+        approvalAllowButton = allow
+        approvalDenyButton = deny
+        approvalOpenButton = open
+        approvalPanel = panel
+        positionApprovalPanel()
+        for (name, observation) in [
+            (NSApplication.didBecomeActiveNotification, activeObservation),
+            (NSApplication.didResignActiveNotification, inactiveObservation)
+        ] {
+            observation.token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated { self?.syncApprovalPresentation() }
+            }
+        }
+    }
+
+    private func respondApproval(_ decision: String) {
+        guard shouldShowApprovalPanel, !approvalSubmitting, let approval = pendingApproval,
+              approval.options.contains(decision), let onRespondApproval else { return }
+        setApprovalSubmissionState(requestID: approval.id, submitting: true)
+        onRespondApproval(approval, decision)
+    }
+
+    @objc private func allowApproval() { respondApproval("allow") }
+    @objc private func denyApproval() { respondApproval("deny") }
+    @objc private func openAmplifier() {
+        guard !store.controlLeaseActive else { return }
+        onOpenAmplifier?()
     }
 
     // MARK: - Panel Builders

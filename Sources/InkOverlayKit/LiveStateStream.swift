@@ -153,6 +153,8 @@ public enum LiveStreamEvent: Equatable, Sendable {
     public static func decode(from message: SSEMessage) -> LiveStreamEvent {
         let decoder = InkCodec.makeDecoder()
         if let data = message.data.data(using: .utf8) {
+            // Includes ink.approval (and its explicit null clear). Unknown future
+            // frames still fall through to stateUpdate without breaking the stream.
             if let inkEvent = try? decoder.decode(InkEvent.self, from: data) {
                 return .ink(inkEvent, id: message.id)
             }
