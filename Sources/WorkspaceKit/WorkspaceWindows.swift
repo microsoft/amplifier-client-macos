@@ -57,6 +57,11 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     private var restartCommitted = false
     private var cancellingRestart = false
     public var restarting: Bool { restartRequest != nil || cancellingRestart }
+    public private(set) var webInspectorEnabled = false
+    public func setWebInspectorEnabled(_ enabled: Bool) {
+        webInspectorEnabled = enabled
+        windows.forEach { $0.setWebInspectorEnabled(enabled) }
+    }
     /// Availability is supplied by the native owner, never a page or URL.
     public var localMaintenance: ((RegisteredService) -> Bool)?
     let fetchProfileIdentifiers: @MainActor () async -> [UUID]
@@ -960,7 +965,8 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         let reusable = reuseEmpty ? emptyWindow?.window : nil
         if reuseEmpty { emptyWindow?.window = nil; emptyWindow = nil; emptySettings = nil }
         let controller = WorkspaceWindow(destination: destination, configuration: configuration,
-                                         window: reusable, makeLocalSettings: makeLocalSettings, viewID: viewID)
+                                         window: reusable, makeLocalSettings: makeLocalSettings, viewID: viewID,
+                                         webInspectorEnabled: webInspectorEnabled)
         controller.localMaintenance = { [weak self] service in self?.localMaintenance?(service) == true }
         controller.canClose = { [weak self] in self?.restarting != true || self?.restartCommitted == true }
         controller.onVoicePTTInvalidation = { [weak self, weak controller] in
@@ -1018,6 +1024,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     private var pages: [String: WorkspacePage] = [:]
     private var retiredDownloadPages: [WorkspacePage] = []
     private var active: WorkspacePage
+    private var webInspectorEnabled: Bool
     private(set) var closed = false
     var purpose = Purpose.work
     var destination: WorkspaceDestination { active.destination }
@@ -1116,7 +1123,8 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         purpose = state.reset ? .reset : .work
         for saved in state.views where !pages.values.contains(where: { $0.restart.id == saved.id }) {
             guard let destination = saved.destination(in: services) else { continue }
-            let page = WorkspacePage(destination: destination, settingsSupported: makeLocalSettings != nil, viewID: saved.id)
+            let page = WorkspacePage(destination: destination, settingsSupported: makeLocalSettings != nil, viewID: saved.id,
+                                     webInspectorEnabled: webInspectorEnabled)
             page.owner = self; pages[destination.profileKey] = page
         }
         let old = active
@@ -1146,9 +1154,12 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
                            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
     init(destination: WorkspaceDestination, configuration: WKWebViewConfiguration? = nil,
-         window suppliedWindow: NSWindow? = nil, makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)? = nil, viewID: String? = nil) {
+         window suppliedWindow: NSWindow? = nil, makeLocalSettings: ((NSWindow) -> WorkspaceLocalSettings)? = nil, viewID: String? = nil,
+         webInspectorEnabled: Bool = false) {
         self.makeLocalSettings = makeLocalSettings
-        active = WorkspacePage(destination: destination, configuration: configuration, settingsSupported: makeLocalSettings != nil, viewID: viewID)
+        self.webInspectorEnabled = webInspectorEnabled
+        active = WorkspacePage(destination: destination, configuration: configuration, settingsSupported: makeLocalSettings != nil, viewID: viewID,
+                               webInspectorEnabled: webInspectorEnabled)
         let window = suppliedWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 800),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: window); active.owner = self; pages[destination.profileKey] = active
@@ -1166,6 +1177,11 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         attachPage()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    func setWebInspectorEnabled(_ enabled: Bool) {
+        webInspectorEnabled = enabled
+        pages.values.forEach { $0.webView.isInspectable = enabled }
+        retiredDownloadPages.forEach { $0.webView.isInspectable = enabled }
+    }
     var hasActiveDownloads: Bool {
         pages.values.contains(where: \.hasActiveDownloads) || retiredDownloadPages.contains(where: \.hasActiveDownloads)
     }
@@ -1329,7 +1345,8 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
             if let replaced = pages[target.profileKey], replaced.hasActiveDownloads {
                 retiredDownloadPages.append(replaced)
             }
-            active = WorkspacePage(destination: target, settingsSupported: makeLocalSettings != nil); active.owner = self
+            active = WorkspacePage(destination: target, settingsSupported: makeLocalSettings != nil,
+                                   webInspectorEnabled: webInspectorEnabled); active.owner = self
             pages[target.profileKey] = active; active.webView.load(URLRequest(url: target.url))
         }
         NSLayoutConstraint.deactivate(webConstraints); webTop?.isActive = false; previous.webView.removeFromSuperview()
@@ -1543,7 +1560,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         webView.removeFromSuperview()
         replacedDownloadFailures.removeAll(); downloadFailure = nil
     }
-    init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil, settingsSupported: Bool = false, viewID: String? = nil) {
+    init(destination: WorkspaceDestination, configuration supplied: WKWebViewConfiguration? = nil, settingsSupported: Bool = false, viewID: String? = nil, webInspectorEnabled: Bool = false) {
         self.destination = destination
         restart = viewID.map(WorkspaceViewRestart.init(id:)) ?? WorkspaceViewRestart()
         chrome = WorkspaceChrome(origin: destination.url, settingsSupported: settingsSupported)
@@ -1553,6 +1570,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         configuration.userContentController.addUserScript(WorkspaceLaunch.script(origin: destination.url))
         restart.install(in: configuration, destination: destination)
         webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.isInspectable = webInspectorEnabled
         super.init(); chrome.page = self; webView.navigationDelegate = self; webView.uiDelegate = self
         if settingsSupported {
             let bridge = WorkspaceSettingsBridge(documentURL: destination.url,

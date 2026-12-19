@@ -132,6 +132,14 @@ enum Keychain {
     private var noticeOptions: TempoNoticeMenu?
     private var companionViewMenuItem: NSMenuItem?
     private let editInkMenuItems = NSHashTable<NSMenuItem>.weakObjects()
+    private let webInspectorMenuItems = NSHashTable<NSMenuItem>.weakObjects()
+    private let webInspectorEnvironmentOverride = WebInspectorPolicy.environmentOverride()
+    private var webInspectorEnabled: Bool {
+        webInspectorEnvironmentOverride ?? defaults.bool(forKey: WebInspectorPolicy.defaultsKey)
+    }
+    private var webInspectorLocked: Bool {
+        webInspectorEnvironmentOverride != nil || defaults.objectIsForced(forKey: WebInspectorPolicy.defaultsKey)
+    }
     private lazy var inkOverlay = InkOverlayController()
     private lazy var voicePill = VoiceOverlayPillController()
     private var lastVoiceHUDState: WorkspaceVoiceHUDState = .hidden
@@ -159,6 +167,7 @@ enum Keychain {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         installApplicationMenu()
+        workspaces.setWebInspectorEnabled(webInspectorEnabled)
         workspaces.manageConnections = { [weak self] in self?.showServiceSettings() }
         workspaces.makeLocalSettings = { [unowned self] window in self.makeSettings(in: window) }
         workspaces.localMaintenance = { [weak self] service in
@@ -423,6 +432,11 @@ enum Keychain {
         menu.autoenablesItems = false
         menu.addItem(withTitle: "Connection Details…", action: #selector(showConnectionDetails), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Repair This Mac…", action: #selector(repairThisMac), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        let inspector = menu.addItem(withTitle: "Allow Safari Web Inspector", action: #selector(toggleWebInspector), keyEquivalent: "")
+        inspector.target = self
+        webInspectorMenuItems.add(inspector)
+        refreshWebInspectorMenuItems()
         if includeServiceControls {
             let commands = localServiceActions
             if !commands.isEmpty { menu.addItem(.separator()) }
@@ -432,6 +446,37 @@ enum Keychain {
             }
         }
         return menu
+    }
+    private func refreshWebInspectorMenuItems() {
+        let enabled = webInspectorEnabled
+        let locked = webInspectorLocked
+        let title: String
+        if webInspectorEnvironmentOverride != nil {
+            title = "Allow Safari Web Inspector (via environment)"
+        } else if defaults.objectIsForced(forKey: WebInspectorPolicy.defaultsKey) {
+            title = "Allow Safari Web Inspector (managed)"
+        } else {
+            title = "Allow Safari Web Inspector"
+        }
+        for item in webInspectorMenuItems.allObjects {
+            item.title = title
+            item.state = enabled ? .on : .off
+            item.isEnabled = !locked
+        }
+    }
+    @objc private func toggleWebInspector() {
+        guard !webInspectorLocked else {
+            refreshWebInspectorMenuItems()
+            return
+        }
+        let next = !webInspectorEnabled
+        WebInspectorPolicy.setEnabled(next, in: defaults)
+        // Always apply the effective read-back policy so managed preferences or
+        // launch arguments can never leave live web views out of sync with the menu.
+        let effective = webInspectorEnabled
+        workspaces.setWebInspectorEnabled(effective)
+        allSettings.forEach { $0.setWebInspectorEnabled(effective) }
+        refreshWebInspectorMenuItems()
     }
     func applicationWillTerminate(_ notification: Notification) {
         pttHotkeys.unregisterAll() // A held shortcut cancels; it must never commit on quit.
@@ -2075,6 +2120,9 @@ enum Keychain {
             return !inkOverlay.store.controlLeaseActive
         case #selector(copyInkOverlay), #selector(clearInkOverlay):
             return !inkOverlay.store.items.isEmpty
+        case #selector(toggleWebInspector):
+            refreshWebInspectorMenuItems()
+            return !webInspectorLocked
         default:
             return true
         }
@@ -2383,7 +2431,7 @@ enum Keychain {
                     state.onSnapshot = { [weak self] state, value, client in self?.receive(value, client: client, state: state) }
                     state.onChange = { [weak self] in self?.rebuildMenu() }
                     self.start(state); self.rebuildMenu()
-                })
+                }, webInspectorEnabled: webInspectorEnabled)
         requestedSettings = content; content.containingWindow = window
         settingsContents.setObject(content, forKey: window)
         updateSettingsServices(); updateLocalPresentation()

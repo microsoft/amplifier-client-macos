@@ -2096,6 +2096,52 @@ import ClientCore
         }
         XCTAssertEqual(reads, 2)
     }
+
+    func testWebInspectorToggleIsOffByDefaultAndUpdatesOpenAndNewPages() throws {
+        _ = NSApplication.shared
+        let first = try RegisteredService(address: "https://first.example.test", name: "First")
+        let second = try RegisteredService(address: "https://second.example.test", name: "Second")
+        let manager = WorkspaceWindows()
+        manager.update([first, second])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+
+        XCTAssertFalse(manager.webInspectorEnabled)
+        manager.open(first)
+        let firstWindow = try XCTUnwrap(owned().first)
+        XCTAssertFalse(firstWindow.webView.isInspectable, "WKWebView must not be inspectable by default")
+
+        // Enabling live updates existing windows, retained pages created on computer switch, and new windows.
+        let initialWebView = firstWindow.webView
+        manager.setWebInspectorEnabled(true)
+        XCTAssertTrue(manager.webInspectorEnabled)
+        XCTAssertTrue(initialWebView.isInspectable)
+
+        firstWindow.select(second)
+        let switchedWebView = firstWindow.webView
+        XCTAssertFalse(switchedWebView === initialWebView, "Switching computers must present a distinct page")
+        XCTAssertEqual(firstWindow.retainedPages.count, 2)
+        XCTAssertTrue(switchedWebView.isInspectable)
+
+        manager.open(first, newWindow: true)
+        let secondWindow = try XCTUnwrap(owned().first { $0 !== firstWindow })
+        XCTAssertTrue(secondWindow.webView.isInspectable)
+
+        // Disabling live turns off inspection across all open windows and their retained pages.
+        manager.setWebInspectorEnabled(false)
+        XCTAssertFalse(manager.webInspectorEnabled)
+        XCTAssertFalse(initialWebView.isInspectable)
+        XCTAssertFalse(switchedWebView.isInspectable)
+        for window in owned() {
+            for page in window.retainedPages {
+                XCTAssertFalse(page.webView.isInspectable)
+            }
+        }
+    }
 }
 
 @MainActor private final class DocumentLoad: NSObject, WKNavigationDelegate {
