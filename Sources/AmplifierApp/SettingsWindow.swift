@@ -13,6 +13,7 @@ enum ConnectionAction { case pause, resume, forget }
 /// shared client presentation; native sheets collect credentials at action time.
 @MainActor final class SettingsContent: NSObject, WKNavigationDelegate {
     let view: WKWebView
+    func setWebInspectorEnabled(_ enabled: Bool) { view.isInspectable = enabled }
     var window: NSWindow? { view.window ?? containingWindow }
     weak var containingWindow: NSWindow?
     var changed: (() -> Void)?
@@ -61,7 +62,7 @@ enum ConnectionAction { case pause, resume, forget }
     private let connect: (String, String, String) throws -> Void
 
     init(defaults: UserDefaults, recoveryPath: String?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, checkDesktopUpdateSilently: (() -> Void)? = nil, checkAmplifierUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, canCheckSilently: Bool, available: Bool, automatic: Bool?, summary: String))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, updateAmplifier: (() -> Void)? = nil, maintenanceState: (() -> (summary: String, canUpdate: Bool))? = nil, connect: @escaping (String, String, String) throws -> Void, rendererURL: URL? = nil) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, checkDesktopUpdateSilently: (() -> Void)? = nil, checkAmplifierUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, canCheckSilently: Bool, available: Bool, automatic: Bool?, summary: String))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, updateAmplifier: (() -> Void)? = nil, maintenanceState: (() -> (summary: String, canUpdate: Bool))? = nil, connect: @escaping (String, String, String) throws -> Void, rendererURL: URL? = nil, webInspectorEnabled: Bool = false) {
         self.defaults = defaults
         self.preferenceChanged = preferenceChanged; self.connectionAction = connectionAction
         self.selectService = selectService; self.renameService = renameService; self.manageDevices = manageDevices
@@ -75,6 +76,7 @@ enum ConnectionAction { case pause, resume, forget }
         self.rendererURL = rendererURL ?? Bundle.main.resourceURL?.appendingPathComponent("Settings/native-settings.html")
         let configuration = WKWebViewConfiguration(); configuration.websiteDataStore = .nonPersistent()
         view = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 680), configuration: configuration)
+        view.isInspectable = webInspectorEnabled
         super.init()
         view.setAccessibilityLabel("Amplifier Settings"); view.navigationDelegate = self
         if recoveryPath != nil { notice = "Saved messages need recovery. Open View → Saved messages." }

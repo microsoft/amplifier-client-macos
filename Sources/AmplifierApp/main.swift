@@ -132,6 +132,8 @@ enum Keychain {
     private var noticeOptions: TempoNoticeMenu?
     private var companionViewMenuItem: NSMenuItem?
     private let editInkMenuItems = NSHashTable<NSMenuItem>.weakObjects()
+    private let webInspectorMenuItems = NSHashTable<NSMenuItem>.weakObjects()
+    private var webInspectorEnabled: Bool { WebInspectorPolicy.isEnabled(defaults: defaults) }
     private lazy var inkOverlay = InkOverlayController()
     private lazy var voicePill = VoiceOverlayPillController()
     private var lastVoiceHUDState: WorkspaceVoiceHUDState = .hidden
@@ -159,6 +161,7 @@ enum Keychain {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         installApplicationMenu()
+        workspaces.setWebInspectorEnabled(webInspectorEnabled)
         workspaces.manageConnections = { [weak self] in self?.showServiceSettings() }
         workspaces.makeLocalSettings = { [unowned self] window in self.makeSettings(in: window) }
         workspaces.localMaintenance = { [weak self] service in
@@ -423,6 +426,11 @@ enum Keychain {
         menu.autoenablesItems = false
         menu.addItem(withTitle: "Connection Details…", action: #selector(showConnectionDetails), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Repair This Mac…", action: #selector(repairThisMac), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        let inspector = menu.addItem(withTitle: "Allow Safari Web Inspector", action: #selector(toggleWebInspector), keyEquivalent: "")
+        inspector.target = self
+        webInspectorMenuItems.add(inspector)
+        refreshWebInspectorMenuItems()
         if includeServiceControls {
             let commands = localServiceActions
             if !commands.isEmpty { menu.addItem(.separator()) }
@@ -432,6 +440,26 @@ enum Keychain {
             }
         }
         return menu
+    }
+    private func refreshWebInspectorMenuItems() {
+        let override = WebInspectorPolicy.environmentOverride()
+        let enabled = override ?? defaults.bool(forKey: WebInspectorPolicy.defaultsKey)
+        for item in webInspectorMenuItems.allObjects {
+            item.title = override == nil ? "Allow Safari Web Inspector" : "Allow Safari Web Inspector (via environment)"
+            item.state = enabled ? .on : .off
+            item.isEnabled = override == nil
+        }
+    }
+    @objc private func toggleWebInspector() {
+        guard WebInspectorPolicy.environmentOverride() == nil else {
+            refreshWebInspectorMenuItems()
+            return
+        }
+        let next = !defaults.bool(forKey: WebInspectorPolicy.defaultsKey)
+        WebInspectorPolicy.setEnabled(next, in: defaults)
+        workspaces.setWebInspectorEnabled(next)
+        allSettings.forEach { $0.setWebInspectorEnabled(next) }
+        refreshWebInspectorMenuItems()
     }
     func applicationWillTerminate(_ notification: Notification) {
         pttHotkeys.unregisterAll() // A held shortcut cancels; it must never commit on quit.
@@ -2383,7 +2411,7 @@ enum Keychain {
                     state.onSnapshot = { [weak self] state, value, client in self?.receive(value, client: client, state: state) }
                     state.onChange = { [weak self] in self?.rebuildMenu() }
                     self.start(state); self.rebuildMenu()
-                })
+                }, webInspectorEnabled: webInspectorEnabled)
         requestedSettings = content; content.containingWindow = window
         settingsContents.setObject(content, forKey: window)
         updateSettingsServices(); updateLocalPresentation()

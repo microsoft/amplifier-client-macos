@@ -2096,6 +2096,46 @@ import ClientCore
         }
         XCTAssertEqual(reads, 2)
     }
+
+    func testWebInspectorToggleIsOffByDefaultAndUpdatesOpenAndNewPages() throws {
+        _ = NSApplication.shared
+        let first = try RegisteredService(address: "https://first.example.test", name: "First")
+        let second = try RegisteredService(address: "https://second.example.test", name: "Second")
+        let manager = WorkspaceWindows()
+        manager.update([first, second])
+        let prior = Set(NSApp.windows.map(ObjectIdentifier.init))
+        func owned() -> [WorkspaceWindow] {
+            NSApp.windows.filter { !prior.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.windowController as? WorkspaceWindow }
+        }
+        defer { owned().forEach { $0.close() } }
+
+        XCTAssertFalse(manager.webInspectorEnabled)
+        manager.open(first)
+        let firstWindow = try XCTUnwrap(owned().first)
+        XCTAssertFalse(firstWindow.webView.isInspectable, "WKWebView must not be inspectable by default")
+
+        // Enabling live updates existing windows, retained pages created on computer switch, and new windows.
+        manager.setWebInspectorEnabled(true)
+        XCTAssertTrue(manager.webInspectorEnabled)
+        XCTAssertTrue(firstWindow.webView.isInspectable)
+
+        firstWindow.select(second)
+        XCTAssertTrue(firstWindow.webView.isInspectable)
+
+        manager.open(first, newWindow: true)
+        let secondWindow = try XCTUnwrap(owned().first { $0 !== firstWindow })
+        XCTAssertTrue(secondWindow.webView.isInspectable)
+
+        // Disabling live turns off inspection across all open windows and their retained pages.
+        manager.setWebInspectorEnabled(false)
+        XCTAssertFalse(manager.webInspectorEnabled)
+        for window in owned() {
+            for page in window.retainedPages {
+                XCTAssertFalse(page.webView.isInspectable)
+            }
+        }
+    }
 }
 
 @MainActor private final class DocumentLoad: NSObject, WKNavigationDelegate {
