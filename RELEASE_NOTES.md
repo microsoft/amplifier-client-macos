@@ -1,3 +1,18 @@
+# Amplifier for Mac 0.1.37
+
+Adds a floating, non-activating **Approve / Deny** overlay when Amplifier is in
+the background so you can review ordinary tool permission prompts right over
+Safari, TextEdit, or other apps without switching windows. The panel hides
+automatically whenever Amplifier is foregrounded or a desktop control lease is
+active, enforces a short arming delay on appearance and prompt swaps to prevent
+accidental double-clicks, stays excluded from screen captures, and sends
+hash- and scope-fenced responses directly over loopback.
+
+Includes the updated Amplifier host bootstrap with Desktop Copilot visual loop
+guidance, automatic user-takeover platters and mandatory visual re-observation
+gates, and voice-reflex takeover recovery. Your existing chats, settings and
+saved connections stay in place.
+
 # Amplifier for Mac 0.1.36
 
 Adds rich native screen-ink editing and multi-display polish: a translucent
