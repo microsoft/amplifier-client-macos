@@ -437,6 +437,36 @@ public struct InkCopyPayload: Codable, Equatable, Sendable {
     }
 }
 
+/// A host-owned decision request. Presentation does not itself grant permission.
+public struct InkApprovalPrompt: Codable, Equatable, Sendable {
+    public var sessionId: String
+    public var id: String
+    public var title: String
+    public var prompt: String
+    public var tool: String?
+    public var options: [String]
+    public var requestHash: String?
+    public var approvalScope: String?
+
+    public init(sessionId: String, id: String, title: String, prompt: String,
+                tool: String? = nil, options: [String], requestHash: String? = nil,
+                approvalScope: String? = nil) {
+        self.sessionId = sessionId
+        self.id = id
+        self.title = title
+        self.prompt = prompt
+        self.tool = tool
+        self.options = options
+        self.requestHash = requestHash
+        self.approvalScope = approvalScope
+    }
+
+    public var isValid: Bool {
+        [sessionId, id, title].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            && !options.isEmpty
+    }
+}
+
 public enum InkEvent: Codable, Equatable, Sendable {
     case upsert(InkItem)
     case remove(id: String)
@@ -444,6 +474,7 @@ public enum InkEvent: Codable, Equatable, Sendable {
     case status(TransientStatus?)
     case mode(InkControlMode)
     case lease(active: Bool, generation: Int? = nil)
+    case approval(InkApprovalPrompt?)
 
     public var eventType: String {
         switch self {
@@ -453,11 +484,12 @@ public enum InkEvent: Codable, Equatable, Sendable {
         case .status: return "ink.status"
         case .mode: return "ink.mode"
         case .lease: return "ink.lease"
+        case .approval: return "ink.approval"
         }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case type, item, id, status, mode, active, generation
+        case type, item, id, status, mode, active, generation, approval
     }
 
     public init(from decoder: Decoder) throws {
@@ -477,6 +509,10 @@ public enum InkEvent: Codable, Equatable, Sendable {
         case "ink.lease":
             self = .lease(active: try c.decode(Bool.self, forKey: .active),
                           generation: try c.decodeIfPresent(Int.self, forKey: .generation))
+        case "ink.approval":
+            // A malformed replacement must retire the old actionable request,
+            // not leave its buttons live because this frame was skipped.
+            self = .approval(try? c.decode(InkApprovalPrompt.self, forKey: .approval))
         default:
             throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "Unknown InkEvent type: \(type)")
         }
@@ -503,6 +539,9 @@ public enum InkEvent: Codable, Equatable, Sendable {
         case .lease(let active, let generation):
             try c.encode(active, forKey: .active)
             try c.encodeIfPresent(generation, forKey: .generation)
+        case .approval(let approval):
+            if let approval { try c.encode(approval, forKey: .approval) }
+            else { try c.encodeNil(forKey: .approval) }
         }
     }
 }
@@ -1026,6 +1065,9 @@ public final class InkStore {
         case .lease(let active, _):
             setControlLeaseActive(active)
             return true
+        case .approval:
+            // Decision presentation belongs to the controller, never persistent ink.
+            return false
         }
     }
 

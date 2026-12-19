@@ -41,6 +41,8 @@ public final class HostInkBridge {
     private var refreshTask: Task<Void, Never>?
     private var registrationTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
+    private var approvalTasks: [UUID: Task<Void, Never>] = [:]
+    private var approvalTaskID: UUID?
     private var generation: UInt64 = 0
     private var registrationGeneration: UInt64 = 0
     private var started = false
@@ -73,6 +75,7 @@ public final class HostInkBridge {
         refreshTask?.cancel()
         registrationTask?.cancel()
         retryTask?.cancel()
+        for task in approvalTasks.values { task.cancel() }
         if ownsSession { session.invalidateAndCancel() }
     }
 
@@ -81,6 +84,9 @@ public final class HostInkBridge {
         started = true
         generation &+= 1
         let expected = generation
+        controller.onRespondApproval = { [weak self] approval, decision in
+            self?.respondToApproval(approval, decision: decision)
+        }
         let (events, continuation) = AsyncStream<LiveStreamEvent>.makeStream()
         self.continuation = continuation
         // One consumer preserves lease/event ordering across the actor hop.
@@ -102,6 +108,9 @@ public final class HostInkBridge {
         eventsTask?.cancel()
         eventsTask = nil
         isConnected = false
+        cancelApprovalTasks()
+        controller.onRespondApproval = nil
+        controller.apply(event: .approval(nil))
         cancelRegistration()
         lastConfirmedWindowIDs = nil
         // Only an explicit retirement of this host releases a stale lease.
@@ -129,6 +138,8 @@ public final class HostInkBridge {
         case .disconnected:
             isConnected = false
             cancelRegistration()
+            cancelApprovalTasks()
+            controller.apply(event: .approval(nil))
         case .ink(let inkEvent, _):
             switch inkEvent {
             case .upsert(let item):
@@ -146,6 +157,14 @@ public final class HostInkBridge {
                 // click-through before the host can receive this acknowledgment.
                 controller.setControlLeaseActive(active)
                 if let generation { acknowledgeLease(generation: generation) }
+            case .approval(let prompt):
+                let revision = controller.approvalRevision
+                controller.apply(event: .approval(prompt))
+                if controller.approvalRevision != revision {
+                    // A sent decision may already be committing on the host.
+                    // Retire only its presentation fence, not the URLSession task.
+                    approvalTaskID = nil
+                }
             default:
                 controller.apply(event: inkEvent)
             }
@@ -153,6 +172,70 @@ public final class HostInkBridge {
         case .stateUpdate:
             break
         }
+    }
+
+    private func respondToApproval(_ approval: InkApprovalPrompt, decision: String) {
+        guard started, isConnected, controller.pendingApproval == approval,
+              ["allow", "deny"].contains(decision), approval.options.contains(decision) else { return }
+        guard approvalTaskID == nil else { return }
+        let taskID = UUID()
+        approvalTaskID = taskID
+        let expected = generation
+        let revision = controller.approvalRevision
+        var request = URLRequest(url: configuration.baseURL.appendingPathComponent("api/ink/approval-respond"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        for (key, value) in configuration.headers { request.setValue(value, forHTTPHeaderField: key) }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body = ["sessionId": approval.sessionId, "id": approval.id, "decision": decision]
+        if let hash = approval.requestHash { body["expectedRequestHash"] = hash }
+        if let scope = approval.approvalScope { body["expectedApprovalScope"] = scope }
+        request.httpBody = try? JSONEncoder().encode(body)
+        let session = self.session
+        approvalTasks[taskID] = Task { [weak self] in
+            let status: Int?
+            let transportFailed: Bool
+            do {
+                // Also enforce the trusted-host policy for injected sessions.
+                let (_, response) = try await session.data(for: request, delegate: InkHostNoRedirects())
+                status = (response as? HTTPURLResponse)?.statusCode
+                transportFailed = false
+            } catch {
+                status = nil
+                transportFailed = true
+            }
+            guard let self else { return }
+            self.approvalTasks.removeValue(forKey: taskID)
+            guard !Task.isCancelled, self.started, self.generation == expected,
+                  self.approvalTaskID == taskID,
+                  self.controller.approvalRevision == revision,
+                  self.controller.pendingApproval == approval else { return }
+            self.approvalTaskID = nil
+            if status.map({ (200...299).contains($0) }) == true {
+                self.controller.apply(event: .approval(nil))
+            } else if status == 409 {
+                self.controller.setApprovalSubmissionState(requestID: approval.id, submitting: false,
+                    errorMessage: "Request changed or already handled — check Amplifier", responseBlocked: true)
+            } else {
+                let message: String
+                if transportFailed {
+                    message = "Could not reach Amplifier — retry or open Amplifier"
+                } else if let status {
+                    message = "Amplifier rejected the response (HTTP \(status)) — open Amplifier"
+                } else {
+                    message = "Unexpected response from Amplifier — open Amplifier"
+                }
+                self.controller.setApprovalSubmissionState(requestID: approval.id, submitting: false,
+                    errorMessage: message)
+            }
+            self.synchronizeWindows()
+        }
+    }
+
+    private func cancelApprovalTasks() {
+        for task in approvalTasks.values { task.cancel() }
+        approvalTasks.removeAll()
+        approvalTaskID = nil
     }
 
     private func acknowledgeLease(generation: Int) {

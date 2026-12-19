@@ -46,6 +46,13 @@ Transient stream/observation failure retains the click-through lease; explicit
 connection retirement cancels the bridge and releases it. HTTP 204/401/403/404/405
 stop SSE without alerts or retries, preserving older-host behavior.
 
+Optional `ink.approval` events and `POST /api/ink/approval-respond` add loopback
+native responses to ordinary tool approvals alongside these `/api/ink/*` routes.
+Responses carry the request hash and optional approval scope supplied by the host.
+Older hosts without approval events keep the existing overlay behavior; an
+unsupported response route reports its HTTP refusal and leaves Open Amplifier
+available, without automatic replay.
+
 Synthetic URLSession/SSE checks pass all 28 InkOverlayKit tests, including real
 AppKit panel click-through state, registration headers/bodies, reconnection,
 refresh, deduplication and cancellation. Debug build and Swift 6 strict-concurrency
