@@ -44,4 +44,16 @@ final class WebInspectorPolicyTests: XCTestCase {
             XCTAssertTrue(WebInspectorPolicy.isEnabled(defaults: defaults, environment: [WebInspectorPolicy.environmentKey: ignored]))
         }
     }
+
+    func testVolatileArgumentDomainOverrideWinsOverApplicationWrite() {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.setVolatileDomain([WebInspectorPolicy.defaultsKey: false], forName: UserDefaults.argumentDomain)
+        defer { defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+
+        WebInspectorPolicy.setEnabled(true, in: defaults)
+        XCTAssertFalse(WebInspectorPolicy.isEnabled(defaults: defaults, environment: [:]),
+                       "Effective policy readback must reflect higher-precedence UserDefaults domains")
+    }
 }

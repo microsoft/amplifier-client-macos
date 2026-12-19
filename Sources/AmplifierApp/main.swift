@@ -133,7 +133,13 @@ enum Keychain {
     private var companionViewMenuItem: NSMenuItem?
     private let editInkMenuItems = NSHashTable<NSMenuItem>.weakObjects()
     private let webInspectorMenuItems = NSHashTable<NSMenuItem>.weakObjects()
-    private var webInspectorEnabled: Bool { WebInspectorPolicy.isEnabled(defaults: defaults) }
+    private let webInspectorEnvironmentOverride = WebInspectorPolicy.environmentOverride()
+    private var webInspectorEnabled: Bool {
+        webInspectorEnvironmentOverride ?? defaults.bool(forKey: WebInspectorPolicy.defaultsKey)
+    }
+    private var webInspectorLocked: Bool {
+        webInspectorEnvironmentOverride != nil || defaults.objectIsForced(forKey: WebInspectorPolicy.defaultsKey)
+    }
     private lazy var inkOverlay = InkOverlayController()
     private lazy var voicePill = VoiceOverlayPillController()
     private var lastVoiceHUDState: WorkspaceVoiceHUDState = .hidden
@@ -442,23 +448,34 @@ enum Keychain {
         return menu
     }
     private func refreshWebInspectorMenuItems() {
-        let override = WebInspectorPolicy.environmentOverride()
-        let enabled = override ?? defaults.bool(forKey: WebInspectorPolicy.defaultsKey)
+        let enabled = webInspectorEnabled
+        let locked = webInspectorLocked
+        let title: String
+        if webInspectorEnvironmentOverride != nil {
+            title = "Allow Safari Web Inspector (via environment)"
+        } else if defaults.objectIsForced(forKey: WebInspectorPolicy.defaultsKey) {
+            title = "Allow Safari Web Inspector (managed)"
+        } else {
+            title = "Allow Safari Web Inspector"
+        }
         for item in webInspectorMenuItems.allObjects {
-            item.title = override == nil ? "Allow Safari Web Inspector" : "Allow Safari Web Inspector (via environment)"
+            item.title = title
             item.state = enabled ? .on : .off
-            item.isEnabled = override == nil
+            item.isEnabled = !locked
         }
     }
     @objc private func toggleWebInspector() {
-        guard WebInspectorPolicy.environmentOverride() == nil else {
+        guard !webInspectorLocked else {
             refreshWebInspectorMenuItems()
             return
         }
-        let next = !defaults.bool(forKey: WebInspectorPolicy.defaultsKey)
+        let next = !webInspectorEnabled
         WebInspectorPolicy.setEnabled(next, in: defaults)
-        workspaces.setWebInspectorEnabled(next)
-        allSettings.forEach { $0.setWebInspectorEnabled(next) }
+        // Always apply the effective read-back policy so managed preferences or
+        // launch arguments can never leave live web views out of sync with the menu.
+        let effective = webInspectorEnabled
+        workspaces.setWebInspectorEnabled(effective)
+        allSettings.forEach { $0.setWebInspectorEnabled(effective) }
         refreshWebInspectorMenuItems()
     }
     func applicationWillTerminate(_ notification: Notification) {
@@ -2103,6 +2120,9 @@ enum Keychain {
             return !inkOverlay.store.controlLeaseActive
         case #selector(copyInkOverlay), #selector(clearInkOverlay):
             return !inkOverlay.store.items.isEmpty
+        case #selector(toggleWebInspector):
+            refreshWebInspectorMenuItems()
+            return !webInspectorLocked
         default:
             return true
         }

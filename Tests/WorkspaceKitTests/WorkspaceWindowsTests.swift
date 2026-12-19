@@ -2116,12 +2116,16 @@ import ClientCore
         XCTAssertFalse(firstWindow.webView.isInspectable, "WKWebView must not be inspectable by default")
 
         // Enabling live updates existing windows, retained pages created on computer switch, and new windows.
+        let initialWebView = firstWindow.webView
         manager.setWebInspectorEnabled(true)
         XCTAssertTrue(manager.webInspectorEnabled)
-        XCTAssertTrue(firstWindow.webView.isInspectable)
+        XCTAssertTrue(initialWebView.isInspectable)
 
         firstWindow.select(second)
-        XCTAssertTrue(firstWindow.webView.isInspectable)
+        let switchedWebView = firstWindow.webView
+        XCTAssertFalse(switchedWebView === initialWebView, "Switching computers must present a distinct page")
+        XCTAssertEqual(firstWindow.retainedPages.count, 2)
+        XCTAssertTrue(switchedWebView.isInspectable)
 
         manager.open(first, newWindow: true)
         let secondWindow = try XCTUnwrap(owned().first { $0 !== firstWindow })
@@ -2130,6 +2134,8 @@ import ClientCore
         // Disabling live turns off inspection across all open windows and their retained pages.
         manager.setWebInspectorEnabled(false)
         XCTAssertFalse(manager.webInspectorEnabled)
+        XCTAssertFalse(initialWebView.isInspectable)
+        XCTAssertFalse(switchedWebView.isInspectable)
         for window in owned() {
             for page in window.retainedPages {
                 XCTAssertFalse(page.webView.isInspectable)
