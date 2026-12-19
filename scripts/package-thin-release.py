@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -143,17 +144,36 @@ def configure_thin(
     return metadata
 
 
+def normalize_download_prefix(download_prefix: str) -> str:
+    """Validate and ensure a single trailing slash so Sparkle keeps the release tag segment."""
+    raw = (download_prefix or "").strip()
+    if not raw:
+        raise ValueError("download_prefix is required when generating signed Sparkle appcasts.")
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or any(ch.isspace() for ch in raw)
+    ):
+        raise ValueError("download_prefix must be a credential-free HTTPS URL.")
+    path = parsed.path.rstrip("/") + "/"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
 def generate_thin_appcasts(zip_path: Path, *, public_key: str, download_prefix: str, env: dict) -> list[str]:
     """Keep the legacy Latest feed and both architecture feeds signed and usable."""
-    if not download_prefix:
-        raise ValueError("download_prefix is required when generating signed Sparkle appcasts.")
+    normalized_prefix = normalize_download_prefix(download_prefix)
     feeds = [
         ("appcast.xml", "https://github.com/microsoft/amplifier-client-macos/releases/latest/download/appcast.xml"),
         *((f"appcast-full-{target}.xml", feed_url(target)) for target in TARGETS),
     ]
     for filename, url in feeds:
         feed_env = dict(env, AMPLIFIER_UPDATE_FEED_URL=url, AMPLIFIER_UPDATE_PUBLIC_KEY=public_key,
-                        AMPLIFIER_UPDATE_DOWNLOAD_PREFIX=download_prefix)
+                        AMPLIFIER_UPDATE_DOWNLOAD_PREFIX=normalized_prefix)
         subprocess.run(
             ["bash", str(SCRIPTS / "generate-appcast.sh"), str(zip_path), str(zip_path.parent / filename)],
             check=True, cwd=ROOT, env=feed_env,
@@ -196,8 +216,8 @@ def package_thin(
     generate_appcasts: bool = False,
 ) -> dict:
     """Compose, sign, optionally notarize, and package the universal thin Mac .zip and .dmg."""
-    if generate_appcasts and not download_prefix:
-        raise ValueError("download_prefix is required when generating signed Sparkle appcasts.")
+    if generate_appcasts:
+        download_prefix = normalize_download_prefix(download_prefix)
     source_app = Path(source_app).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
