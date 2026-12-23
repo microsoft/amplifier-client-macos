@@ -330,7 +330,12 @@ class ThinMacReleaseTests(unittest.TestCase):
 
             with patch.object(thin, "stage_bootstrap", return_value=bootstrap), \
                  patch.object(thin, "configure_thin", return_value=dict(base, bootstrap=bootstrap)), \
-                 patch.object(thin.subprocess, "run", side_effect=fake_run):
+                 patch.object(thin.subprocess, "run", side_effect=fake_run) as run_mock:
+                with self.assertRaisesRegex(ValueError, "release tag 'v0.1.30'"):
+                    thin.package_thin(source_app=app, base_info_path=info, output_dir=output,
+                        unified_checkout=root, unified_source="d" * 40, public_key="key", sign=False,
+                        download_prefix="https://example.invalid/releases/v0.1.29/", generate_appcasts=True)
+                run_mock.assert_not_called()
                 receipt = thin.package_thin(source_app=app, base_info_path=info, output_dir=output,
                     unified_checkout=root, unified_source="d" * 40, public_key="key", sign=False,
                     download_prefix="https://example.invalid/releases/v0.1.30/", generate_appcasts=True)
