@@ -44,6 +44,7 @@ jobs:
         run: |
           [[ "$UNIFIED_REF" =~ ^[0-9a-f]{40}$ ]] || { echo 'Select an exact accepted Unified commit SHA.' >&2; exit 1; }
           [[ -n "$DOWNLOAD_PREFIX" ]] || { echo 'Select the versioned release URL before building.' >&2; exit 1; }
+          python3 scripts/package-thin-release.py --check-download-prefix --download-prefix "$DOWNLOAD_PREFIX" --info-plist Info.plist
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/amplifier-unified

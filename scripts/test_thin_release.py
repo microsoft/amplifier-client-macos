@@ -161,6 +161,62 @@ class ThinMacReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected rejection for {bad!r}"):
                 thin.normalize_download_prefix(bad)
 
+        # Tag-vs-Info.plist version guard: matching tag succeeds; mismatched or missing tag fails closed.
+        self.assertEqual(
+            thin.normalize_download_prefix(
+                "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.37",
+                expected_version="0.1.37",
+            ),
+            "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.37/",
+        )
+        for bad_url in (
+            "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.36/",
+            "https://github.com/microsoft/amplifier-client-macos/releases/download/",
+            "https://github.com/microsoft/amplifier-client-macos/",
+        ):
+            with self.assertRaisesRegex(ValueError, "release tag 'v0.1.37'"):
+                thin.normalize_download_prefix(bad_url, expected_version="0.1.37")
+
+        # CLI --check-download-prefix validates against Info.plist CFBundleShortVersionString.
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = Path(tmp) / "Info.plist"
+            plist_path.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.1.37"}))
+            ok = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPTS / "package-thin-release.py"),
+                    "--check-download-prefix",
+                    "--download-prefix",
+                    "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.37",
+                    "--info-plist",
+                    str(plist_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+            self.assertEqual(
+                ok.stdout.strip(),
+                "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.37/",
+            )
+            mismatch = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPTS / "package-thin-release.py"),
+                    "--check-download-prefix",
+                    "--download-prefix",
+                    "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.36/",
+                    "--info-plist",
+                    str(plist_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("v0.1.37", mismatch.stderr)
+
     def test_generate_appcast_script_normalizes_prefix_and_verifies_enclosure_url(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp)
@@ -306,6 +362,7 @@ class ThinMacReleaseTests(unittest.TestCase):
         self.assertIn('cp Install.txt "$tempo_stage/Install.txt"', packager)
         workflow = (ROOT / ".github/workflows/thin-release.yml").read_text()
         for required in ('[[ "$UNIFIED_REF" =~ ^[0-9a-f]{40}$ ]]',
+                         "--check-download-prefix --download-prefix",
                          "hdiutil attach", "codesign --verify --deep --strict", "spctl --assess",
                          'lipo "$app/Contents/MacOS/Amplifier" -verify_arch x86_64 arm64', "CFBundleShortVersionString CFBundleVersion",
                          "for feed in appcast.xml appcast-full-darwin-aarch64.xml appcast-full-darwin-x86_64.xml",
