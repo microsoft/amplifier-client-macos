@@ -144,8 +144,13 @@ def configure_thin(
     return metadata
 
 
-def normalize_download_prefix(download_prefix: str) -> str:
-    """Validate and ensure a single trailing slash so Sparkle keeps the release tag segment."""
+def normalize_download_prefix(download_prefix: str, *, expected_version: str | None = None) -> str:
+    """Validate and ensure a single trailing slash so Sparkle keeps the release tag segment.
+
+    When ``expected_version`` (X.Y.Z) is provided, also require the final path segment of
+    ``download_prefix`` to equal ``v<expected_version>`` so a mismatched release tag fails
+    closed before building or signing.
+    """
     raw = (download_prefix or "").strip()
     if not raw:
         raise ValueError("download_prefix is required when generating signed Sparkle appcasts.")
@@ -160,6 +165,16 @@ def normalize_download_prefix(download_prefix: str) -> str:
         or any(ch.isspace() for ch in raw)
     ):
         raise ValueError("download_prefix must be a credential-free HTTPS URL.")
+    if expected_version is not None:
+        if not SEMVER_RE.fullmatch(expected_version):
+            raise ValueError(f"Expected X.Y.Z version, got {expected_version!r}.")
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        expected_tag = f"v{expected_version}"
+        if not segments or segments[-1] != expected_tag:
+            got = segments[-1] if segments else "<empty>"
+            raise ValueError(
+                f"download_prefix final path segment must match release tag {expected_tag!r} (got {got!r})."
+            )
     path = parsed.path.rstrip("/") + "/"
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
@@ -216,13 +231,13 @@ def package_thin(
     generate_appcasts: bool = False,
 ) -> dict:
     """Compose, sign, optionally notarize, and package the universal thin Mac .zip and .dmg."""
-    if generate_appcasts:
-        download_prefix = normalize_download_prefix(download_prefix)
     source_app = Path(source_app).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     base_info = json.loads(Path(base_info_path).read_bytes())
     version = str(base_info["version"])
+    if generate_appcasts:
+        download_prefix = normalize_download_prefix(download_prefix, expected_version=version)
 
     with tempfile.TemporaryDirectory(prefix="amplifier-thin-mac-") as temp_root:
         staged_app = Path(temp_root).resolve() / "Amplifier.app"
@@ -291,14 +306,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-app", type=Path, default=ROOT / "dist/Amplifier.app")
     parser.add_argument("--base-info", type=Path, default=ROOT / "dist/BUILD-INFO.json")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist/thin")
-    parser.add_argument("--unified-checkout", type=Path, required=True)
-    parser.add_argument("--unified-source", required=True)
+    parser.add_argument("--unified-checkout", type=Path)
+    parser.add_argument("--unified-source")
     parser.add_argument("--public-key", default=os.environ.get("AMPLIFIER_UPDATE_PUBLIC_KEY", ""))
     parser.add_argument("--download-prefix", default=os.environ.get("AMPLIFIER_UPDATE_DOWNLOAD_PREFIX", ""))
+    parser.add_argument("--check-download-prefix", action="store_true",
+                        help="Validate --download-prefix against --info-plist CFBundleShortVersionString and exit.")
+    parser.add_argument("--info-plist", type=Path, default=ROOT / "Info.plist")
     parser.add_argument("--no-sign", action="store_true")
     parser.add_argument("--notarize", action="store_true")
     parser.add_argument("--generate-appcasts", action="store_true")
     args = parser.parse_args(argv)
+    if args.check_download_prefix:
+        info = plistlib.loads(args.info_plist.read_bytes())
+        version = str(info.get("CFBundleShortVersionString") or "")
+        normalized = normalize_download_prefix(args.download_prefix, expected_version=version)
+        print(normalized)
+        return 0
+    if not args.unified_checkout or not args.unified_source:
+        parser.error("--unified-checkout and --unified-source are required unless --check-download-prefix is set.")
     result = package_thin(
         source_app=args.source_app,
         base_info_path=args.base_info,
