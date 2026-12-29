@@ -1033,6 +1033,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     var displayTitle: String { registrations.first(where: { destination.matches($0) })?.displayName ?? destination.title }
     let computerMenu = NSMenu(title: "Computers")
     private let dragView = WorkspaceDragView()
+    let focusLoop = WorkspaceFocusLoopView(frame: .zero)
     private(set) var chromeIntegrated = false
     private let notice = NSTextField(wrappingLabelWithString: "")
     private var registrations: [RegisteredService] = []
@@ -1357,6 +1358,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     private func attachPage() {
         guard let content = window?.contentView else { return }
         webView.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(webView, positioned: .below, relativeTo: notice)
+        attachFocusLoop(to: content)
         webConstraints = [webView.leadingAnchor.constraint(equalTo: content.leadingAnchor), webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)]
         NSLayoutConstraint.activate(webConstraints)
@@ -1370,6 +1372,15 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
                 self.onTitleChanged?(self.active.restart.id, self.active.webView.title, self.displayTitle)
             }
         }
+    }
+    /// Tab past either end of a page gives focus to the window. Without another
+    /// key view, WebKit gets it back without choosing an element, so the page
+    /// sits on its body until a second Tab. One shared view sends it around.
+    private func attachFocusLoop(to content: NSView) {
+        if let previous = focusLoop.page, previous !== webView { previous.nextKeyView = nil }
+        if focusLoop.superview !== content { content.addSubview(focusLoop) }
+        focusLoop.page = webView
+        webView.nextKeyView = focusLoop; focusLoop.nextKeyView = webView
     }
     func accepts(_ page: WorkspacePage) -> Bool { !closed && page === active && !page.retired }
     func invalidateVoicePTT(for page: WorkspacePage) {
@@ -1502,6 +1513,25 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
     override func mouseDown(with event: NSEvent) {}
     override func keyDown(with event: NSEvent) {}
     override func scrollWheel(with event: NSEvent) {}
+}
+
+/// Invisible key view that immediately passes keyboard focus on, in the same
+/// direction, so WebKit selects the first or last element of the page.
+@MainActor final class WorkspaceFocusLoopView: NSView {
+    weak var page: NSView?
+    private var looping = false
+    override init(frame: NSRect) { super.init(frame: frame); setAccessibilityElement(false) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    // Stay out of the way while native Settings or a retired page hides WebKit.
+    override var acceptsFirstResponder: Bool { page?.isHiddenOrHasHiddenAncestor == false }
+    override var canBecomeKeyView: Bool { acceptsFirstResponder }
+    override func becomeFirstResponder() -> Bool {
+        guard !looping, let window else { return true }
+        looping = true; defer { looping = false }
+        if window.keyViewSelectionDirection == .selectingPrevious { window.selectKeyView(preceding: self) }
+        else { window.selectKeyView(following: self) }
+        return true
+    }
 }
 
 @MainActor private final class SettingsWindowController: NSWindowController, NSWindowDelegate {
