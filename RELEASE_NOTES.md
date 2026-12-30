@@ -1,3 +1,16 @@
+# Amplifier for Mac 0.1.38
+
+Fixes `Tab` and `Shift+Tab` keyboard focus wrap inside the workspace window so
+focus loops cleanly inside the page without landing on a dead `BODY` stop
+between the composer and the sidebar (#142), and adds an opt-in **Safari Web
+Inspector** debug toggle for `WKWebView` inspection (#137).
+
+Also hardens release appcast URL normalization and tag/version validation
+(#136, #140), and bootstraps the updated **Amplifier 0.145.31** host with
+`Cmd+1..9` global chat switching, default composer focus, conditional chat-title
+Tab focus, and list Backspace/Delete fixes. Your existing chats, settings and
+saved connections stay in place.
+
 # Amplifier for Mac 0.1.37
 
 Adds a floating, non-activating **Approve / Deny** overlay when Amplifier is in
