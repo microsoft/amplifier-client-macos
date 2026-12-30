@@ -535,6 +535,10 @@ private struct SystemKeychainStore: CredentialStore {
                 applyForgotten: { [weak self] id in
                     guard let self else { return }
                     self.connections[id]?.stop(); self.connections.removeValue(forKey: id); self.rebuildMenu()
+                },
+                reportRollbackFailure: { [weak self] _, error in
+                    guard let self else { return }
+                    self.allSettings.forEach { $0.reportCredentialRollbackFailure(error) }
                 }
             )
         )

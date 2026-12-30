@@ -130,6 +130,11 @@ import WorkspaceKit
     var hasPendingConnectionOperation: Bool { operationTask != nil }
     var readyForAppRestart: Bool { operationTask == nil && window?.attachedSheet == nil }
     func cancelPendingConnectionOperation() { operationTask?.cancel() }
+    func reportCredentialRollbackFailure(_ error: Error) {
+        guard operationTask == nil else { return }
+        notice = error.localizedDescription
+        publish()
+    }
     var showingUpdates: Bool { window?.isVisible == true && section == .updates }
     func read(service: RegisteredService?) -> [String: Any] {
         context = service; nativeOnly = false

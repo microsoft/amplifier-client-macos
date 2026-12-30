@@ -895,6 +895,7 @@ MainActor.assumeIsolated {
         private var plans: [Op: [(SurfaceKeychainGate?, Error?)]] = [:]
         private var mainThreadViolation = false
         func seed(_ token: String, for account: String) { lock.lock(); tokens[account] = token; lock.unlock() }
+        func storedValue(for account: String) -> String? { lock.lock(); defer { lock.unlock() }; return tokens[account] }
         func enqueue(_ op: Op, gate: SurfaceKeychainGate? = nil, error: Error? = nil) {
             lock.lock(); plans[op, default: []].append((gate, error)); lock.unlock()
         }
@@ -949,9 +950,18 @@ MainActor.assumeIsolated {
             applyConnected: { record in asyncConnections.insert(record.id); asyncConnectedIDs.append(record.id) },
             applyPaused: { _ in },
             applyResumed: { record in asyncResumedIDs.append(record.id) },
-            applyForgotten: { id in asyncConnections.remove(id); asyncForgottenIDs.append(id) }
+            applyForgotten: { id in asyncConnections.remove(id); asyncForgottenIDs.append(id) },
+            reportRollbackFailure: { _, error in asyncSettings.reportCredentialRollbackFailure(error) }
         )
     )
+    @MainActor func waitUntilAccountSettled(_ account: String) {
+        var settled = false
+        Task { @MainActor in
+            await asyncCoordinator.waitUntilSettled(for: account)
+            settled = true
+        }
+        waitUntil("Account \(account) Keychain work did not settle") { settled }
+    }
     asyncSettings = mountSettings(SettingsContent(
         defaults: preferences, recoveryPath: nil, preferenceChanged: { _ in },
         connectionAction: { action, id in try await asyncCoordinator.perform(action, id: id) },
@@ -961,7 +971,7 @@ MainActor.assumeIsolated {
     syncAsyncSettings()
     asyncSettings.showWindow(nil)
 
-    // 1. Manual Connect ("Use token"): blocks in Keychain save while MainActor & preferences remain responsive, then cancels cleanly.
+    // 1. Manual Connect ("Use token"): blocks in Keychain save while MainActor & preferences remain responsive, then cancels and rolls back cleanly.
     let manualCancelGate = SurfaceKeychainGate()
     defer { manualCancelGate.release() }
     asyncStore.enqueue(.save, gate: manualCancelGate)
@@ -985,11 +995,16 @@ MainActor.assumeIsolated {
     try! act(asyncSettings, "connection-tempo", ["id": asyncOffice.id])
     waitUntil("Cancelled manual connect should clear busy state immediately") { !asyncSettings.hasPendingConnectionOperation }
     manualCancelGate.release()
+    waitUntilAccountSettled(asyncOffice.address)
     precondition(asyncConnectedIDs.isEmpty && (asyncSettings.read()["notice"] as? String)?.contains("cancelled") == true)
+    precondition(asyncStore.storedValue(for: asyncOffice.address) == nil,
+                 "Cancelled manual Connect on empty account must roll back persistent Keychain to nil")
 
-    // 2. Browser-pairing completion: pair completes -> blocks in Keychain read -> denial preserves prior state -> retry succeeds.
+    // 2. Browser-pairing completion: pair completes -> blocks in Keychain readback -> denial restores prior token -> retry succeeds.
+    asyncStore.seed("prior-office-token", for: asyncOffice.address)
     let pairDenyGate = SurfaceKeychainGate()
     defer { pairDenyGate.release() }
+    asyncStore.enqueue(.read) // snapshot prior-office-token
     asyncStore.enqueue(.save)
     asyncStore.enqueue(.read, gate: pairDenyGate, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain access denied."]))
     try! act(asyncSettings, "connection-tempo", ["id": asyncOffice.id])
@@ -1000,10 +1015,14 @@ MainActor.assumeIsolated {
     precondition(preferences.string(forKey: "finish") == "dark")
     pairDenyGate.release()
     waitUntil("Denied pairing Keychain read should finish and report error") { !asyncSettings.hasPendingConnectionOperation }
+    waitUntilAccountSettled(asyncOffice.address)
     precondition(asyncConnectedIDs.isEmpty && (asyncSettings.read()["notice"] as? String) == "Keychain access denied.")
+    precondition(asyncStore.storedValue(for: asyncOffice.address) == "prior-office-token",
+                 "Denied browser-pairing readback must restore prior persistent Keychain credential")
 
     let pairAllowGate = SurfaceKeychainGate()
     defer { pairAllowGate.release() }
+    asyncStore.enqueue(.read) // snapshot prior-office-token
     asyncStore.enqueue(.save)
     asyncStore.enqueue(.read, gate: pairAllowGate)
     try! act(asyncSettings, "connection-tempo", ["id": asyncOffice.id])
@@ -1012,6 +1031,7 @@ MainActor.assumeIsolated {
     pairAllowGate.release()
     waitUntil("Approved browser pairing should complete") { !asyncSettings.hasPendingConnectionOperation && asyncConnectedIDs == [asyncOffice.id] }
     precondition((asyncSettings.read()["notice"] as? String) == "Tempo connected.")
+    precondition(asyncStore.storedValue(for: asyncOffice.address) == "paired-synthetic-token")
 
     // 3. Resume: pause first, then Resume blocks in Keychain read; changed in-flight delivery constraint rejects; next Resume succeeds.
     try! act(asyncSettings, "connection-disconnect", ["id": asyncOffice.id])
@@ -1037,7 +1057,7 @@ MainActor.assumeIsolated {
     waitUntil("Second Resume should unpause") { !asyncSettings.hasPendingConnectionOperation && asyncRegistry.service(address: asyncOffice.address)?.paused == false }
     precondition(asyncResumedIDs == [asyncOffice.id])
 
-    // 4. Confirmed Forget: sheet returns immediately while Keychain remove blocks; denial preserves service; confirmed allow forgets cleanly.
+    // 4. Confirmed Forget: denial & post-await delivery refusal preserve service + Keychain credential; confirmed allow forgets cleanly.
     let forgetDenyGate = SurfaceKeychainGate()
     defer { forgetDenyGate.release() }
     asyncStore.enqueue(.remove, gate: forgetDenyGate, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain remove denied."]))
@@ -1047,7 +1067,24 @@ MainActor.assumeIsolated {
     precondition(asyncSettings.hasPendingConnectionOperation && asyncRegistry.service(address: asyncOffice.address) != nil)
     forgetDenyGate.release()
     waitUntil("Denied Forget should finish and keep service") { !asyncSettings.hasPendingConnectionOperation }
+    waitUntilAccountSettled(asyncOffice.address)
     precondition(asyncRegistry.service(address: asyncOffice.address) != nil && asyncForgottenIDs.isEmpty)
+    precondition(asyncStore.storedValue(for: asyncOffice.address) == "paired-synthetic-token")
+
+    let forgetDeliveryGate = SurfaceKeychainGate()
+    defer { forgetDeliveryGate.release() }
+    asyncStore.enqueue(.remove, gate: forgetDeliveryGate)
+    try! act(asyncSettings, "connection-forget", ["id": asyncOffice.id])
+    finishSheet(asyncSettings, answer: .alertSecondButtonReturn)
+    waitUntil("Delivery-refused Forget should enter off-main Keychain remove") { forgetDeliveryGate.entered }
+    asyncInFlight.insert(asyncOffice.address)
+    forgetDeliveryGate.release()
+    waitUntil("Delivery-refused Forget should finish and preserve service") { !asyncSettings.hasPendingConnectionOperation }
+    waitUntilAccountSettled(asyncOffice.address)
+    precondition(asyncRegistry.service(address: asyncOffice.address) != nil && asyncForgottenIDs.isEmpty)
+    precondition(asyncStore.storedValue(for: asyncOffice.address) == "paired-synthetic-token",
+                 "Post-await delivery-refused Forget must roll back and preserve persistent Keychain credential")
+    asyncInFlight.removeAll()
 
     let forgetAllowGate = SurfaceKeychainGate()
     defer { forgetAllowGate.release() }
@@ -1057,9 +1094,11 @@ MainActor.assumeIsolated {
     waitUntil("Confirmed Forget allow should enter off-main Keychain remove") { forgetAllowGate.entered }
     forgetAllowGate.release()
     waitUntil("Confirmed Forget allow should remove service") { !asyncSettings.hasPendingConnectionOperation && asyncRegistry.service(address: asyncOffice.address) == nil }
+    waitUntilAccountSettled(asyncOffice.address)
     precondition(asyncForgottenIDs == [asyncOffice.id] && (asyncSettings.read()["notice"] as? String) == "Computer forgotten. Chats are kept.")
+    precondition(asyncStore.storedValue(for: asyncOffice.address) == nil)
 
-    // 5. Superseded late completion through SettingsContent + coordinator: Connect Lab blocked -> coordinator supersedes -> late release never connects Lab.
+    // 5. Superseded late completion & same-account supersession through SettingsContent + coordinator.
     let supersededGate = SurfaceKeychainGate()
     defer { supersededGate.release() }
     asyncStore.enqueue(.save, gate: supersededGate)
@@ -1069,10 +1108,54 @@ MainActor.assumeIsolated {
     asyncCoordinator.cancelPending()
     waitUntil("Superseded Lab Connect should exit immediately") { !asyncSettings.hasPendingConnectionOperation }
     supersededGate.release()
+    waitUntilAccountSettled(asyncLab.address)
     precondition(asyncConnectedIDs == [asyncOffice.id], "Superseded late completion must never connect Lab")
+    precondition(asyncStore.storedValue(for: asyncLab.address) == nil,
+                 "Superseded Lab Connect on empty account must roll back Keychain to nil")
+
+    // 6. Same-account supersession: Connect Lab A blocked -> Connect Lab B supersedes A -> A cancels while blocked -> A releases late -> B's token wins.
+    let sameAccountGateA = SurfaceKeychainGate()
+    defer { sameAccountGateA.release() }
+    asyncStore.enqueue(.save, gate: sameAccountGateA)
+    var sameAccountACancelled = false
+    var sameAccountBCommitted = false
+    Task { @MainActor in
+        do {
+            try await asyncCoordinator.connect(address: asyncLab.address, token: "lab-token-a-stale", name: asyncLab.name)
+        } catch is CancellationError {
+            sameAccountACancelled = true
+        } catch {}
+    }
+    waitUntil("Same-account Connect A should enter off-main Keychain save") { sameAccountGateA.entered }
+    Task { @MainActor in
+        try! await asyncCoordinator.connect(address: asyncLab.address, token: "lab-token-b-winner", name: asyncLab.name)
+        sameAccountBCommitted = true
+    }
+    waitUntil("Same-account Connect A should cancel immediately when superseded by B") { sameAccountACancelled }
+    sameAccountGateA.release()
+    waitUntil("Same-account superseding Connect B should commit after A settles") { sameAccountBCommitted }
+    waitUntilAccountSettled(asyncLab.address)
+    precondition(asyncStore.storedValue(for: asyncLab.address) == "lab-token-b-winner",
+                 "Same-account supersession must serialize Keychain mutations so B's credential is never clobbered")
+
+    // 7. Rollback failure after cancelled Connect replaces "unchanged" notice with honest restore-failure notice.
+    let rollbackFailGate = SurfaceKeychainGate()
+    defer { rollbackFailGate.release() }
+    asyncStore.enqueue(.save, gate: rollbackFailGate)
+    asyncStore.enqueue(.save, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain locked on restore."]))
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Rollback-failure Connect should enter off-main Keychain save") { rollbackFailGate.entered }
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    waitUntil("Cancelled Connect should clear busy state immediately") { !asyncSettings.hasPendingConnectionOperation }
+    rollbackFailGate.release()
+    waitUntilAccountSettled(asyncLab.address)
+    waitUntil("Failed background rollback should replace unchanged notice") {
+        (asyncSettings.read()["notice"] as? String)?.contains("could not be restored") == true
+    }
     precondition(!asyncStore.hadMainThreadViolation(), "Every Keychain operation in Settings must run off MainActor")
     asyncSettings.close()
-    print("PASS: async Settings Keychain operations (manual Connect, browser pairing, Resume, confirmed Forget, cancellation, denial, delivery recheck and superseded fencing)")
+    print("PASS: async Settings Keychain operations (manual Connect, browser pairing, Resume, confirmed Forget, cancellation, denial, delivery recheck, rollback and per-account serialization)")
     print("PASS: one shared Settings surface, explicit native actions, current revisions, saved connection identity and offline service controls")
     print("PASS: silent desktop capability, current revisions, unavailable probe refusal, service-independent checks and explicit desktop install")
     print("PASS: six shapes, exposed color swatches and glass choices, combined work/attention, hidden/offline animation suspension")

@@ -10,31 +10,53 @@ public protocol CredentialStore: Sendable {
     func remove(for account: String) throws
 }
 
+public struct CredentialRollbackError: Error, LocalizedError, Sendable {
+    public let primaryError: Error
+    public let rollbackError: Error
+    public let message: String
+
+    public init(primaryError: Error, rollbackError: Error, message: String) {
+        self.primaryError = primaryError
+        self.rollbackError = rollbackError
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
+}
+
 public final class CredentialCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var handler: (() -> Void)?
+    private var handlers: [@Sendable () -> Void] = []
 
     public init() {}
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
 
     public func cancel() {
         lock.lock()
         guard !cancelled else { lock.unlock(); return }
         cancelled = true
-        let action = handler
-        handler = nil
+        let pending = handlers
+        handlers.removeAll()
         lock.unlock()
-        action?()
+        for action in pending {
+            action()
+        }
     }
 
-    func setHandler(_ action: @escaping () -> Void) {
+    func addHandler(_ action: @escaping @Sendable () -> Void) {
         lock.lock()
         if cancelled {
             lock.unlock()
             action()
             return
         }
-        handler = action
+        handlers.append(action)
         lock.unlock()
     }
 }
@@ -46,7 +68,7 @@ public enum CredentialWork {
         attributes: .concurrent
     )
 
-    private final class Gate<Value: Sendable>: @unchecked Sendable {
+    fileprivate final class Gate<Value: Sendable>: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Value, Error>?
         private var completed = false
@@ -65,11 +87,12 @@ public enum CredentialWork {
             return true
         }
 
-        func resolve(_ result: Result<Value, Error>) {
+        @discardableResult
+        func resolve(_ result: Result<Value, Error>) -> Bool {
             lock.lock()
             guard !completed else {
                 lock.unlock()
-                return
+                return false
             }
             completed = true
             let continuation = self.continuation
@@ -79,7 +102,12 @@ public enum CredentialWork {
             }
             lock.unlock()
             continuation?.resume(with: result)
+            return true
         }
+    }
+
+    fileprivate static func enqueue(_ work: @escaping @Sendable () -> Void) {
+        queue.async(execute: work)
     }
 
     /// Executes a potentially blocking credential store call off `@MainActor` and
@@ -90,8 +118,11 @@ public enum CredentialWork {
         _ work: @escaping @Sendable () throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
+        if cancellation?.isCancelled == true {
+            throw CancellationError()
+        }
         let gate = Gate<T>()
-        cancellation?.setHandler { gate.resolve(.failure(CancellationError())) }
+        cancellation?.addHandler { gate.resolve(.failure(CancellationError())) }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 if gate.install(continuation) {
@@ -102,13 +133,179 @@ public enum CredentialWork {
                 }
             }
         } onCancel: {
+            cancellation?.cancel()
             gate.resolve(.failure(CancellationError()))
         }
     }
 }
 
+/// Non-blocking FIFO per-account serial gate. Ensures at most one Keychain
+/// operation (including any rollback) executes for a given account at a time,
+/// while operations on distinct accounts remain independent and waiting callers
+/// cancel immediately without blocking `@MainActor`.
+private final class AccountGate: @unchecked Sendable {
+    final class Lease: @unchecked Sendable {
+        private let lock = NSLock()
+        private var releaseHandler: (() -> Void)?
+
+        init(_ releaseHandler: @escaping () -> Void) {
+            self.releaseHandler = releaseHandler
+        }
+
+        func release() {
+            lock.lock()
+            let handler = releaseHandler
+            releaseHandler = nil
+            lock.unlock()
+            handler?()
+        }
+
+        deinit {
+            release()
+        }
+    }
+
+    private final class Waiter: @unchecked Sendable {
+        var continuation: CheckedContinuation<Lease, Error>?
+        var settledContinuation: CheckedContinuation<Lease, Never>?
+        var cancelled = false
+    }
+
+    private struct Bucket {
+        var locked = false
+        var waiters: [Waiter] = []
+    }
+
+    private let lock = NSLock()
+    private var buckets: [String: Bucket] = [:]
+
+    private func tryAcquireImmediate(account: String) -> Lease? {
+        lock.withLock {
+            var fastBucket = buckets[account] ?? Bucket()
+            guard !fastBucket.locked else { return nil }
+            fastBucket.locked = true
+            buckets[account] = fastBucket
+            return Lease { [weak self] in self?.release(account: account) }
+        }
+    }
+
+    func acquire(
+        account: String,
+        cancellation: CredentialCancellation? = nil
+    ) async throws -> Lease {
+        try Task.checkCancellation()
+        if cancellation?.isCancelled == true {
+            throw CancellationError()
+        }
+        if let lease = tryAcquireImmediate(account: account) {
+            return lease
+        }
+
+        let waiter = Waiter()
+        let cancelWaiter: @Sendable () -> Void = { [weak self] in
+            self?.cancel(account: account, waiter: waiter)
+        }
+        cancellation?.addHandler(cancelWaiter)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if waiter.cancelled || Task.isCancelled || cancellation?.isCancelled == true {
+                    waiter.cancelled = true
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                var bucket = buckets[account] ?? Bucket()
+                if !bucket.locked {
+                    bucket.locked = true
+                    buckets[account] = bucket
+                    lock.unlock()
+                    continuation.resume(returning: Lease { [weak self] in self?.release(account: account) })
+                    return
+                }
+                waiter.continuation = continuation
+                bucket.waiters.append(waiter)
+                buckets[account] = bucket
+                lock.unlock()
+            }
+        } onCancel: {
+            cancellation?.cancel()
+            cancelWaiter()
+        }
+    }
+
+    func waitUntilSettled(account: String) async {
+        let lease: Lease = await withCheckedContinuation { continuation in
+            lock.lock()
+            var bucket = buckets[account] ?? Bucket()
+            if !bucket.locked {
+                lock.unlock()
+                continuation.resume(returning: Lease {})
+                return
+            }
+            let waiter = Waiter()
+            waiter.settledContinuation = continuation
+            bucket.waiters.append(waiter)
+            buckets[account] = bucket
+            lock.unlock()
+        }
+        lease.release()
+    }
+
+    private func cancel(account: String, waiter: Waiter) {
+        lock.lock()
+        guard !waiter.cancelled else {
+            lock.unlock()
+            return
+        }
+        waiter.cancelled = true
+        let continuation = waiter.continuation
+        waiter.continuation = nil
+        if var bucket = buckets[account] {
+            bucket.waiters.removeAll { $0 === waiter }
+            if !bucket.locked && bucket.waiters.isEmpty {
+                buckets.removeValue(forKey: account)
+            } else {
+                buckets[account] = bucket
+            }
+        }
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
+    }
+
+    private func release(account: String) {
+        lock.lock()
+        guard var bucket = buckets[account] else {
+            lock.unlock()
+            return
+        }
+        while !bucket.waiters.isEmpty {
+            let next = bucket.waiters.removeFirst()
+            if next.cancelled { continue }
+            if let continuation = next.continuation {
+                next.continuation = nil
+                buckets[account] = bucket
+                lock.unlock()
+                continuation.resume(returning: Lease { [weak self] in self?.release(account: account) })
+                return
+            }
+            if let settledContinuation = next.settledContinuation {
+                next.settledContinuation = nil
+                buckets[account] = bucket
+                lock.unlock()
+                settledContinuation.resume(returning: Lease { [weak self] in self?.release(account: account) })
+                return
+            }
+        }
+        buckets.removeValue(forKey: account)
+        lock.unlock()
+    }
+}
+
 /// Coordinates asynchronous credential reads, writes, and removals for Settings
-/// connection actions with monotonic superseded-operation fencing and post-await
+/// connection actions with monotonic superseded-operation fencing, per-account
+/// serialization, snapshot/rollback on cancellation or refusal, and post-await
 /// rechecks of in-flight-delivery and registry invariants.
 @MainActor public final class ConnectionCredentialCoordinator {
     public struct Hooks {
@@ -121,6 +318,7 @@ public enum CredentialWork {
         public var applyPaused: (RegisteredService) -> Void
         public var applyResumed: (RegisteredService) -> Void
         public var applyForgotten: (String) -> Void
+        public var reportRollbackFailure: ((String, Error) -> Void)?
 
         public init(
             isReady: @escaping () -> (registryReady: Bool, storageReady: Bool, quitting: Bool),
@@ -131,7 +329,8 @@ public enum CredentialWork {
             applyConnected: @escaping (RegisteredService) -> Void,
             applyPaused: @escaping (RegisteredService) -> Void,
             applyResumed: @escaping (RegisteredService) -> Void,
-            applyForgotten: @escaping (String) -> Void
+            applyForgotten: @escaping (String) -> Void,
+            reportRollbackFailure: ((String, Error) -> Void)? = nil
         ) {
             self.isReady = isReady
             self.currentRegistry = currentRegistry
@@ -142,11 +341,18 @@ public enum CredentialWork {
             self.applyPaused = applyPaused
             self.applyResumed = applyResumed
             self.applyForgotten = applyForgotten
+            self.reportRollbackFailure = reportRollbackFailure
         }
+    }
+
+    private struct ConnectMutationResult: Sendable {
+        let prior: String?
+        let stored: String
     }
 
     private let store: any CredentialStore
     private let hooks: Hooks
+    private let accountGate = AccountGate()
     private var generation: UInt64 = 0
     private var inFlightGenerations = Set<UInt64>()
     private var activeCancellations: [UInt64: CredentialCancellation] = [:]
@@ -160,10 +366,25 @@ public enum CredentialWork {
         inFlightGenerations.contains(generation)
     }
 
+    /// Awaits completion of any in-flight Keychain work and rollback currently
+    /// holding the per-account gate for `account`.
+    public func waitUntilSettled(for account: String) async {
+        await accountGate.waitUntilSettled(account: account)
+    }
+
     public func readCredential(for address: String) async throws -> String? {
-        try await CredentialWork.runOffMain { [store] in
-            try store.read(address)
+        try Task.checkCancellation()
+        let cancellation = CredentialCancellation()
+        let lease = try await accountGate.acquire(account: address, cancellation: cancellation)
+        let value = try await runOffMainWithLease(
+            lease: lease,
+            cancellation: cancellation
+        ) { [store] in
+            if cancellation.isCancelled { throw CancellationError() }
+            return try store.read(address)
         }
+        lease.release()
+        return value
     }
 
     public func cancelPending() {
@@ -202,13 +423,18 @@ public enum CredentialWork {
         let initialPaused = initial.paused
         try hooks.requireIdle(address)
 
-        let ticket = advanceGeneration()
-        inFlightGenerations.insert(ticket)
+        let (ticket, cancellation) = beginOperation()
         defer { finishOperation(ticket) }
 
-        let stored = try await performOffMain(ticket: ticket) { [store] in
-            try store.read(address)
+        let lease = try await acquireAccountLease(for: address, ticket: ticket, cancellation: cancellation)
+        let stored = try await runOffMainWithLease(
+            lease: lease,
+            cancellation: cancellation
+        ) { [store] in
+            if cancellation.isCancelled { throw CancellationError() }
+            return try store.read(address)
         }
+        defer { lease.release() }
 
         try ensureCurrent(ticket)
         let readyNow = hooks.isReady()
@@ -226,6 +452,7 @@ public enum CredentialWork {
         record.paused = false
         next.replace(record)
         try hooks.saveRegistry(next)
+        lease.release()
         hooks.applyResumed(record)
     }
 
@@ -237,27 +464,71 @@ public enum CredentialWork {
         let address = initial.address
         try hooks.requireIdle(address)
 
-        let ticket = advanceGeneration()
-        inFlightGenerations.insert(ticket)
+        let (ticket, cancellation) = beginOperation()
         defer { finishOperation(ticket) }
 
-        try await performOffMain(ticket: ticket) { [store] in
+        let lease = try await acquireAccountLease(for: address, ticket: ticket, cancellation: cancellation)
+        let prior: String? = try await runOffMainWithLease(
+            lease: lease,
+            cancellation: cancellation,
+            onAbandonedResult: { [weak self, store] (prior: String?) in
+                guard let prior else { return }
+                if let rollbackError = Self.restoreCredential(prior, for: address, in: store) {
+                    let combined = Self.makeRollbackError(primary: CancellationError(), rollback: rollbackError)
+                    Task { @MainActor [weak self] in
+                        self?.hooks.reportRollbackFailure?(address, combined)
+                    }
+                }
+            },
+            onAbandonedError: { [weak self] error in
+                guard error is CredentialRollbackError else { return }
+                Task { @MainActor [weak self] in
+                    self?.hooks.reportRollbackFailure?(address, error)
+                }
+            }
+        ) { [store] in
+            if cancellation.isCancelled { throw CancellationError() }
+            let prior = try store.read(address)
+            if cancellation.isCancelled { throw CancellationError() }
             try store.remove(for: address)
+            if cancellation.isCancelled {
+                if let prior, let rollbackError = Self.restoreCredential(prior, for: address, in: store) {
+                    throw Self.makeRollbackError(primary: CancellationError(), rollback: rollbackError)
+                }
+                throw CancellationError()
+            }
+            return prior
         }
 
-        try ensureCurrent(ticket)
-        let readyNow = hooks.isReady()
-        guard readyNow.registryReady, !readyNow.quitting else { throw CompanionError.uncertain }
-        guard hooks.hasConnection(id),
-              let current = hooks.currentRegistry().services.first(where: { $0.id == id }),
-              current.address == address else {
-            throw CompanionError.changedService
-        }
-        try hooks.requireIdle(address)
+        do {
+            try ensureCurrent(ticket)
+            let readyNow = hooks.isReady()
+            guard readyNow.registryReady, !readyNow.quitting else { throw CompanionError.uncertain }
+            guard hooks.hasConnection(id),
+                  let current = hooks.currentRegistry().services.first(where: { $0.id == id }),
+                  current.address == address else {
+                throw CompanionError.changedService
+            }
+            try hooks.requireIdle(address)
 
-        var next = hooks.currentRegistry()
-        next.remove(id)
-        try hooks.saveRegistry(next)
+            var next = hooks.currentRegistry()
+            next.remove(id)
+            try hooks.saveRegistry(next)
+        } catch {
+            if let prior {
+                let rollbackError = await runRollbackOffMain(lease: lease) { [store] in
+                    try store.save(prior, for: address)
+                }
+                if let rollbackError {
+                    throw Self.makeRollbackError(primary: error, rollback: rollbackError)
+                }
+            } else {
+                lease.release()
+            }
+            throw error
+        }
+
+        lease.release()
         hooks.applyForgotten(id)
     }
 
@@ -272,20 +543,126 @@ public enum CredentialWork {
         var dryRun = initialRegistry
         _ = try dryRun.register(address: account, name: name, reapproved: !token.isEmpty)
 
-        let ticket = advanceGeneration()
-        inFlightGenerations.insert(ticket)
+        let (ticket, cancellation) = beginOperation()
         defer { finishOperation(ticket) }
 
-        if !token.isEmpty {
-            try await performOffMain(ticket: ticket) { [store] in
-                try store.save(token, for: account)
+        let lease = try await acquireAccountLease(for: account, ticket: ticket, cancellation: cancellation)
+
+        if token.isEmpty {
+            let stored = try await runOffMainWithLease(
+                lease: lease,
+                cancellation: cancellation
+            ) { [store] in
+                if cancellation.isCancelled { throw CancellationError() }
+                return try store.read(account)
             }
-        }
-        let stored = try await performOffMain(ticket: ticket) { [store] in
-            try store.read(account)
+            defer { lease.release() }
+
+            try ensureCurrent(ticket)
+            let record = try commitConnect(
+                endpoint: endpoint,
+                account: account,
+                saved: saved,
+                name: name,
+                reapproved: false,
+                stored: stored
+            )
+            lease.release()
+            hooks.applyConnected(record)
+            return
         }
 
-        try ensureCurrent(ticket)
+        let result: ConnectMutationResult = try await runOffMainWithLease(
+            lease: lease,
+            cancellation: cancellation,
+            onAbandonedResult: { [weak self, store] (result: ConnectMutationResult) in
+                if let rollbackError = Self.restoreCredential(result.prior, for: account, in: store) {
+                    let combined = Self.makeRollbackError(primary: CancellationError(), rollback: rollbackError)
+                    Task { @MainActor [weak self] in
+                        self?.hooks.reportRollbackFailure?(account, combined)
+                    }
+                }
+            },
+            onAbandonedError: { [weak self] error in
+                guard error is CredentialRollbackError else { return }
+                Task { @MainActor [weak self] in
+                    self?.hooks.reportRollbackFailure?(account, error)
+                }
+            }
+        ) { [store] in
+            if cancellation.isCancelled { throw CancellationError() }
+            let prior = try store.read(account)
+            if cancellation.isCancelled { throw CancellationError() }
+            try store.save(token, for: account)
+            if cancellation.isCancelled {
+                if let rollbackError = Self.restoreCredential(prior, for: account, in: store) {
+                    throw Self.makeRollbackError(primary: CancellationError(), rollback: rollbackError)
+                }
+                throw CancellationError()
+            }
+            let stored: String?
+            do {
+                stored = try store.read(account)
+            } catch {
+                if let rollbackError = Self.restoreCredential(prior, for: account, in: store) {
+                    throw Self.makeRollbackError(primary: error, rollback: rollbackError)
+                }
+                throw error
+            }
+            if cancellation.isCancelled {
+                if let rollbackError = Self.restoreCredential(prior, for: account, in: store) {
+                    throw Self.makeRollbackError(primary: CancellationError(), rollback: rollbackError)
+                }
+                throw CancellationError()
+            }
+            guard let stored, !stored.isEmpty else {
+                let primary = CompanionError.rejected(401)
+                if let rollbackError = Self.restoreCredential(prior, for: account, in: store) {
+                    throw Self.makeRollbackError(primary: primary, rollback: rollbackError)
+                }
+                throw primary
+            }
+            return ConnectMutationResult(prior: prior, stored: stored)
+        }
+
+        let record: RegisteredService
+        do {
+            try ensureCurrent(ticket)
+            record = try commitConnect(
+                endpoint: endpoint,
+                account: account,
+                saved: saved,
+                name: name,
+                reapproved: true,
+                stored: result.stored
+            )
+        } catch {
+            let prior = result.prior
+            let rollbackError = await runRollbackOffMain(lease: lease) { [store] in
+                if let prior {
+                    try store.save(prior, for: account)
+                } else {
+                    try store.remove(for: account)
+                }
+            }
+            if let rollbackError {
+                throw Self.makeRollbackError(primary: error, rollback: rollbackError)
+            }
+            throw error
+        }
+
+        lease.release()
+        hooks.applyConnected(record)
+    }
+
+    private func commitConnect(
+        endpoint: Endpoint,
+        account: String,
+        saved: RegisteredService?,
+        name: String,
+        reapproved: Bool,
+        stored: String?
+    ) throws -> RegisteredService {
         let readyNow = hooks.isReady()
         guard readyNow.registryReady, readyNow.storageReady, !readyNow.quitting else {
             throw CompanionError.uncertain
@@ -306,9 +683,17 @@ public enum CredentialWork {
             effectiveName = name
         }
         var next = currentRegistry
-        let record = try next.register(address: account, name: effectiveName, reapproved: !token.isEmpty)
+        let record = try next.register(address: account, name: effectiveName, reapproved: reapproved)
         try hooks.saveRegistry(next)
-        hooks.applyConnected(record)
+        return record
+    }
+
+    private func beginOperation() -> (ticket: UInt64, cancellation: CredentialCancellation) {
+        let ticket = advanceGeneration()
+        let cancellation = CredentialCancellation()
+        inFlightGenerations.insert(ticket)
+        activeCancellations[ticket] = cancellation
+        return (ticket, cancellation)
     }
 
     private func advanceGeneration() -> UInt64 {
@@ -332,20 +717,107 @@ public enum CredentialWork {
         }
     }
 
-    private func performOffMain<T: Sendable>(
+    private func acquireAccountLease(
+        for account: String,
         ticket: UInt64,
-        _ work: @escaping @Sendable () throws -> T
-    ) async throws -> T {
+        cancellation: CredentialCancellation
+    ) async throws -> AccountGate.Lease {
         try ensureCurrent(ticket)
-        let cancellation = CredentialCancellation()
-        activeCancellations[ticket] = cancellation
+        let lease = try await accountGate.acquire(account: account, cancellation: cancellation)
         do {
-            let value = try await CredentialWork.runOffMain(cancellation: cancellation, work)
             try ensureCurrent(ticket)
-            return value
+            return lease
         } catch {
-            try ensureCurrent(ticket)
+            lease.release()
             throw error
         }
+    }
+
+    private func runOffMainWithLease<T: Sendable>(
+        lease: AccountGate.Lease,
+        cancellation: CredentialCancellation,
+        onAbandonedResult: (@Sendable (T) -> Void)? = nil,
+        onAbandonedError: (@Sendable (Error) -> Void)? = nil,
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        if Task.isCancelled || cancellation.isCancelled {
+            lease.release()
+            throw CancellationError()
+        }
+        let gate = CredentialWork.Gate<T>()
+        cancellation.addHandler { gate.resolve(.failure(CancellationError())) }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if gate.install(continuation) {
+                    CredentialWork.enqueue {
+                        do {
+                            let value = try work()
+                            if !gate.resolve(.success(value)) {
+                                onAbandonedResult?(value)
+                                lease.release()
+                            }
+                        } catch {
+                            if !gate.resolve(.failure(error)) {
+                                onAbandonedError?(error)
+                            }
+                            lease.release()
+                        }
+                    }
+                } else {
+                    lease.release()
+                }
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    private func runRollbackOffMain(
+        lease: AccountGate.Lease,
+        restore: @escaping @Sendable () throws -> Void
+    ) async -> Error? {
+        await withCheckedContinuation { continuation in
+            CredentialWork.enqueue {
+                let rollbackError: Error?
+                do {
+                    try restore()
+                    rollbackError = nil
+                } catch {
+                    rollbackError = error
+                }
+                lease.release()
+                continuation.resume(returning: rollbackError)
+            }
+        }
+    }
+
+    private nonisolated static func restoreCredential(
+        _ prior: String?,
+        for account: String,
+        in store: any CredentialStore
+    ) -> Error? {
+        do {
+            if let prior {
+                try store.save(prior, for: account)
+            } else {
+                try store.remove(for: account)
+            }
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    private nonisolated static func makeRollbackError(
+        primary: Error,
+        rollback: Error
+    ) -> CredentialRollbackError {
+        let message: String
+        if primary is CancellationError {
+            message = "Operation cancelled, but the previous Keychain credential could not be restored (\(rollback.localizedDescription)). Check Connection settings before reconnecting."
+        } else {
+            message = "\(primary.localizedDescription) The previous Keychain credential could not be restored (\(rollback.localizedDescription)). Check Connection settings before reconnecting."
+        }
+        return CredentialRollbackError(primaryError: primary, rollbackError: rollback, message: message)
     }
 }
