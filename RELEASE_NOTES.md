@@ -1,3 +1,13 @@
+# Amplifier for Mac 0.1.39
+
+Enables full keyboard `Tab` and `Shift+Tab` navigation across sidebar chats,
+buttons, disclosures, and links inside workspace and Settings windows even when
+macOS's system-wide Keyboard Navigation setting is off, while preserving `Tab`
+and `Shift+Tab` list indentation in the composer and modal focus traps.
+
+Includes the updated **Amplifier 0.145.31** host bootstrap. Your existing
+chats, settings and saved connections stay in place.
+
 # Amplifier for Mac 0.1.38
 
 Fixes `Tab` and `Shift+Tab` keyboard focus wrap inside the workspace window so

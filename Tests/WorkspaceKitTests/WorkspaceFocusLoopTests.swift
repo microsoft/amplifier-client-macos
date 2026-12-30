@@ -100,6 +100,85 @@ import ClientCore
         try await assertWraps(from: "first", to: "last", shift: true)
     }
 
+    func testWorkspacePagesEnableFullKeyboardTabNavigation() throws {
+        let first = try service("first"), second = try service("second")
+        let controller = try makeWindow(first); defer { controller.close() }
+        XCTAssertTrue(controller.webView.configuration.preferences.tabFocusesLinks)
+
+        controller.update([first, second])
+        controller.select(second)
+        XCTAssertTrue(controller.webView.configuration.preferences.tabFocusesLinks)
+
+        let supplied = WKWebViewConfiguration()
+        supplied.preferences.tabFocusesLinks = false
+        let popup = WorkspaceWindow(destination: try WorkspaceDestination(service: first), configuration: supplied)
+        defer { popup.close() }
+        XCTAssertTrue(popup.webView.configuration.preferences.tabFocusesLinks)
+    }
+
+    func testTabVisitsPlainButtonsAndLinksAndRespectsPreventDefault() async throws {
+        let controller = try makeWindow(service("first")); defer { controller.close() }
+        controller.show()
+        let page = controller.webView, window = try XCTUnwrap(controller.window)
+        let original = page.navigationDelegate
+        let loaded = expectation(description: "Controls document loaded")
+        let delegate = LoadedDocument(loaded)
+        page.stopLoading(); page.navigationDelegate = delegate
+        page.loadHTMLString("""
+        <!doctype html><html><body>
+        <button id="first" type="button">Chat 1</button>
+        <details><summary id="summary">Workspaces</summary></details>
+        <input id="check" type="checkbox">
+        <a id="link" href="#chat">Link</a>
+        <div id="composer" contenteditable="true">hi</div>
+        <button id="last" type="button">Send</button>
+        <script>
+        window._preventOnce = false;
+        window._lastAlt = null;
+        document.addEventListener('keydown', e => {
+          if (e.key === 'Tab') {
+            window._lastAlt = e.altKey;
+            if (window._preventOnce) { window._preventOnce = false; e.preventDefault(); }
+          }
+        });
+        </script>
+        </body></html>
+        """, baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 10)
+        page.navigationDelegate = original
+        XCTAssertTrue(window.makeFirstResponder(page))
+
+        func sendTab(shift: Bool) throws {
+            let character = shift ? "\u{19}" : "\t"
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: shift ? .shift : [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: character,
+                charactersIgnoringModifiers: character, isARepeat: false, keyCode: 48))
+            window.sendEvent(event)
+        }
+
+        _ = try await page.evaluateJavaScript("document.getElementById('composer').focus(); true")
+        try await settle(page, on: "composer")
+        for expected in ["last", "first", "summary", "check", "link", "composer"] {
+            try sendTab(shift: false)
+            try await settle(page, on: expected)
+            let altKey = try await page.evaluateJavaScript("window._lastAlt") as? Bool
+            XCTAssertEqual(altKey, false)
+        }
+
+        _ = try await page.evaluateJavaScript("document.getElementById('first').focus(); true")
+        try await settle(page, on: "first")
+        try sendTab(shift: true)
+        try await settle(page, on: "last")
+
+        _ = try await page.evaluateJavaScript("document.getElementById('composer').focus(); window._preventOnce = true; true")
+        try await settle(page, on: "composer")
+        try sendTab(shift: false)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let stayed = try await page.evaluateJavaScript("document.activeElement.id") as? String
+        XCTAssertEqual(stayed, "composer")
+    }
+
     /// Real key events through the real window and WebKit, twice around so the
     /// hand-off is also shown to work after its first use.
     private func assertWraps(from start: String, to end: String, shift: Bool) async throws {

@@ -1595,6 +1595,7 @@ public enum WorkspaceVoiceHUDState: Equatable, Sendable {
         restart = viewID.map(WorkspaceViewRestart.init(id:)) ?? WorkspaceViewRestart()
         chrome = WorkspaceChrome(origin: destination.url, settingsSupported: settingsSupported)
         let configuration = supplied ?? WKWebViewConfiguration()
+        configuration.preferences.tabFocusesLinks = true
         if supplied == nil { configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: WorkspaceWindow.profileIdentifier(destination)) }
         chrome.install(in: configuration)
         configuration.userContentController.addUserScript(WorkspaceLaunch.script(origin: destination.url))

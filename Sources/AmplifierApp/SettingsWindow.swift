@@ -75,6 +75,7 @@ enum ConnectionAction { case pause, resume, forget }
         self.maintenanceState = maintenanceState; self.connect = connect
         self.rendererURL = rendererURL ?? Bundle.main.resourceURL?.appendingPathComponent("Settings/native-settings.html")
         let configuration = WKWebViewConfiguration(); configuration.websiteDataStore = .nonPersistent()
+        configuration.preferences.tabFocusesLinks = true
         view = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 680), configuration: configuration)
         view.isInspectable = webInspectorEnabled
         super.init()
