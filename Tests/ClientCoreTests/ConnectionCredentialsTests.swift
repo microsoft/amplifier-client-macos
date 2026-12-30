@@ -141,6 +141,7 @@ private final class BlockingCredentialStore: CredentialStore, @unchecked Sendabl
     var resumedIDs: [String] = []
     var forgottenIDs: [String] = []
     var reportedRollbackFailures: [(account: String, error: Error)] = []
+    var onRollbackFailure: ((String, Error) -> Void)?
     var journal = Journal()
     lazy var coordinator = ConnectionCredentialCoordinator(
         store: store,
@@ -181,6 +182,7 @@ private final class BlockingCredentialStore: CredentialStore, @unchecked Sendabl
             },
             reportRollbackFailure: { [unowned self] account, error in
                 self.reportedRollbackFailures.append((account, error))
+                self.onRollbackFailure?(account, error)
             }
         )
     )
@@ -851,12 +853,12 @@ private final class BlockingCredentialStore: CredentialStore, @unchecked Sendabl
                 XCTFail("Cancelled Connect must throw CancellationError immediately")
             } catch is CancellationError {}
 
+            let rollbackReported = expectation(description: "Late background rollback failure reported")
+            harness.onRollbackFailure = { _, _ in rollbackReported.fulfill() }
+
             saveGate.release()
             await harness.coordinator.waitUntilSettled(for: office.address)
-            // Yield so the MainActor notification Task from background rollback executes.
-            for _ in 0..<5 where harness.reportedRollbackFailures.isEmpty {
-                await Task.yield()
-            }
+            await fulfillment(of: [rollbackReported], timeout: 3)
             XCTAssertEqual(harness.reportedRollbackFailures.count, 1)
             XCTAssertEqual(harness.reportedRollbackFailures.first?.account, office.address)
             XCTAssertTrue(harness.reportedRollbackFailures.first?.error.localizedDescription.contains("could not be restored") == true)

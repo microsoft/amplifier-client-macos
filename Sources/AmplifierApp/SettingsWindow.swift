@@ -30,6 +30,7 @@ import WorkspaceKit
     private var serviceActions: Set<String> = []
     private var localHostAvailable = false
     private var notice = ""
+    private var pendingRollbackFailure: String?
     private var operationTask: Task<Void, Never>?
     private var operationSequence: UInt64 = 0
     private var pairingConnectionID: String?
@@ -131,9 +132,25 @@ import WorkspaceKit
     var readyForAppRestart: Bool { operationTask == nil && window?.attachedSheet == nil }
     func cancelPendingConnectionOperation() { operationTask?.cancel() }
     func reportCredentialRollbackFailure(_ error: Error) {
-        guard operationTask == nil else { return }
-        notice = error.localizedDescription
-        publish()
+        let message = error.localizedDescription
+        if operationTask == nil {
+            pendingRollbackFailure = nil
+            notice = message
+            publish()
+        } else {
+            if let existing = pendingRollbackFailure, !existing.isEmpty {
+                if !existing.contains(message) {
+                    pendingRollbackFailure = existing + " " + message
+                }
+            } else {
+                pendingRollbackFailure = message
+            }
+            NSLog("Amplifier Settings: retained credential rollback failure while another operation is active: %@", message)
+        }
+    }
+    private func consumePendingRollbackFailure() -> String? {
+        defer { pendingRollbackFailure = nil }
+        return pendingRollbackFailure
     }
     var showingUpdates: Bool { window?.isVisible == true && section == .updates }
     func read(service: RegisteredService?) -> [String: Any] {
@@ -485,16 +502,31 @@ import WorkspaceKit
             do {
                 try await operation()
                 try Task.checkCancellation()
-                if self.operationSequence == sequence, let successNotice {
-                    self.notice = successNotice
+                if self.operationSequence == sequence {
+                    if let rollbackWarning = self.consumePendingRollbackFailure() {
+                        self.notice = rollbackWarning
+                    } else if let successNotice {
+                        self.notice = successNotice
+                    }
                 }
             } catch is CancellationError {
                 if self.operationSequence == sequence {
-                    self.notice = cancelledNotice
+                    if let rollbackWarning = self.consumePendingRollbackFailure() {
+                        self.notice = rollbackWarning
+                    } else {
+                        self.notice = cancelledNotice
+                    }
                 }
             } catch {
                 if self.operationSequence == sequence {
-                    self.notice = error.localizedDescription
+                    let operationError = error.localizedDescription
+                    if let rollbackWarning = self.consumePendingRollbackFailure() {
+                        self.notice = operationError.contains(rollbackWarning)
+                            ? operationError
+                            : operationError + " " + rollbackWarning
+                    } else {
+                        self.notice = operationError
+                    }
                 }
             }
         }

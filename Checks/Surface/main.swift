@@ -931,6 +931,7 @@ MainActor.assumeIsolated {
     var asyncResumedIDs: [String] = []
     var asyncForgottenIDs: [String] = []
     var asyncInFlight = Set<String>()
+    var asyncRollbackFailureCount = 0
     var asyncSettings: SettingsContent!
     @MainActor func syncAsyncSettings() {
         asyncSettings.updateServices(asyncRegistry.services, preferredID: asyncRegistry.preferredID, statuses: [:])
@@ -951,7 +952,10 @@ MainActor.assumeIsolated {
             applyPaused: { _ in },
             applyResumed: { record in asyncResumedIDs.append(record.id) },
             applyForgotten: { id in asyncConnections.remove(id); asyncForgottenIDs.append(id) },
-            reportRollbackFailure: { _, error in asyncSettings.reportCredentialRollbackFailure(error) }
+            reportRollbackFailure: { _, error in
+                asyncRollbackFailureCount += 1
+                asyncSettings.reportCredentialRollbackFailure(error)
+            }
         )
     )
     @MainActor func waitUntilAccountSettled(_ account: String) {
@@ -1148,11 +1152,126 @@ MainActor.assumeIsolated {
     waitUntil("Rollback-failure Connect should enter off-main Keychain save") { rollbackFailGate.entered }
     try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
     waitUntil("Cancelled Connect should clear busy state immediately") { !asyncSettings.hasPendingConnectionOperation }
+    let rollbackCountBefore7 = asyncRollbackFailureCount
     rollbackFailGate.release()
     waitUntilAccountSettled(asyncLab.address)
-    waitUntil("Failed background rollback should replace unchanged notice") {
-        (asyncSettings.read()["notice"] as? String)?.contains("could not be restored") == true
-    }
+    waitUntil("Failed background rollback should notify Settings") { asyncRollbackFailureCount == rollbackCountBefore7 + 1 }
+    precondition((asyncSettings.read()["notice"] as? String)?.contains("could not be restored") == true,
+                 "Failed background rollback should replace unchanged notice")
+
+    // 8. Late rollback failure from cancelled Connect A arriving while Connect B is active
+    //    must be retained and surfaced when B finishes (success, error, or cancel), then cleared.
+    let asyncSecond = try! asyncRegistry.registerWorkspace(address: "https://async-second.example", name: "Async Second")
+    asyncConnections.insert(asyncSecond.id)
+    syncAsyncSettings()
+
+    // 8a. Connect B succeeds after A's late rollback failure arrives while B is active.
+    asyncStore.seed("prior-lab-token", for: asyncLab.address)
+    let overlapAGate1 = SurfaceKeychainGate()
+    defer { overlapAGate1.release() }
+    asyncStore.enqueue(.save, gate: overlapAGate1)
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Overlap A1 should enter off-main Keychain save") { overlapAGate1.entered }
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    waitUntil("Cancelled Overlap A1 should clear busy state immediately") { !asyncSettings.hasPendingConnectionOperation }
+
+    let overlapBGate1 = SurfaceKeychainGate()
+    defer { overlapBGate1.release() }
+    asyncStore.enqueue(.save, gate: overlapBGate1)
+    try! act(asyncSettings, "connection-tempo", ["id": asyncSecond.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Overlap B1 should enter off-main Keychain save") { overlapBGate1.entered }
+    precondition(asyncSettings.hasPendingConnectionOperation)
+
+    let rollbackCountBefore8a = asyncRollbackFailureCount
+    asyncStore.enqueue(.save, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain locked on overlapping restore."]))
+    overlapAGate1.release()
+    waitUntilAccountSettled(asyncLab.address)
+    waitUntil("Late rollback failure from A1 should notify Settings while B1 is active") { asyncRollbackFailureCount == rollbackCountBefore8a + 1 }
+    precondition(asyncSettings.hasPendingConnectionOperation, "Connect B1 must still be active when A1's rollback failure arrives")
+
+    overlapBGate1.release()
+    waitUntil("Connect B1 should complete") { !asyncSettings.hasPendingConnectionOperation }
+    waitUntilAccountSettled(asyncSecond.address)
+    precondition(asyncConnectedIDs.contains(asyncSecond.id) && asyncStore.storedValue(for: asyncSecond.address) == "paired-synthetic-token")
+    let overlapNotice1 = asyncSettings.read()["notice"] as? String ?? ""
+    precondition(overlapNotice1.contains("could not be restored") && overlapNotice1.contains("Keychain locked on overlapping restore."),
+                 "Finishing Connect B must surface A's retained rollback warning instead of erasing it with a success notice")
+
+    // 8b. Connect B fails with its own error after A's late rollback failure arrives while B is active.
+    asyncStore.seed("prior-lab-token", for: asyncLab.address)
+    let overlapAGate2 = SurfaceKeychainGate()
+    defer { overlapAGate2.release() }
+    asyncStore.enqueue(.save, gate: overlapAGate2)
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Overlap A2 should enter off-main Keychain save") { overlapAGate2.entered }
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    waitUntil("Cancelled Overlap A2 should clear busy state immediately") { !asyncSettings.hasPendingConnectionOperation }
+
+    let overlapBGate2 = SurfaceKeychainGate()
+    defer { overlapBGate2.release() }
+    asyncStore.enqueue(.save, gate: overlapBGate2, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain denied for B."]))
+    try! act(asyncSettings, "connection-tempo", ["id": asyncSecond.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Overlap B2 should enter off-main Keychain save") { overlapBGate2.entered }
+    precondition(asyncSettings.hasPendingConnectionOperation)
+
+    let rollbackCountBefore8b = asyncRollbackFailureCount
+    asyncStore.enqueue(.save, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain locked on second restore."]))
+    overlapAGate2.release()
+    waitUntilAccountSettled(asyncLab.address)
+    waitUntil("Late rollback failure from A2 should notify Settings while B2 is active") { asyncRollbackFailureCount == rollbackCountBefore8b + 1 }
+    precondition(asyncSettings.hasPendingConnectionOperation)
+
+    overlapBGate2.release()
+    waitUntil("Connect B2 should finish with error") { !asyncSettings.hasPendingConnectionOperation }
+    waitUntilAccountSettled(asyncSecond.address)
+    let overlapNotice2 = asyncSettings.read()["notice"] as? String ?? ""
+    precondition(overlapNotice2.contains("Keychain denied for B.") && overlapNotice2.contains("Keychain locked on second restore."),
+                 "Failing Connect B must preserve both its own error and A's retained rollback warning")
+
+    // 8c. Connect B is cancelled after A's late rollback failure arrives while B is active.
+    asyncStore.seed("prior-lab-token", for: asyncLab.address)
+    let overlapAGate3 = SurfaceKeychainGate()
+    defer { overlapAGate3.release() }
+    asyncStore.enqueue(.save, gate: overlapAGate3)
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Overlap A3 should enter off-main Keychain save") { overlapAGate3.entered }
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    waitUntil("Cancelled Overlap A3 should clear busy state immediately") { !asyncSettings.hasPendingConnectionOperation }
+
+    let overlapBGate3 = SurfaceKeychainGate()
+    defer { overlapBGate3.release() }
+    asyncStore.enqueue(.save, gate: overlapBGate3)
+    try! act(asyncSettings, "connection-tempo", ["id": asyncSecond.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Overlap B3 should enter off-main Keychain save") { overlapBGate3.entered }
+    precondition(asyncSettings.hasPendingConnectionOperation)
+
+    let rollbackCountBefore8c = asyncRollbackFailureCount
+    asyncStore.enqueue(.save, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain locked on third restore."]))
+    overlapAGate3.release()
+    waitUntilAccountSettled(asyncLab.address)
+    waitUntil("Late rollback failure from A3 should notify Settings while B3 is active") { asyncRollbackFailureCount == rollbackCountBefore8c + 1 }
+    precondition(asyncSettings.hasPendingConnectionOperation)
+
+    try! act(asyncSettings, "connection-tempo", ["id": asyncSecond.id])
+    waitUntil("Cancelled Connect B3 should clear busy state immediately") { !asyncSettings.hasPendingConnectionOperation }
+    overlapBGate3.release()
+    waitUntilAccountSettled(asyncSecond.address)
+    let overlapNotice3 = asyncSettings.read()["notice"] as? String ?? ""
+    precondition(overlapNotice3.contains("could not be restored") && overlapNotice3.contains("Keychain locked on third restore."),
+                 "Cancelling Connect B must surface A's retained rollback warning instead of an unchanged notice")
+
+    // 8d. Subsequent clean operation clears the previously surfaced rollback warning.
+    try! act(asyncSettings, "connection-disconnect", ["id": asyncSecond.id])
+    waitUntil("Pause after surfaced rollback warning should complete") { !asyncSettings.hasPendingConnectionOperation }
+    precondition((asyncSettings.read()["notice"] as? String) == "",
+                 "Retained rollback warning must be cleared once surfaced")
+
     precondition(!asyncStore.hadMainThreadViolation(), "Every Keychain operation in Settings must run off MainActor")
     asyncSettings.close()
     print("PASS: async Settings Keychain operations (manual Connect, browser pairing, Resume, confirmed Forget, cancellation, denial, delivery recheck, rollback and per-account serialization)")
