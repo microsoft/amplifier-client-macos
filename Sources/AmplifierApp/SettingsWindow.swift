@@ -7,8 +7,6 @@ import ClientCore
 import WorkspaceKit
 #endif
 
-enum ConnectionAction { case pause, resume, forget }
-
 /// Local settings retain their existing owners. Their only ordinary form is the
 /// shared client presentation; native sheets collect credentials at action time.
 @MainActor final class SettingsContent: NSObject, WKNavigationDelegate {
@@ -32,14 +30,15 @@ enum ConnectionAction { case pause, resume, forget }
     private var serviceActions: Set<String> = []
     private var localHostAvailable = false
     private var notice = ""
-    private var pairingTask: Task<Void, Never>?
+    private var operationTask: Task<Void, Never>?
+    private var operationSequence: UInt64 = 0
     private var pairingConnectionID: String?
     private var revision = 0
     private var documentRevision = 0
     private var lastSnapshot: Data?
     private var lastActionState: Data?
     private let preferenceChanged: (String) -> Void
-    private let connectionAction: ((ConnectionAction, String) throws -> Void)?
+    private let connectionAction: ((ConnectionAction, String) async throws -> Void)?
     private let selectService: ((String) throws -> Void)?
     private let renameService: ((String, String) throws -> Void)?
     private let manageDevices: ((String) throws -> Void)?
@@ -59,10 +58,10 @@ enum ConnectionAction { case pause, resume, forget }
     private let automaticDesktopUpdates: ((Bool) -> Void)?
     private let updateAmplifier: (() -> Void)?
     private let maintenanceState: (() -> (summary: String, canUpdate: Bool))?
-    private let connect: (String, String, String) throws -> Void
+    private let connect: (String, String, String) async throws -> Void
 
     init(defaults: UserDefaults, recoveryPath: String?,
-         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, checkDesktopUpdateSilently: (() -> Void)? = nil, checkAmplifierUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, canCheckSilently: Bool, available: Bool, automatic: Bool?, summary: String))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, updateAmplifier: (() -> Void)? = nil, maintenanceState: (() -> (summary: String, canUpdate: Bool))? = nil, connect: @escaping (String, String, String) throws -> Void, rendererURL: URL? = nil, webInspectorEnabled: Bool = false) {
+         preferenceChanged: @escaping (String) -> Void, connectionAction: ((ConnectionAction, String) async throws -> Void)? = nil, selectService: ((String) throws -> Void)? = nil, renameService: ((String, String) throws -> Void)? = nil, manageDevices: ((String) throws -> Void)? = nil, guidedConnection: (() -> Void)? = nil, openWorkspace: ((String, String) throws -> Void)? = nil, useThisMac: (() -> Void)? = nil, repairLocal: ((String) -> Void)? = nil, resetLocal: ((String) -> Void)? = nil, removeLocal: ((String) -> Void)? = nil, pair: ((String, @escaping (String) -> Void) async throws -> String)? = nil, localServiceAction: ((String) -> Void)? = nil, removeSoftware: (() -> Void)? = nil, checkDesktopUpdate: (() -> Void)? = nil, checkDesktopUpdateSilently: (() -> Void)? = nil, checkAmplifierUpdate: (() -> Void)? = nil, desktopUpdateState: (() -> (canCheck: Bool, canCheckSilently: Bool, available: Bool, automatic: Bool?, summary: String))? = nil, automaticDesktopUpdates: ((Bool) -> Void)? = nil, updateAmplifier: (() -> Void)? = nil, maintenanceState: (() -> (summary: String, canUpdate: Bool))? = nil, connect: @escaping (String, String, String) async throws -> Void, rendererURL: URL? = nil, webInspectorEnabled: Bool = false) {
         self.defaults = defaults
         self.preferenceChanged = preferenceChanged; self.connectionAction = connectionAction
         self.selectService = selectService; self.renameService = renameService; self.manageDevices = manageDevices
@@ -128,7 +127,9 @@ enum ConnectionAction { case pause, resume, forget }
         return local.count == 1 ? local.first : nil
     }
     private var localContext: Bool { context == nil || contextService?.managedLocal != nil }
-    var readyForAppRestart: Bool { pairingTask == nil && window?.attachedSheet == nil }
+    var hasPendingConnectionOperation: Bool { operationTask != nil }
+    var readyForAppRestart: Bool { operationTask == nil && window?.attachedSheet == nil }
+    func cancelPendingConnectionOperation() { operationTask?.cancel() }
     var showingUpdates: Bool { window?.isVisible == true && section == .updates }
     func read(service: RegisteredService?) -> [String: Any] {
         context = service; nativeOnly = false
@@ -142,7 +143,7 @@ enum ConnectionAction { case pause, resume, forget }
         let local = localRecord, desktop = desktopUpdateState?(), maintenance = maintenanceState?()
         let automatic: Any
         if let value = desktop?.automatic { automatic = value } else { automatic = NSNull() }
-        let usable = catalogAvailable && pairingTask == nil
+        let usable = catalogAvailable && operationTask == nil
         let actions = usable && local != nil ? serviceActions : []
         let state = actions.contains("start") ? "stopped" : actions.contains("stop") ? "running" : "unknown"
         var preferences: [String: Any] = ["openAtLogin": loginItem.requested,
@@ -198,6 +199,7 @@ enum ConnectionAction { case pause, resume, forget }
             },
             "currentConnectionId": snapshot["currentConnectionId"]!,
             "pairingConnectionId": snapshot["pairingConnectionId"]!,
+            "operationBusy": operationTask != nil,
             "connectedHost": snapshot["connectedHost"]!,
             "catalogAvailable": catalogAvailable,
             "localService": ["state": state, "canStart": localService["canStart"]!, "canStop": localService["canStop"]!,
@@ -265,19 +267,19 @@ enum ConnectionAction { case pause, resume, forget }
         guard let request = WorkspaceSettingsRequest.read(action, arguments: args) else { throw SettingsError.unsupported }
         let current = read()
         guard (request.arguments["revision"] as? NSNumber)?.intValue == current["revision"] as? Int else { throw SettingsError.changed }
-        if action == "connection-tempo", args["id"] as? String == pairingConnectionID, let pairingTask {
-            pairingTask.cancel(); notice = "Cancelling approval…"; publish(); return read()
+        if action == "connection-tempo", args["id"] as? String == pairingConnectionID, let operationTask {
+            operationTask.cancel(); notice = "Cancelling approval…"; publish(); return read()
         }
         guard window?.attachedSheet == nil else { throw SettingsError.unavailable }
         let needsCatalog = action.hasPrefix("connection-") || action.hasPrefix("service-")
             || ["manage-devices", "repair", "reset", "remove-host", "update-install"].contains(action)
-        guard !needsCatalog || (catalogAvailable && pairingTask == nil) else { throw SettingsError.unavailable }
+        guard !needsCatalog || (catalogAvailable && operationTask == nil) else { throw SettingsError.unavailable }
         let record: RegisteredService?
         if let id = args["id"] as? String {
             guard let found = services.first(where: { $0.id == id }) else { throw SettingsError.changed }
             record = found
         } else { record = nil }
-        if pairingTask == nil && catalogAvailable { notice = "" }
+        if operationTask == nil && catalogAvailable { notice = "" }
         switch action {
         case "preference": try changePreference(args["key"] as! String, value: args["value"]!)
         case "login-settings": SMAppService.openSystemSettingsLoginItems()
@@ -286,7 +288,21 @@ enum ConnectionAction { case pause, resume, forget }
         case "connection-edit": edit(record!)
         case "connection-default": guard let selectService else { throw SettingsError.unavailable }; try selectService(record!.id)
         case "connection-open": guard let openWorkspace else { throw SettingsError.unavailable }; try openWorkspace(record!.address, record!.name)
-        case "connection-disconnect": guard let connectionAction else { throw SettingsError.unavailable }; try connectionAction(record!.paused ? .resume : .pause, record!.id)
+        case "connection-disconnect":
+            guard let connectionAction else { throw SettingsError.unavailable }
+            let target = record!
+            let actionKind: ConnectionAction = target.paused ? .resume : .pause
+            startConnectionOperation(
+                for: target.id,
+                pairing: false,
+                pendingNotice: actionKind == .resume ? "Checking saved credential…" : "Disconnecting…",
+                successNotice: "",
+                cancelledNotice: actionKind == .resume
+                    ? "Resume cancelled. The saved connection is unchanged."
+                    : "Disconnect cancelled. The saved connection is unchanged."
+            ) {
+                try await connectionAction(actionKind, target.id)
+            }
         case "connection-forget": forget(record!)
         case "connection-tempo": approve(record!)
         case "manage-devices": guard let contextService, let manageDevices else { throw SettingsError.unavailable }; try manageDevices(contextService.address)
@@ -328,7 +344,7 @@ enum ConnectionAction { case pause, resume, forget }
         alert.beginSheetModal(for: window, completionHandler: completion)
     }
     func enterAddress() {
-        guard pairingTask == nil else { return }
+        guard operationTask == nil else { return }
         let alert = NSAlert(); alert.messageText = "Add a computer"
         alert.informativeText = "Enter the address of Amplifier on that computer. You’ll sign in in its workspace."
         alert.addButton(withTitle: "Open workspace"); alert.addButton(withTitle: "Cancel")
@@ -358,14 +374,23 @@ enum ConnectionAction { case pause, resume, forget }
         }
     }
     private func forget(_ record: RegisteredService) {
+        guard operationTask == nil else { return }
         let alert = NSAlert(); alert.messageText = "Forget this computer on this Mac?"
         alert.informativeText = "Removes this saved connection and its credential. Chats and other computers are kept."
         alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Forget computer")
         sheet(alert) { [weak self] answer in
             guard answer == .alertSecondButtonReturn, let self else { return }
-            do { guard self.services.contains(record), let action = self.connectionAction else { throw SettingsError.changed }
-                try action(.forget, record.id); self.notice = "Computer forgotten. Chats are kept."; self.publish()
-            } catch { self.report(error) }
+            guard self.operationTask == nil else { self.report(SettingsError.unavailable); return }
+            guard self.services.contains(record), let action = self.connectionAction else { self.report(SettingsError.changed); return }
+            self.startConnectionOperation(
+                for: record.id,
+                pairing: false,
+                pendingNotice: "Forgetting computer…",
+                successNotice: "Computer forgotten. Chats are kept.",
+                cancelledNotice: "Forget cancelled. The saved connection is unchanged."
+            ) {
+                try await action(.forget, record.id)
+            }
         }
     }
     func connectLocalHost(_ origin: String) {
@@ -379,37 +404,96 @@ enum ConnectionAction { case pause, resume, forget }
         } catch { report(error) }
     }
     private func approve(_ record: RegisteredService) {
-        guard pairingTask == nil, let pair else { return }
+        guard operationTask == nil, let pair else { return }
         let alert = NSAlert(); alert.messageText = "Connect Tempo to " + record.displayName
         alert.informativeText = "Approve this Mac in the computer’s browser, or enter an existing access token here."
         alert.addButton(withTitle: "Approve in browser"); alert.addButton(withTitle: "Use token"); alert.addButton(withTitle: "Cancel")
         let token = NSSecureTextField(string: ""); token.placeholderString = "Access token (optional)"
         token.frame = NSRect(x: 0, y: 0, width: 360, height: 26); alert.accessoryView = token
         sheet(alert) { [weak self] answer in
-            guard let self, self.services.contains(record) else { return }
+            let enteredToken = token.stringValue
+            token.stringValue = ""
+            guard let self else { return }
+            guard self.services.contains(record) else {
+                if answer != .alertThirdButtonReturn { self.report(SettingsError.changed) }
+                return
+            }
             if answer == .alertSecondButtonReturn {
-                do { guard !token.stringValue.isEmpty else { throw SettingsError.unavailable }
-                    try self.connect(record.address, token.stringValue, record.name); token.stringValue = ""; self.publish()
-                } catch { token.stringValue = ""; self.report(error) }
-            } else if answer == .alertFirstButtonReturn {
-                token.stringValue = ""; self.notice = "Opening browser approval…"; self.pairingConnectionID = record.id
-                self.pairingTask = Task { @MainActor [weak self] in
+                guard self.operationTask == nil else { self.report(SettingsError.unavailable); return }
+                guard !enteredToken.isEmpty else { self.report(SettingsError.unavailable); return }
+                self.startConnectionOperation(
+                    for: record.id,
+                    pairing: true,
+                    pendingNotice: "Saving connection…",
+                    successNotice: "Tempo connected.",
+                    cancelledNotice: "Approval cancelled. The saved connection is unchanged."
+                ) { [weak self] in
                     guard let self else { return }
-                    defer { self.pairingTask = nil; self.pairingConnectionID = nil; self.publish() }
-                    do {
-                        let credential = try await pair(record.address) { [weak self] code in
-                            self?.notice = "Match code \(code) in your browser, then allow the connection."; self?.publish()
-                        }
-                        try Task.checkCancellation()
-                        guard self.services.contains(record) else { throw SettingsError.changed }
-                        try self.connect(record.address, credential, record.name)
-                        self.notice = "Tempo connected."
-                    } catch is CancellationError { self.notice = "Approval cancelled. The saved connection is unchanged." }
-                    catch { self.report(error) }
+                    try await self.connect(record.address, enteredToken, record.name)
                 }
-                self.publish()
-            } else { token.stringValue = "" }
+            } else if answer == .alertFirstButtonReturn {
+                guard self.operationTask == nil else { self.report(SettingsError.unavailable); return }
+                self.startConnectionOperation(
+                    for: record.id,
+                    pairing: true,
+                    pendingNotice: "Opening browser approval…",
+                    successNotice: "Tempo connected.",
+                    cancelledNotice: "Approval cancelled. The saved connection is unchanged."
+                ) { [weak self] in
+                    guard let self else { return }
+                    let sequence = self.operationSequence
+                    let credential = try await pair(record.address) { [weak self] code in
+                        guard let self, self.operationSequence == sequence else { return }
+                        self.notice = "Match code \(code) in your browser, then allow the connection."
+                        self.publish()
+                    }
+                    try Task.checkCancellation()
+                    guard self.operationSequence == sequence, self.services.contains(record) else { throw SettingsError.changed }
+                    self.notice = "Saving connection…"; self.publish()
+                    try await self.connect(record.address, credential, record.name)
+                }
+            }
         }
+    }
+    private func startConnectionOperation(
+        for connectionID: String,
+        pairing: Bool,
+        pendingNotice: String,
+        successNotice: String?,
+        cancelledNotice: String,
+        operation: @escaping @MainActor () async throws -> Void
+    ) {
+        operationTask?.cancel()
+        operationSequence &+= 1
+        let sequence = operationSequence
+        notice = pendingNotice
+        pairingConnectionID = pairing ? connectionID : nil
+        operationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.operationSequence == sequence {
+                    self.operationTask = nil
+                    self.pairingConnectionID = nil
+                    self.publish()
+                }
+            }
+            do {
+                try await operation()
+                try Task.checkCancellation()
+                if self.operationSequence == sequence, let successNotice {
+                    self.notice = successNotice
+                }
+            } catch is CancellationError {
+                if self.operationSequence == sequence {
+                    self.notice = cancelledNotice
+                }
+            } catch {
+                if self.operationSequence == sequence {
+                    self.notice = error.localizedDescription
+                }
+            }
+        }
+        publish()
     }
 }
 #endif

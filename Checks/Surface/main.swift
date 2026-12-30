@@ -562,14 +562,17 @@ MainActor.assumeIsolated {
         do { try action(); preconditionFailure("The unavailable Settings action was admitted") }
         catch { }
     }
+    @MainActor func waitUntil(_ message: String, timeout: TimeInterval = 3, condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(condition(), message)
+    }
     @MainActor func finishSheet(_ content: SettingsContent, answer: NSApplication.ModalResponse) {
         let sheet = content.window!.attachedSheet!
         content.window!.endSheet(sheet, returnCode: answer)
-        let deadline = Date().addingTimeInterval(3)
-        while content.window!.attachedSheet != nil && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-        }
-        precondition(content.window!.attachedSheet == nil)
+        waitUntil("Sheet did not dismiss") { content.window!.attachedSheet == nil }
     }
     var changes: [String] = []; var connections = 0; var connectionActions: [ConnectionAction] = []
     var service = try! RegisteredService(address: "http://127.0.0.1:8941", name: "Office")
@@ -634,7 +637,9 @@ MainActor.assumeIsolated {
     try! act(settings, "preference", ["key": "tempoEnabled", "value": true])
     settings.updateServices([service], preferredID: service.id, statuses: [service.id: "Ready"])
     try! act(settings, "connection-disconnect", ["id": service.id])
+    waitUntil("Pause action did not complete") { connectionActions == [.pause] && service.paused && !settings.hasPendingConnectionOperation }
     try! act(settings, "connection-disconnect", ["id": service.id])
+    waitUntil("Resume action did not complete") { connectionActions == [.pause, .resume] && !service.paused && !settings.hasPendingConnectionOperation }
     precondition(connectionActions == [.pause, .resume] && !service.paused && connections == 0)
 
     var catalog = ServiceRegistry()
@@ -666,6 +671,7 @@ MainActor.assumeIsolated {
     refused { try act(managed, "repair") }
     try! act(managed, "connection-default", ["id": office.id])
     try! act(managed, "connection-disconnect", ["id": office.id])
+    waitUntil("Managed pause did not complete") { catalog.services[0].paused && !managed.hasPendingConnectionOperation }
     precondition(catalog.preferredID == office.id && changedIDs == [office.id] && catalog.services[0].paused && !catalog.services[1].paused)
     managed.present(section: .updates, service: localRecord, nativeOnly: true)
     try! act(managed, "repair"); try! act(managed, "reset"); try! act(managed, "remove-host")
@@ -864,6 +870,209 @@ MainActor.assumeIsolated {
     ambiguous.updateServices([office, localRecord, secondLocal], preferredID: office.id, statuses: [:])
     precondition(local(ambiguous)["canRepair"] as? Bool == false)
     refused { try act(ambiguous, "repair") }; ambiguous.close()
+
+    // Async Settings Keychain operations: hold injected save/read/remove pending off MainActor
+    // and prove the main RunLoop and Settings preferences stay responsive across all 4 flows.
+    final class SurfaceKeychainGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var enteredFlag = false
+        private let releaseSemaphore = DispatchSemaphore(value: 0)
+        private var released = false
+        var entered: Bool { lock.lock(); defer { lock.unlock() }; return enteredFlag }
+        func enterAndBlock() {
+            lock.lock(); enteredFlag = true; lock.unlock()
+            releaseSemaphore.wait()
+        }
+        func release() {
+            lock.lock(); guard !released else { lock.unlock(); return }; released = true; lock.unlock()
+            releaseSemaphore.signal()
+        }
+    }
+    final class SurfaceBlockingStore: CredentialStore, @unchecked Sendable {
+        enum Op { case read, save, remove }
+        private let lock = NSLock()
+        private var tokens: [String: String] = [:]
+        private var plans: [Op: [(SurfaceKeychainGate?, Error?)]] = [:]
+        private var mainThreadViolation = false
+        func seed(_ token: String, for account: String) { lock.lock(); tokens[account] = token; lock.unlock() }
+        func enqueue(_ op: Op, gate: SurfaceKeychainGate? = nil, error: Error? = nil) {
+            lock.lock(); plans[op, default: []].append((gate, error)); lock.unlock()
+        }
+        func hadMainThreadViolation() -> Bool { lock.lock(); defer { lock.unlock() }; return mainThreadViolation }
+        private func take(_ op: Op) -> (SurfaceKeychainGate?, Error?)? {
+            lock.lock(); defer { lock.unlock() }
+            if Thread.isMainThread { mainThreadViolation = true }
+            guard var list = plans[op], !list.isEmpty else { return nil }
+            let item = list.removeFirst(); plans[op] = list; return item
+        }
+        func read(_ account: String) throws -> String? {
+            let plan = take(.read); plan?.0?.enterAndBlock()
+            if let error = plan?.1 { throw error }
+            lock.lock(); defer { lock.unlock() }; return tokens[account]
+        }
+        func save(_ token: String, for account: String) throws {
+            let plan = take(.save); plan?.0?.enterAndBlock()
+            if let error = plan?.1 { throw error }
+            lock.lock(); tokens[account] = token; lock.unlock()
+        }
+        func remove(for account: String) throws {
+            let plan = take(.remove); plan?.0?.enterAndBlock()
+            if let error = plan?.1 { throw error }
+            lock.lock(); tokens.removeValue(forKey: account); lock.unlock()
+        }
+    }
+    let asyncStore = SurfaceBlockingStore()
+    var asyncRegistry = ServiceRegistry()
+    let asyncOffice = try! asyncRegistry.registerWorkspace(address: "https://async-office.example", name: "Async Office")
+    let asyncLab = try! asyncRegistry.registerWorkspace(address: "https://async-lab.example", name: "Async Lab")
+    var asyncConnections: Set<String> = [asyncOffice.id, asyncLab.id]
+    var asyncConnectedIDs: [String] = []
+    var asyncResumedIDs: [String] = []
+    var asyncForgottenIDs: [String] = []
+    var asyncInFlight = Set<String>()
+    var asyncSettings: SettingsContent!
+    @MainActor func syncAsyncSettings() {
+        asyncSettings.updateServices(asyncRegistry.services, preferredID: asyncRegistry.preferredID, statuses: [:])
+    }
+    let asyncCoordinator = ConnectionCredentialCoordinator(
+        store: asyncStore,
+        hooks: .init(
+            isReady: { (true, true, false) },
+            currentRegistry: { asyncRegistry },
+            hasConnection: { asyncConnections.contains($0) },
+            requireIdle: { address in
+                guard !asyncInFlight.contains(address) else {
+                    throw NSError(domain: "Tempo", code: 3, userInfo: [NSLocalizedDescriptionKey: "Wait for this service's current message delivery to finish."])
+                }
+            },
+            saveRegistry: { next in asyncRegistry = next; syncAsyncSettings() },
+            applyConnected: { record in asyncConnections.insert(record.id); asyncConnectedIDs.append(record.id) },
+            applyPaused: { _ in },
+            applyResumed: { record in asyncResumedIDs.append(record.id) },
+            applyForgotten: { id in asyncConnections.remove(id); asyncForgottenIDs.append(id) }
+        )
+    )
+    asyncSettings = mountSettings(SettingsContent(
+        defaults: preferences, recoveryPath: nil, preferenceChanged: { _ in },
+        connectionAction: { action, id in try await asyncCoordinator.perform(action, id: id) },
+        pair: { _, showCode in showCode("1234"); return "paired-synthetic-token" },
+        connect: { address, token, name in try await asyncCoordinator.connect(address: address, token: token, name: name) }
+    ))
+    syncAsyncSettings()
+    asyncSettings.showWindow(nil)
+
+    // 1. Manual Connect ("Use token"): blocks in Keychain save while MainActor & preferences remain responsive, then cancels cleanly.
+    let manualCancelGate = SurfaceKeychainGate()
+    defer { manualCancelGate.release() }
+    asyncStore.enqueue(.save, gate: manualCancelGate)
+    try! act(asyncSettings, "connection-tempo", ["id": asyncOffice.id])
+    let manualSheet = asyncSettings.window!.attachedSheet!
+    func findSecureField(in view: NSView?) -> NSSecureTextField? {
+        guard let view else { return nil }
+        if let field = view as? NSSecureTextField { return field }
+        for sub in view.subviews { if let found = findSecureField(in: sub) { return found } }
+        return nil
+    }
+    findSecureField(in: manualSheet.contentView)!.stringValue = "manual-synthetic-token"
+    finishSheet(asyncSettings, answer: .alertSecondButtonReturn)
+    waitUntil("Manual Connect should enter off-main Keychain save") { manualCancelGate.entered }
+    precondition(asyncSettings.hasPendingConnectionOperation && !asyncSettings.readyForAppRestart)
+    precondition(asyncSettings.read()["pairingConnectionId"] as? String == asyncOffice.id)
+    // Main RunLoop and app-only preferences remain responsive while Keychain save is blocked.
+    try! act(asyncSettings, "preference", ["key": "tempoFinish", "value": "clear"])
+    precondition(preferences.string(forKey: "finish") == "clear", "Preferences stay responsive while Keychain is pending")
+    // Cancel pending manual connect via connection-tempo on the active pairingConnectionId.
+    try! act(asyncSettings, "connection-tempo", ["id": asyncOffice.id])
+    waitUntil("Cancelled manual connect should clear busy state immediately") { !asyncSettings.hasPendingConnectionOperation }
+    manualCancelGate.release()
+    precondition(asyncConnectedIDs.isEmpty && (asyncSettings.read()["notice"] as? String)?.contains("cancelled") == true)
+
+    // 2. Browser-pairing completion: pair completes -> blocks in Keychain read -> denial preserves prior state -> retry succeeds.
+    let pairDenyGate = SurfaceKeychainGate()
+    defer { pairDenyGate.release() }
+    asyncStore.enqueue(.save)
+    asyncStore.enqueue(.read, gate: pairDenyGate, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain access denied."]))
+    try! act(asyncSettings, "connection-tempo", ["id": asyncOffice.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Browser pairing completion should enter off-main Keychain read") { pairDenyGate.entered }
+    precondition(asyncSettings.hasPendingConnectionOperation && asyncConnectedIDs.isEmpty)
+    try! act(asyncSettings, "preference", ["key": "tempoFinish", "value": "dark"])
+    precondition(preferences.string(forKey: "finish") == "dark")
+    pairDenyGate.release()
+    waitUntil("Denied pairing Keychain read should finish and report error") { !asyncSettings.hasPendingConnectionOperation }
+    precondition(asyncConnectedIDs.isEmpty && (asyncSettings.read()["notice"] as? String) == "Keychain access denied.")
+
+    let pairAllowGate = SurfaceKeychainGate()
+    defer { pairAllowGate.release() }
+    asyncStore.enqueue(.save)
+    asyncStore.enqueue(.read, gate: pairAllowGate)
+    try! act(asyncSettings, "connection-tempo", ["id": asyncOffice.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Approved browser pairing should enter off-main Keychain read") { pairAllowGate.entered }
+    pairAllowGate.release()
+    waitUntil("Approved browser pairing should complete") { !asyncSettings.hasPendingConnectionOperation && asyncConnectedIDs == [asyncOffice.id] }
+    precondition((asyncSettings.read()["notice"] as? String) == "Tempo connected.")
+
+    // 3. Resume: pause first, then Resume blocks in Keychain read; changed in-flight delivery constraint rejects; next Resume succeeds.
+    try! act(asyncSettings, "connection-disconnect", ["id": asyncOffice.id])
+    waitUntil("Pause before Resume check did not complete") { !asyncSettings.hasPendingConnectionOperation && asyncRegistry.service(address: asyncOffice.address)?.paused == true }
+    let resumeDeliveryGate = SurfaceKeychainGate()
+    defer { resumeDeliveryGate.release() }
+    asyncStore.enqueue(.read, gate: resumeDeliveryGate)
+    try! act(asyncSettings, "connection-disconnect", ["id": asyncOffice.id])
+    waitUntil("Resume should enter off-main Keychain read") { resumeDeliveryGate.entered }
+    precondition(asyncSettings.hasPendingConnectionOperation && asyncRegistry.service(address: asyncOffice.address)?.paused == true)
+    asyncInFlight.insert(asyncOffice.address)
+    resumeDeliveryGate.release()
+    waitUntil("Resume with in-flight delivery should reject and keep paused") { !asyncSettings.hasPendingConnectionOperation }
+    precondition(asyncRegistry.service(address: asyncOffice.address)?.paused == true && asyncResumedIDs.isEmpty)
+    asyncInFlight.removeAll()
+
+    let resumeAllowGate = SurfaceKeychainGate()
+    defer { resumeAllowGate.release() }
+    asyncStore.enqueue(.read, gate: resumeAllowGate)
+    try! act(asyncSettings, "connection-disconnect", ["id": asyncOffice.id])
+    waitUntil("Second Resume should enter off-main Keychain read") { resumeAllowGate.entered }
+    resumeAllowGate.release()
+    waitUntil("Second Resume should unpause") { !asyncSettings.hasPendingConnectionOperation && asyncRegistry.service(address: asyncOffice.address)?.paused == false }
+    precondition(asyncResumedIDs == [asyncOffice.id])
+
+    // 4. Confirmed Forget: sheet returns immediately while Keychain remove blocks; denial preserves service; confirmed allow forgets cleanly.
+    let forgetDenyGate = SurfaceKeychainGate()
+    defer { forgetDenyGate.release() }
+    asyncStore.enqueue(.remove, gate: forgetDenyGate, error: NSError(domain: "SyntheticKeychain", code: -25293, userInfo: [NSLocalizedDescriptionKey: "Keychain remove denied."]))
+    try! act(asyncSettings, "connection-forget", ["id": asyncOffice.id])
+    finishSheet(asyncSettings, answer: .alertSecondButtonReturn)
+    waitUntil("Confirmed Forget should enter off-main Keychain remove") { forgetDenyGate.entered }
+    precondition(asyncSettings.hasPendingConnectionOperation && asyncRegistry.service(address: asyncOffice.address) != nil)
+    forgetDenyGate.release()
+    waitUntil("Denied Forget should finish and keep service") { !asyncSettings.hasPendingConnectionOperation }
+    precondition(asyncRegistry.service(address: asyncOffice.address) != nil && asyncForgottenIDs.isEmpty)
+
+    let forgetAllowGate = SurfaceKeychainGate()
+    defer { forgetAllowGate.release() }
+    asyncStore.enqueue(.remove, gate: forgetAllowGate)
+    try! act(asyncSettings, "connection-forget", ["id": asyncOffice.id])
+    finishSheet(asyncSettings, answer: .alertSecondButtonReturn)
+    waitUntil("Confirmed Forget allow should enter off-main Keychain remove") { forgetAllowGate.entered }
+    forgetAllowGate.release()
+    waitUntil("Confirmed Forget allow should remove service") { !asyncSettings.hasPendingConnectionOperation && asyncRegistry.service(address: asyncOffice.address) == nil }
+    precondition(asyncForgottenIDs == [asyncOffice.id] && (asyncSettings.read()["notice"] as? String) == "Computer forgotten. Chats are kept.")
+
+    // 5. Superseded late completion through SettingsContent + coordinator: Connect Lab blocked -> coordinator supersedes -> late release never connects Lab.
+    let supersededGate = SurfaceKeychainGate()
+    defer { supersededGate.release() }
+    asyncStore.enqueue(.save, gate: supersededGate)
+    try! act(asyncSettings, "connection-tempo", ["id": asyncLab.id])
+    finishSheet(asyncSettings, answer: .alertFirstButtonReturn)
+    waitUntil("Superseded Lab Connect should enter off-main Keychain save") { supersededGate.entered }
+    asyncCoordinator.cancelPending()
+    waitUntil("Superseded Lab Connect should exit immediately") { !asyncSettings.hasPendingConnectionOperation }
+    supersededGate.release()
+    precondition(asyncConnectedIDs == [asyncOffice.id], "Superseded late completion must never connect Lab")
+    precondition(!asyncStore.hadMainThreadViolation(), "Every Keychain operation in Settings must run off MainActor")
+    asyncSettings.close()
+    print("PASS: async Settings Keychain operations (manual Connect, browser pairing, Resume, confirmed Forget, cancellation, denial, delivery recheck and superseded fencing)")
     print("PASS: one shared Settings surface, explicit native actions, current revisions, saved connection identity and offline service controls")
     print("PASS: silent desktop capability, current revisions, unavailable probe refusal, service-independent checks and explicit desktop install")
     print("PASS: six shapes, exposed color swatches and glass choices, combined work/attention, hidden/offline animation suspension")

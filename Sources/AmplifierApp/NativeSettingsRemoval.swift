@@ -59,7 +59,7 @@ import Darwin
               NSDictionary(dictionary: defaults.persistentDomain(forName: "com.microsoft.amplifier.macos") ?? [:]).isEqual(to: domain) else { throw failure }
         // Includes accessible orphan records from an earlier registry-save
         // failure; no secret value is read and remote grants are not revoked.
-        try Keychain.removeNativeCredentials()
+        try await CredentialWork.runOffMain { try Keychain.removeNativeCredentials() }
         try store.removeSettingsRecords(original)
         defaults.removePersistentDomain(forName: "com.microsoft.amplifier.macos")
         guard defaults.synchronize(),
