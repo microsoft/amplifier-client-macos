@@ -58,11 +58,18 @@ enum Keychain {
     }
 }
 
+private struct SystemKeychainStore: CredentialStore {
+    func read(_ account: String) throws -> String? { try Keychain.read(account) }
+    func save(_ token: String, for account: String) throws { try Keychain.save(token, for: account) }
+    func remove(for account: String) throws { try Keychain.remove(for: account) }
+}
+
 @MainActor final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuDelegate, NSMenuItemValidation {
     // App-owned connection and delivery state is shared by every native surface.
     private let defaults = UserDefaults.standard
     private let updater = AppUpdater()
     private let workspaces = WorkspaceWindows()
+    private lazy var credentialCoordinator = makeCredentialCoordinator()
     private var localOperation = false
     private var observingLocalService = false
     private var localSnapshot: InstalledHostSnapshot?
@@ -479,6 +486,8 @@ enum Keychain {
         refreshWebInspectorMenuItems()
     }
     func applicationWillTerminate(_ notification: Notification) {
+        credentialCoordinator.cancelPending()
+        allSettings.forEach { $0.cancelPendingConnectionOperation() }
         pttHotkeys.unregisterAll() // A held shortcut cancels; it must never commit on quit.
         hotkeys.unregisterAll()
         hostInkBridge?.stop()
@@ -488,6 +497,51 @@ enum Keychain {
         voicePill.shutdown()
         for connection in orderedConnections { connection.stop() }
         clientStore = nil
+    }
+    private func makeCredentialCoordinator() -> ConnectionCredentialCoordinator {
+        ConnectionCredentialCoordinator(
+            store: SystemKeychainStore(),
+            hooks: .init(
+                isReady: { [weak self] in
+                    guard let self else { return (false, false, true) }
+                    return (self.registryReady, self.storageReady, self.quitting)
+                },
+                currentRegistry: { [weak self] in self?.registry ?? ServiceRegistry() },
+                hasConnection: { [weak self] id in self?.connections[id] != nil },
+                requireIdle: { [weak self] address in
+                    guard let self else { throw CompanionError.uncertain }
+                    try self.requireIdle(address)
+                },
+                saveRegistry: { [weak self] next in
+                    guard let self else { throw CompanionError.uncertain }
+                    try self.saveRegistry(next)
+                },
+                applyConnected: { [weak self] record in
+                    guard let self else { return }
+                    let state = self.connections[record.id] ?? ServiceConnection(record)
+                    self.connections[record.id] = state; state.registration = record
+                    state.onSnapshot = { [weak self] state, value, client in self?.receive(value, client: client, state: state) }
+                    state.onChange = { [weak self] in self?.rebuildMenu() }
+                    self.start(state); self.rebuildMenu()
+                },
+                applyPaused: { [weak self] record in
+                    guard let self, let state = self.connections[record.id] else { return }
+                    state.registration = record; self.start(state); self.rebuildMenu()
+                },
+                applyResumed: { [weak self] record in
+                    guard let self, let state = self.connections[record.id] else { return }
+                    state.registration = record; self.start(state); self.rebuildMenu()
+                },
+                applyForgotten: { [weak self] id in
+                    guard let self else { return }
+                    self.connections[id]?.stop(); self.connections.removeValue(forKey: id); self.rebuildMenu()
+                },
+                reportRollbackFailure: { [weak self] _, error in
+                    guard let self else { return }
+                    self.allSettings.forEach { $0.reportCredentialRollbackFailure(error) }
+                }
+            )
+        )
     }
     @objc private func wake() { connect(); refreshLocalService(force: true) }
     private func persist() throws {
@@ -520,8 +574,9 @@ enum Keychain {
         rebuildMenu()
     }
     private func start(_ state: ServiceConnection) {
+        let coordinator = credentialCoordinator
         state.start(clientID: journal.clientID, token: { address in
-            try await Task.detached { try Keychain.read(address) }.value
+            try await coordinator.readCredential(for: address)
         })
     }
     private func synchronizeHostInkBridge() {
@@ -885,7 +940,7 @@ enum Keychain {
         }
     }
     private var nativeRestartRefusal: WorkspaceRestartRefusal? {
-        if quitting || localOperation || maintenanceBusy || !sends.isEmpty || !notificationWaits.isEmpty {
+        if quitting || localOperation || maintenanceBusy || credentialCoordinator.hasPendingOperation || !sends.isEmpty || !notificationWaits.isEmpty {
             return WorkspaceRestartRefusal(.nativeAction)
         }
         if let settings = allSettings.first(where: { !$0.readyForAppRestart }) {
@@ -1342,20 +1397,8 @@ enum Keychain {
             throw NSError(domain: "Tempo", code: 3, userInfo: [NSLocalizedDescriptionKey: "Wait for this service's current message delivery to finish."])
         }
     }
-    private func changeConnection(_ action: ConnectionAction, id: String) throws {
-        guard registryReady, let state = connections[id] else { return }
-        let address = state.registration.address; try requireIdle(address)
-        if action == .resume, try Keychain.read(address)?.isEmpty != false { throw CompanionError.rejected(401) }
-        var next = registry
-        if action == .forget {
-            try Keychain.remove(for: address); next.remove(id)
-        } else {
-            var record = state.registration; record.paused = action == .pause; next.replace(record)
-        }
-        try saveRegistry(next)
-        if action == .forget { state.stop(); connections.removeValue(forKey: id) }
-        else { state.registration = registry.services.first { $0.id == id }!; start(state) }
-        rebuildMenu()
+    private func changeConnection(_ action: ConnectionAction, id: String) async throws {
+        try await credentialCoordinator.perform(action, id: id)
     }
     private func open(_ target: ServiceTarget) {
         guard let state = connections[target.serviceID], state.connected,
@@ -1987,7 +2030,7 @@ enum Keychain {
         }
     }
     @objc private func removeSharedSoftware() {
-        guard !quitting, !workspaces.restarting, !maintenanceBusy, !localOperation, sends.isEmpty, syncingDismissals.isEmpty,
+        guard !quitting, !workspaces.restarting, !maintenanceBusy, !localOperation, !credentialCoordinator.hasPendingOperation, sends.isEmpty, syncingDismissals.isEmpty,
               notificationWaits.isEmpty, storageReady, registryReady else {
             showLocalError(PackageFailure.refused("Finish the current native action before removing Amplifier. No work was stopped.")); return
         }
@@ -1998,7 +2041,7 @@ enum Keychain {
             alert.informativeText = "Amplifier will close without stopping work on this Mac or other computers. Apple Installer will ask for administrator approval, then confirm removal of the shared app and Installer for all accounts. Chats and host services are kept."
             alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Open Uninstaller")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
-            guard !localOperation, sends.isEmpty, syncingDismissals.isEmpty, notificationWaits.isEmpty else { throw CompanionError.uncertain }
+            guard !localOperation, !credentialCoordinator.hasPendingOperation, sends.isEmpty, syncingDismissals.isEmpty, notificationWaits.isEmpty else { throw CompanionError.uncertain }
             try preserveComposerDraft()
             // No download is cancelled and no host receives stop. The later
             // signed same-user child alone presents optional native cleanup.
@@ -2333,7 +2376,7 @@ enum Keychain {
         weak var requestedSettings: SettingsContent?
         let content = SettingsContent(defaults: defaults, recoveryPath: storageReady ? nil : journalURL.path,
                 preferenceChanged: { [weak self] key in self?.preferenceChanged(key) },
-                connectionAction: { [weak self] action, id in try self?.changeConnection(action, id: id) },
+                connectionAction: { [weak self] action, id in try await self?.changeConnection(action, id: id) },
                 selectService: { [weak self] id in
                     guard let self, self.registry.services.contains(where: { $0.id == id }) else { return }
                     var next = self.registry; next.preferredID = id
@@ -2357,7 +2400,7 @@ enum Keychain {
                                       let identity = saved.hostIdentity else {
                                     throw HostSetupError.incomplete("This saved connection needs attention in Connection settings.")
                                 }
-                                guard let token = try await Task.detached(operation: { try Keychain.read(saved.address) }).value, !token.isEmpty else {
+                                guard let token = try await self.credentialCoordinator.readCredential(for: saved.address), !token.isEmpty else {
                                     throw HostSetupError.incomplete("Connect this Mac again in Connection settings.")
                                 }
                                 let client = HostClient(endpoint: saved.endpoint, token: token, clientID: self.journal.clientID)
@@ -2416,21 +2459,8 @@ enum Keychain {
                         !self.maintenanceBusy && !self.localOperation && !self.workspaces.restarting && !self.quitting && self.updater.canCheck)
                 },
                 connect: { [weak self] address, token, name in
-                    guard let self, self.registryReady, self.storageReady else { throw CompanionError.uncertain }
-                    let endpoint = try Endpoint(address)
-                    let saved = self.registry.service(address: endpoint.url.absoluteString)
-                    let account = saved?.address ?? endpoint.url.absoluteString
-                    try self.requireIdle(account)
-                    var next = self.registry
-                    let record = try next.register(address: account, name: name, reapproved: !token.isEmpty)
-                    if !token.isEmpty { try Keychain.save(token, for: account) }
-                    guard try Keychain.read(account)?.isEmpty == false else { throw CompanionError.rejected(401) }
-                    try self.saveRegistry(next)
-                    let state = self.connections[record.id] ?? ServiceConnection(record)
-                    self.connections[record.id] = state; state.registration = record
-                    state.onSnapshot = { [weak self] state, value, client in self?.receive(value, client: client, state: state) }
-                    state.onChange = { [weak self] in self?.rebuildMenu() }
-                    self.start(state); self.rebuildMenu()
+                    guard let self else { throw CompanionError.uncertain }
+                    try await self.credentialCoordinator.connect(address: address, token: token, name: name)
                 }, webInspectorEnabled: webInspectorEnabled)
         requestedSettings = content; content.containingWindow = window
         settingsContents.setObject(content, forKey: window)
